@@ -1,0 +1,16 @@
+{
+ "name": "meshoptimizer",
+ "url": "https://github.com/zeux/meshoptimizer",
+ "tag": "v0.25",
+ "commit": "6daea4695c48338363b08022d2fb15deaef6ac09",
+ "license": "MIT",
+ "copied_from": "frostpunk/reference/meshoptimizer (fetched 2026-11-14), hashes checked 2026-11-18",
+ "purpose": "simplification and vertex-cache order of static meshes for the low-end model detail levels (android/dxvk/mobile_geometry.inc)",
+ "files": {
+  "LICENSE.md": "98ad8eec94abc3234bf7ea88099b79b9333568eba70611a07c868b0d10508048",
+  "src/meshoptimizer.h": "83bb9111b94473f60d5b655cb1afb3f37d55516bda9bd755dc5bdb76893322b2",
+  "src/simplifier.cpp": "9eb36660839446b763346d8b8949962fce2de130f764721160baa60accc0c14d",
+  "src/allocator.cpp": "a620e2e4b1f458683934120d58f21d1e58354e73c5f4de4c34155e68bc22a0ee",
+  "src/vcacheoptimizer.cpp": "18f73036eb30bab434ef2059a44274fd65fcd9bd5906af293f1ea6a949db48b7"
+ }
+}

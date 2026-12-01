@@ -1,0 +1,361 @@
+{
+  "schema": 1,
+  "app": {
+    "label": "Prey",
+    "performanceHud": true,
+    "hooks": "com.prey.staticrecomp.launcher.PreyLauncherHooks",
+    "title": "Prey",
+    "subtitle": {
+      "en": "Android ARM64 port of the base game",
+      "ru": "Порт основной игры для Android ARM64",
+      "de": "Android-ARM64-Port des Hauptspiels",
+      "pl": "Port gry podstawowej na Android ARM64"
+    },
+    "javaPackage": "com.prey.staticrecomp.launcher",
+    "logTag": "PreyPort",
+    "storage": "Prey_2017",
+    "allFilesAccess": true,
+    "autoLaunch": false,
+    "languages": [
+      "en",
+      "ru",
+      "de",
+      "pl"
+    ],
+    "github": "phys-winner/pc_decomp_pr_2k17"
+  },
+  "theme": {
+    "accent": "#7FD6E8",
+    "accentDark": "#3B7F94",
+    "primaryFill": "#10202A",
+    "playFill": "#000000",
+    "playParticles": "#FFFFFF",
+    "playParticleStyle": "stars"
+  },
+  "textures": {
+    "backend": "com.prey.staticrecomp.launcher.PreyTextures",
+    "separateCache": true,
+    "conversionRequired": true,
+    "formats": ["BC1_RGBA", "BC1_RGBA_SRGB", "BC2", "BC3", "BC3_SRGB", "BC4", "BC5", "BC5_SNORM", "BC6H_UFLOAT", "BC7", "BC7_SRGB"],
+    "etc2Formats": [],
+    "astcFormats": ["ASTC_6x6", "ASTC_6x6_SRGB", "EAC_R11", "EAC_RG11", "EAC_RG11_SNORM"],
+    "hint": {
+      "en": "Prey's textures are BC1–BC7. A Vulkan driver without them (the system Mali driver, BC6H/BC7 on PowerVR) needs them converted once: colour to ASTC 6x6, normal maps and masks to EAC (same size, signed kept), HDR reflections to ASTC 4x4 HDR when the driver has it. The original files stay unchanged; the converted copy can be removed here. Without it, that driver encodes every texture while loading, which makes loads very long. Turnip and PanVK read the originals.",
+      "ru": "Текстуры Prey — BC1–BC7. Драйверу Vulkan без них (системный драйвер Mali, BC6H/BC7 на PowerVR) их нужно один раз сконвертировать: цвет — в ASTC 6x6, карты нормалей и маски — в EAC (тот же размер, знак сохраняется), HDR-отражения — в ASTC 4x4 HDR, если драйвер его поддерживает. Исходные файлы не меняются, копию можно удалить здесь. Без неё такой драйвер кодирует каждую текстуру при загрузке, и загрузки становятся очень долгими. Turnip и PanVK читают оригиналы.",
+      "de": "Die Texturen von Prey sind BC1–BC7. Ein Vulkan-Treiber ohne diese Formate (der Mali-Systemtreiber, BC6H/BC7 bei PowerVR) braucht sie einmal konvertiert: Farbe in ASTC 6x6, Normal- und Maskentexturen in EAC (gleiche Größe, Vorzeichen bleibt), HDR-Reflexionen in ASTC 4x4 HDR, wenn der Treiber es kann. Die Originaldateien bleiben unverändert; die Kopie lässt sich hier entfernen. Ohne sie kodiert dieser Treiber jede Textur beim Laden, das Laden dauert dann sehr lange. Turnip und PanVK lesen die Originale.",
+      "pl": "Tekstury Prey to BC1–BC7. Sterownik Vulkan bez nich (systemowy sterownik Mali, BC6H/BC7 na PowerVR) potrzebuje jednorazowej konwersji: kolor do ASTC 6x6, mapy normalnych i maski do EAC (ten sam rozmiar, znak zachowany), odbicia HDR do ASTC 4x4 HDR, jeśli sterownik go obsługuje. Oryginalne pliki pozostają bez zmian; kopię można tu usunąć. Bez niej taki sterownik koduje każdą teksturę podczas wczytywania, co bardzo wydłuża wczytywanie. Turnip i PanVK czytają oryginały."
+    }
+  },
+  "distributions": [
+    {
+      "id": "prey",
+      "title": "Prey",
+      "activity": "com.prey.staticrecomp.GameActivity",
+      "intro": {"default": true},
+      "renderers": [
+        "vulkan-turnip",
+        "vulkan-panvk",
+        "vulkan"
+      ],
+      "parts": [
+        {
+          "id": "game",
+          "title": {
+            "en": "Original game files (base game, without Mooncrash)",
+            "ru": "Оригинальные файлы игры (основная игра, без Mooncrash)",
+            "de": "Originale Spieldateien (Hauptspiel, ohne Mooncrash)",
+            "pl": "Oryginalne pliki gry (gra podstawowa, bez Mooncrash)"
+          },
+          "folder": "{storage}",
+          "fallbackFolder": "{files}/game",
+          "mount": true,
+          "marker": "Binaries/Danielle/x64/Release/PreyDll.dll",
+          "required": [
+            "Binaries/Danielle/x64/Release/PreyDll.dll",
+            "Engine/Engine.pak",
+            "Engine/Shaders.pak",
+            "Engine/ShadersBin_D3D11.pak",
+            "Engine/ShaderCache_D3D11.pak",
+            "GameSDK/GameData.pak",
+            "GameSDK/Scripts.pak",
+            "GameSDK/Textures.pak",
+            "GameSDK/Precache/patch.pak",
+            "GameSDK/Levels/",
+            "Localization/"
+          ],
+          "needed": [
+            "Binaries/Danielle/x64/Release/PreyDll.dll",
+            "Binaries/Danielle/x64/Release/bink2w64.dll",
+            "Engine/",
+            "GameSDK/",
+            "Localization/",
+            "system.cfg"
+          ]
+        }
+      ]
+    }
+  ],
+  "renderers": {
+    "default": "vulkan-turnip",
+    "modes": [
+      {
+        "id": "vulkan",
+        "aliases": ["native_vulkan", "dxvk"],
+        "kind": "vulkan",
+        "probe": "version",
+        "title": "Vulkan",
+        "description": {
+          "en": "The system Vulkan driver. The Qualcomm driver is disabled because of GPU hangs in Prey; select Turnip separately. The renderer needs Vulkan 1.3. A driver without the game's BC formats (the Mali system driver) reads the converted texture cache of the Textures card.",
+          "ru": "Системный драйвер Vulkan. Драйвер Qualcomm отключён из-за зависаний GPU в Prey; Turnip выбирается отдельно. Рендереру нужен Vulkan 1.3. Драйвер без BC-форматов игры (системный драйвер Mali) читает сконвертированный кэш текстур из раздела «Текстуры».",
+          "de": "Der Vulkan-Systemtreiber. Der Qualcomm-Treiber ist wegen GPU-Hängern in Prey gesperrt; wählen Sie Turnip separat. Der Renderer braucht Vulkan 1.3. Ein Treiber ohne die BC-Formate des Spiels (der Mali-Systemtreiber) liest den konvertierten Textur-Cache der Karte Texturen.",
+          "pl": "Systemowy sterownik Vulkan. Sterownik Qualcomm jest wyłączony z powodu zawieszania GPU w Prey; wybierz Turnip oddzielnie. Renderer wymaga Vulkan 1.3. Sterownik bez formatów BC gry (systemowy sterownik Mali) czyta przekonwertowaną pamięć podręczną tekstur z sekcji Tekstury."
+        },
+        "vulkan": "1.3",
+        "needsBC": false,
+        "textureCache": "read",
+        "minSdk": 30,
+        "libraries": [
+          "libprey_rdvk.so"
+        ]
+      },
+      {
+        "id": "vulkan-turnip",
+        "aliases": ["native_turnip", "turnip"],
+        "kind": "turnip",
+        "probe": "version",
+        "title": "Vulkan (Turnip)",
+        "description": {
+          "en": "Bundled driver: Mr.Purple T30. An installed custom Turnip driver takes precedence.",
+          "ru": "Встроенный драйвер: Mr.Purple T30. Если выбран сторонний Turnip, используется он.",
+          "de": "Mitgelieferter Treiber: Mr.Purple T30. Ein ausgewählter eigener Turnip-Treiber hat Vorrang.",
+          "pl": "Dołączony sterownik: Mr.Purple T30. Wybrany własny sterownik Turnip ma pierwszeństwo."
+        },
+        "vulkan": "1.3",
+        "needsBC": false,
+        "textureCache": "read",
+        "minSdk": 30,
+        "adreno": [
+          600,
+          899
+        ],
+        "driver": "libpurple_turnip.so",
+        "libraries": [
+          "libprey_rdvk.so",
+          "libadrenotools.so",
+          "libpurple_turnip.so"
+        ]
+      },
+      {
+        "id": "vulkan-panvk",
+        "aliases": ["panvk", "native_panvk"],
+        "kind": "panvk",
+        "probe": "version",
+        "title": "Vulkan (PanVK)",
+        "description": {
+          "en": "The same native Vulkan renderer on Mesa PanVK for Mali GPUs (the launcher's shared reference build), or on a driver you import. It samples the game's BC textures directly (PanVK reports all of them); a driver without them would read the converted texture cache. On the Lenovo TB373FU and the Redmi Note 8 Pro it draws into linear window buffers (a fix for corrupted frames found in other ports).",
+          "ru": "Тот же нативный рендерер Vulkan на Mesa PanVK для GPU Mali (общая эталонная сборка лаунчера) или на импортированном вами драйвере. Он читает BC-текстуры игры напрямую (PanVK поддерживает все); драйвер без них читал бы сконвертированный кэш текстур. На Lenovo TB373FU и Redmi Note 8 Pro кадр выводится в линейные буферы окна (исправление искажённых кадров из других портов).",
+          "de": "Derselbe native Vulkan-Renderer mit Mesa PanVK für Mali-GPUs (die gemeinsame Referenzversion des Launchers) oder einem importierten Treiber. Er liest die BC-Texturen des Spiels direkt (PanVK unterstützt alle); ein Treiber ohne sie läse den konvertierten Textur-Cache.",
+          "pl": "Ten sam natywny renderer Vulkan na Mesa PanVK dla układów Mali (wspólna wersja referencyjna launchera) lub na zaimportowanym sterowniku. Odczytuje tekstury BC gry bezpośrednio (PanVK obsługuje wszystkie); sterownik bez nich czytałby przekonwertowaną pamięć podręczną tekstur."
+        },
+        "vulkan": "1.3",
+        "needsBC": false,
+        "textureCache": "read",
+        "minSdk": 30,
+        "driver": "libvulkan_panfrost.so",
+        "libraries": [
+          "libprey_rdvk.so",
+          "libadrenotools.so",
+          "libvulkan_panfrost.so"
+        ]
+      }
+    ]
+  },
+  "options": [
+    {
+      "key": "game_language",
+      "type": "choice",
+      "default": "auto",
+      "title": {"en": "Game language", "ru": "Язык игры", "de": "Spielsprache", "pl": "Język gry"},
+      "hint": {"en": "Text and voices. Install the selected language's packs in Localization; without them the game uses English.", "ru": "Текст и озвучка. Добавьте пакеты выбранного языка в папку Localization; без них игра запустится на английском."},
+      "choices": [
+        {"value": "auto", "title": {"en": "Launcher language", "ru": "Как в лаунчере", "de": "Sprache des Launchers", "pl": "Język launchera"}},
+        {"value": "english", "title": "English"},
+        {"value": "russian", "title": "Русский"},
+        {"value": "german", "title": "Deutsch"},
+        {"value": "french", "title": "Français"},
+        {"value": "italian", "title": "Italiano"},
+        {"value": "spanish", "title": "Español"},
+        {"value": "latin_american_spanish", "title": "Español (Latinoamérica)"},
+        {"value": "polish", "title": "Polski"},
+        {"value": "brazilian_portuguese", "title": "Português (Brasil)"},
+        {"value": "japanese", "title": "日本語"},
+        {"value": "chineses", "title": "简体中文"},
+        {"value": "chineset", "title": "繁體中文"}
+      ]
+    },
+    {
+      "key": "render_scale",
+      "type": "choice",
+      "default": "auto",
+      "title": {
+        "en": "Render resolution",
+        "ru": "Разрешение рендера",
+        "de": "Renderauflösung",
+        "pl": "Rozdzielczość renderowania"
+      },
+      "hint": {
+        "en": "Auto is 50% on every device. The game renders fewer pixels and the screen scales the picture up. 100% is the native screen resolution; text and edges get softer below it.",
+        "ru": "Авто — 50% на любом устройстве. Игра рисует меньше пикселей, а экран растягивает картинку. 100% — родное разрешение экрана; ниже текст и края становятся мягче.",
+        "de": "Für schwache GPUs: Das Spiel rendert weniger Pixel und der Bildschirm skaliert das Bild hoch. 100 % ist die native Auflösung; darunter werden Text und Kanten weicher.",
+        "pl": "Dla słabych GPU: gra renderuje mniej pikseli, a ekran skaluje obraz w górę. 100% to natywna rozdzielczość ekranu; poniżej tekst i krawędzie są bardziej miękkie."
+      },
+      "choices": [
+        {
+          "value": "auto",
+          "title": {
+            "en": "Auto (50%)",
+            "ru": "Авто (50%)",
+            "de": "Auto (50 %)",
+            "pl": "Auto (50%)"
+          }
+        },
+        {
+          "value": "100",
+          "title": {
+            "en": "100% (native)",
+            "ru": "100% (родное)",
+            "de": "100 % (nativ)",
+            "pl": "100% (natywna)"
+          }
+        },
+        {
+          "value": "85",
+          "title": {
+            "en": "85%",
+            "ru": "85%",
+            "de": "85 %",
+            "pl": "85%"
+          }
+        },
+        {
+          "value": "75",
+          "title": {
+            "en": "75%",
+            "ru": "75%",
+            "de": "75 %",
+            "pl": "75%"
+          }
+        },
+        {
+          "value": "67",
+          "title": {
+            "en": "67%",
+            "ru": "67%",
+            "de": "67 %",
+            "pl": "67%"
+          }
+        },
+        {
+          "value": "50",
+          "title": {
+            "en": "50%",
+            "ru": "50%",
+            "de": "50 %",
+            "pl": "50%"
+          }
+        }
+      ]
+    },
+    {
+      "key": "upscaler",
+      "type": "choice",
+      "default": "bilinear",
+      "title": {"en": "Upscaling", "ru": "Масштабирование", "de": "Hochskalierung", "pl": "Skalowanie"},
+      "hint": {
+        "en": "How a render resolution below 100% is stretched to the screen. Bilinear: the screen scales the picture for free. FSR 1 (AMD FidelityFX Super Resolution): sharper edges and text, but about 1 ms more GPU work per frame and more heat; in long sessions the frame rate can drop by a few FPS.",
+        "ru": "Как разрешение рендера ниже 100% растягивается на экран. Билинейное — экран растягивает картинку бесплатно. FSR 1 (AMD FidelityFX Super Resolution) — края и текст чётче, но примерно +1 мс работы GPU на кадр и больше нагрев; в долгой игре частота кадров может просесть на несколько FPS."
+      },
+      "choices": [
+        {"value": "bilinear", "title": {"en": "Bilinear (fastest)", "ru": "Билинейное (быстрее)", "de": "Bilinear (schnellste)", "pl": "Dwuliniowe (najszybsze)"}},
+        {"value": "fsr1", "title": "FSR 1"}
+      ]
+    },
+    {
+      "key": "fps_limit",
+      "type": "choice",
+      "default": "60",
+      "title": {"en": "Frame rate limit", "ru": "Ограничение частоты кадров", "de": "Bildratenbegrenzung", "pl": "Limit liczby klatek"},
+      "hint": {
+        "en": "The game asks the screen for a refresh rate that is a multiple of the limit (120 Hz for 60 and 40, 90 Hz for 45): frames are shown evenly and a slow frame waits a shorter vsync. This needs the screen refresh rate set to High or Auto in Android's display settings; at a fixed 60 Hz only 60 and 30 are even. A lower limit gives an even picture in heavy scenes and keeps the phone cooler.",
+        "ru": "Игра просит у экрана частоту, кратную ограничению (120 Гц для 60 и 40, 90 Гц для 45): кадры выводятся равномерно, а опоздавший кадр ждёт более короткий vsync. Для этого в настройках экрана Android частота обновления должна быть «Высокая» или «Авто»; при фиксированных 60 Гц ровно ложатся только 60 и 30. Более низкое ограничение даёт ровную картинку в тяжёлых сценах и меньше греет телефон.",
+        "de": "Der Bildschirm wechselt auf eine Bildwiederholrate, die ein Vielfaches der Grenze ist (120 Hz für 60 und 40, 90 Hz für 45): Bilder erscheinen gleichmäßig, ein langsames Bild wartet auf einen kürzeren VSync. Eine niedrigere Grenze ergibt in schweren Szenen ein gleichmäßiges Bild und hält das Telefon kühler.",
+        "pl": "Ekran przełącza się na częstotliwość będącą wielokrotnością limitu (120 Hz dla 60 i 40, 90 Hz dla 45): klatki są wyświetlane równo, a spóźniona klatka czeka krótszy vsync. Niższy limit daje równy obraz w ciężkich scenach i mniej nagrzewa telefon."
+      },
+      "choices": [
+        {"value": "60", "title": "60 FPS"},
+        {"value": "45", "title": "45 FPS"},
+        {"value": "40", "title": "40 FPS"},
+        {"value": "30", "title": "30 FPS"}
+      ]
+    },
+    {
+      "key": "adpf",
+      "type": "bool",
+      "default": "1",
+      "title": {
+        "en": "Performance hints (ADPF)",
+        "ru": "Подсказки производительности (ADPF)",
+        "de": "Leistungshinweise (ADPF)",
+        "pl": "Wskazówki wydajności (ADPF)"
+      },
+      "hint": {
+        "en": "Reports each frame's work time to Android so it can raise the processor clocks the game needs (Pixel phones run slowly without it). Turn it off if the phone overheats or the frame rate becomes unstable.",
+        "ru": "Сообщает Android время работы каждого кадра, чтобы система подняла нужные игре частоты процессора (на телефонах Pixel без этого игра работает медленно). Выключите, если телефон перегревается или частота кадров стала нестабильной.",
+        "de": "Meldet Android die Arbeitszeit jedes Bildes, damit das System die nötigen Prozessortakte anhebt (Pixel-Telefone laufen ohne das langsam). Schalten Sie es aus, wenn das Telefon überhitzt oder die Bildrate unruhig wird.",
+        "pl": "Przekazuje Androidowi czas pracy każdej klatki, aby system podniósł potrzebne grze taktowanie procesora (telefony Pixel bez tego działają wolno). Wyłącz, jeśli telefon się przegrzewa lub liczba klatek staje się niestabilna."
+      }
+    },
+    {
+      "key": "potato_graphics",
+      "type": "bool",
+      "default": "0",
+      "title": {
+        "en": "Potato graphics",
+        "ru": "Картофельная графика",
+        "de": "Kartoffelgrafik",
+        "pl": "Ziemniaczana grafika"
+      },
+      "hint": {
+        "en": "Below the game's Low preset: every in-game graphics setting is forced to Low at each start, bilinear upscaling, shorter draw and shadow distances, coarser LODs, no anisotropic filtering, fog or particle shadows. The render resolution is not changed. Nearby objects and pickups stay visible.",
+        "ru": "Ниже пресета «Низкие» самой игры: при каждом запуске все графические настройки игры ставятся на «Низкие», билинейное масштабирование, меньшая дальность прорисовки и теней, более грубые LOD, без анизотропной фильтрации, теней тумана и частиц. Разрешение рендера не меняется. Ближние предметы и подбираемые вещи остаются видны.",
+        "de": "Unter der niedrigsten Spielstufe: Bei jedem Start werden alle Grafikoptionen des Spiels auf Niedrig gesetzt, bilineare Skalierung, kürzere Sicht- und Schattendistanz, gröbere LODs, keine anisotrope Filterung, keine Nebel- und Partikelschatten. Die Renderauflösung bleibt unverändert. Nahe Objekte bleiben sichtbar.",
+        "pl": "Poniżej niskiego ustawienia gry: przy każdym starcie wszystkie opcje grafiki gry są ustawiane na Niskie, skalowanie dwuliniowe, krótszy zasięg rysowania i cieni, prostsze LOD, bez filtrowania anizotropowego oraz cieni mgły i cząsteczek. Rozdzielczość renderowania się nie zmienia. Bliskie obiekty pozostają widoczne."
+      }
+    },
+    {
+      "key": "fps_counter",
+      "type": "bool",
+      "default": "0",
+      "title": {
+        "en": "FPS counter",
+        "ru": "Счётчик FPS",
+        "de": "FPS-Zähler",
+        "pl": "Licznik FPS"
+      }
+    }
+  ],
+  "hints": {
+    "gameFiles": {
+      "en": "Select the Prey folder of the PC version (Steam: steamapps/common/Prey) or a ZIP of it. Only Binaries/Danielle/x64/Release/PreyDll.dll, Engine, GameSDK, Localization and system.cfg are used; Mooncrash (Whiplash) is not.",
+      "ru": "Выберите папку Prey из ПК-версии (Steam: steamapps/common/Prey) или её ZIP. Используются только Binaries/Danielle/x64/Release/PreyDll.dll, Engine, GameSDK, Localization и system.cfg; Mooncrash (Whiplash) не используется.",
+      "de": "Wählen Sie den Prey-Ordner der PC-Version (Steam: steamapps/common/Prey) oder ein ZIP davon. Verwendet werden nur Binaries/Danielle/x64/Release/PreyDll.dll, Engine, GameSDK, Localization und system.cfg; Mooncrash (Whiplash) nicht.",
+      "pl": "Wybierz folder Prey z wersji PC (Steam: steamapps/common/Prey) lub jego ZIP. Używane są tylko Binaries/Danielle/x64/Release/PreyDll.dll, Engine, GameSDK, Localization i system.cfg; Mooncrash (Whiplash) nie."
+    },
+    "options": {
+      "en": "Saves from the PC version go to Saved Games/Arkane Studios/Prey in the port's profile folder.",
+      "ru": "Сохранения ПК-версии кладутся в Saved Games/Arkane Studios/Prey в папке профиля порта.",
+      "de": "Spielstände der PC-Version gehören nach Saved Games/Arkane Studios/Prey im Profilordner des Ports.",
+      "pl": "Zapisy z wersji PC trafiają do Saved Games/Arkane Studios/Prey w folderze profilu portu."
+    }
+  }
+}

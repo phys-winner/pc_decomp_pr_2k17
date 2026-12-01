@@ -1,0 +1,66 @@
+{
+  "game": "Prey (2017) base game",
+  "scope": "Binaries/Danielle/x64/Release of the base install. Mooncrash / Whiplash is not an input.",
+  "dll_name_notes": "system.cfg says GameSDK.dll and game.cfg says GameDll.dll. The launcher loads PreyDll.dll and calls its EntryMain export. That is the module this port lifts.",
+  "excluded": {
+    "tree": "Whiplash",
+    "reason": "Mooncrash is out of scope",
+    "preydll_sha256": "f2b778478cb96eb12b691a0afaaea9f0c3f72753c1547ffbb1579308a214c113",
+    "preydll_bytes": 41428480
+  },
+  "modules": [
+    {
+      "file": "Prey.exe",
+      "role": "launcher",
+      "sha256": "f179987f9786c57f9394a93b1009fc3aed3001e629c5b0b6cff11882c55199f1",
+      "bytes": 567808,
+      "image_base": "0x140000000",
+      "size_of_image": "0x8e000",
+      "entry_va": "0x140001518",
+      "pdata_entries": 30,
+      "loads": "PreyDll.dll!EntryMain"
+    },
+    {
+      "file": "PreyDll.dll",
+      "role": "game",
+      "sha256": "7d6e322f61b28331095a400f0ba5f09bd9a39c57bf993602285dd6acb05311a7",
+      "bytes": 39789568,
+      "image_base": "0x180000000",
+      "size_of_image": "0x2e1d000",
+      "entry_va": "0x181b77fd4",
+      "startup_export": "EntryMain",
+      "pdata_entries": 138253,
+      "lift": true
+    },
+    {
+      "file": "bink2w64.dll",
+      "role": "video",
+      "sha256": "9edfc1c850af7c22d6f3e869c28d4014e84bd3e316d454dc8fd6f82eaddda9f0",
+      "bytes": 380416,
+      "image_base_in_file": "0x180000000",
+      "note": "Same preferred base as PreyDll.dll. A later lift must rebase it. The game imports 20 Bink exports."
+    },
+    {
+      "file": "steam_api64.dll",
+      "role": "stub",
+      "sha256": "38f6a1dd1e738e142160322638dae7b88dabcc30eea3f15c58eb08c5341f9b29",
+      "bytes": 242976,
+      "note": "Not lifted. Host stubs the eight imports PreyDll.dll uses."
+    },
+    {
+      "file": "amd_ags_x64.dll",
+      "role": "excluded-driver",
+      "sha256": "12297a1c9150f61aa0275a849f4494c5d5a41e3e0e0fa094c1064f887c284cd0",
+      "bytes": 111616,
+      "note": "AMD AGS. Not shipped. The game falls back to plain D3D11 when this DLL is absent."
+    },
+    {
+      "file": "d3dcompiler_47.dll",
+      "role": "hle",
+      "sha256": "e994847e01a6f1e4cbdc5a864616ac262f67ee4f14db194984661a8d927ab7f4",
+      "bytes": 4173928,
+      "imports_used": ["D3DDisassemble", "D3DReflect"],
+      "note": "Not lifted. PreyDll.dll does not import D3DCompile. Reflection and disassembly are host code."
+    }
+  ]
+}

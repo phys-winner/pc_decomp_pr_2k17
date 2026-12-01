@@ -1,0 +1,16 @@
+This folder contains an unmodified public driver asset. Exact URL, digest, ABI
+and package metadata are recorded in provenance.json. The ZIP contains
+meta.json and vulkan.purple.so. It does not contain a complete license manifest.
+
+Mesa upstream says its core and most code use the MIT license, with different
+licenses for some individual files/components. The exact full license manifest
+of this community binary was not reconstructed:
+https://docs.mesa3d.org/license.html
+
+The upstream adrenotools API used to load the driver is BSD-2-Clause:
+https://github.com/bylaws/libadrenotools/blob/master/LICENSE
+https://github.com/bylaws/libadrenotools/blob/master/include/adrenotools/driver.h
+
+The port stores these unmodified bytes as vulkan.ad07xx.so and, in the SM8250
+slot, as vulkan.sm8250.so. adrenotools opens the extracted file by the name
+vulkan.ad07xx.so. The ELF SONAME remains vulkan.purple.so.

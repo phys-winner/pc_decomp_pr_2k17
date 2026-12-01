@@ -1,0 +1,1010 @@
+package com.prey.staticrecomp;
+
+import android.app.AlertDialog;
+import android.app.NativeActivity;
+import android.content.SharedPreferences;
+import android.graphics.PixelFormat;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.view.Surface;
+import android.system.Os;
+import android.os.Build;
+import android.os.Bundle;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.app.Dialog;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import android.window.OnBackInvokedDispatcher;
+
+import com.prey.staticrecomp.launcher.Launch;
+import com.prey.staticrecomp.launcher.PreyLauncherChoices;
+
+/**
+ * The game's activity. The launcher base (com.prey.staticrecomp.launcher) is the home-screen
+ * entry and starts this activity with the chosen renderer and the game folder; Launch.attach puts
+ * them into the process environment (PORT_RENDERER, PORT_PART_GAME, PORT_TURNIP_DRIVER, ...)
+ * before NativeActivity loads libprey_app.so. Started without the launcher (am start), the
+ * native defaults apply.
+ */
+public final class GameActivity extends NativeActivity {
+    // NativeActivity opens the library for ANativeActivity_onCreate via dlopen.
+    // ART must load the same DSO through this class loader to resolve Java natives.
+    static { System.loadLibrary("prey_app"); }
+
+    private Launch launch;
+    private String launchRenderScale;
+    private TouchControls touch;
+    private com.prey.staticrecomp.launcher.FpsOverlay fps;
+    private android.widget.FrameLayout fpsPanel;
+    private int fpsLevel;
+    private WindowManager.LayoutParams touchWindow;
+    /** Dialogs of the port (settings, layout editor) keep the touch controls hidden while open. */
+    private int portDialogs;
+    private int uiModeSeen = -2;
+    private long uiModeSince;
+    private final android.os.Handler uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    /** Follows the game: the touch controls show while the game hides its cursor (play) and hide
+     *  in every screen with a pointer (menus, inventory, map, dialogs, loading). */
+    private final Runnable uiModePoll = new Runnable() {
+        @Override public void run() {
+            if (touch == null || isFinishing() || isDestroyed()) return;
+            int mode = nativeUiMode();
+            long now = android.os.SystemClock.uptimeMillis();
+            if (mode != uiModeSeen) {
+                if (uiModeSeen == 1 && mode == 0) {
+                    sensorRotation = -1;
+                    tiltX = tiltY = 0;
+                    nativeMenuTilt(0);
+                }
+                uiModeSeen = mode;
+                uiModeSince = now;
+            }
+            // A mode must hold for 120 ms: the game briefly toggles its cursor while screens change.
+            boolean wheel = readWheelOpen();
+            touch.setGameState(readCapabilityMask(), wheel, nativeTouchContext());
+            // A tutorial card owns the pointer even if the underlying weapon wheel is still open.
+            boolean tutorial = mode == 2;
+            boolean want = !tutorial && (mode == 1 || wheel || (gameplay() && touch.wheelHeld())) && portDialogs == 0;
+            if (want != gameplay() && (now - uiModeSince >= 120 || portDialogs > 0 || tutorial)) setGameplay(want);
+            updateMenuSensor();
+            if (++pointerChecks % 20 == 0) updatePointerCapture();
+            uiHandler.postDelayed(this, 50);
+        }
+    };
+    private boolean russian;
+    private AlertDialog mooncrashDialog;
+    private TouchLayoutEditor layoutEditor;
+    static native void submitInput(int key, boolean down, float dx, float dy, int buttons);
+    /** The newest intervals between presented frames in microseconds, oldest first; returns how many
+     *  intervals were recorded so far (frames presented minus one). */
+    static native long nativeFrameTimes(int[] intervalsUs);
+    /** Stops or resumes the game's AAudio output while the activity is in the background. */
+    static native void nativeAudioPaused(boolean paused);
+    /** 1 the game is in play (cursor hidden), 0 a screen with a pointer, -1 not known yet. */
+    static native int nativeUiMode();
+    static native int nativeTouchContext();
+    static native int nativeDefaultRenderScale(long pixels);
+    private static native int nativeDefaultGraphicsSpec();
+    private static native String nativeProfileName();
+    /** -1 unknown. Available action bits, low to high: fire, psi, reload, weapon wheel/slots,
+     *  psychoscope, flashlight, medkit, psi hypo, food and suit repair. Zero means known empty. */
+    static native int nativeCapabilityMask();
+    static native boolean nativeWheelOpen();
+    static native boolean nativeConfirmWheel();
+    static native boolean nativeCancelWheel();
+    static native boolean nativeWheelConfirmPending();
+    static native int nativeTapWheelItem(int x, int y);
+    static native int nativeWeaponBinding(String action, int fallback);
+    static native void nativePulseBinding(int binding, int buttons, int cycleDirection);
+    private static native void nativePortSettings(boolean centered, int uiPercent, int shadows,
+            boolean cheats, boolean russian);
+    private static native void nativeMenuTilt(int xy);
+    private static native int nativeCheatChoices();
+    private static native boolean nativeQueueCheat(int id);
+
+    private void publishPortSettings() {
+        nativePortSettings(getCrosshairCentered(), getUiScalePercent(), getShadowMode(), getCheatsEnabled(),
+                russian);
+        menuTiltEnabled = getMenuTiltByGyro();
+    }
+
+    private boolean resumed, menuTiltEnabled, sensorRequested;
+    private SensorManager menuSensors;
+    private int sensorRotation = -1;
+    private final float[] rotationMatrix = new float[9], landscape = new float[9], neutral = new float[9];
+    private final float[] angles = new float[3];
+    private float tiltX, tiltY;
+    private static final float MENU_TILT_GAIN = 4.8f;
+    private final SensorEventListener menuListener = new SensorEventListener() {
+        @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { }
+        @Override public void onSensorChanged(SensorEvent event) {
+            if (!sensorRequested) return;
+            SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values);
+            int rotation = getWindowManager().getDefaultDisplay().getRotation();
+            int x = SensorManager.AXIS_X, y = SensorManager.AXIS_Y;
+            if (rotation == Surface.ROTATION_90) { x = SensorManager.AXIS_Y; y = SensorManager.AXIS_MINUS_X; }
+            else if (rotation == Surface.ROTATION_180) { x = SensorManager.AXIS_MINUS_X; y = SensorManager.AXIS_MINUS_Y; }
+            else if (rotation == Surface.ROTATION_270) { x = SensorManager.AXIS_MINUS_Y; y = SensorManager.AXIS_X; }
+            if (!SensorManager.remapCoordinateSystem(rotationMatrix, x, y, landscape)) return;
+            if (rotation != sensorRotation) {
+                System.arraycopy(landscape, 0, neutral, 0, neutral.length);
+                sensorRotation = rotation;
+                tiltX = tiltY = 0;
+                Log.i("PreyPort", "PREY_MENU_TILT recentered rotation=" + rotation);
+            }
+            SensorManager.getAngleChange(angles, landscape, neutral);
+            tiltX += .24f * (Math.max(-1f, Math.min(1f, angles[2] * MENU_TILT_GAIN)) - tiltX);
+            tiltY += .24f * (Math.max(-1f, Math.min(1f, angles[1] * MENU_TILT_GAIN)) - tiltY);
+            nativeMenuTilt((1024 + Math.round(1000 * tiltX)) | ((1024 + Math.round(1000 * tiltY)) << 11));
+        }
+    };
+
+    private void updateMenuSensor() {
+        boolean want = resumed && menuTiltEnabled && uiModeSeen == 0 && portDialogs == 0 &&
+                hasWindowFocus() && !gameplay();
+        if (want == sensorRequested) return;
+        sensorRequested = want;
+        sensorRotation = -1;
+        nativeMenuTilt(0);
+        if (!want) {
+            if (menuSensors != null) menuSensors.unregisterListener(menuListener);
+            return;
+        }
+        menuSensors = getSystemService(SensorManager.class);
+        if (menuSensors == null) return;
+        Sensor sensor = menuSensors.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
+        if (sensor == null) sensor = menuSensors.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
+        boolean active = sensor != null && menuSensors.registerListener(menuListener, sensor, SensorManager.SENSOR_DELAY_GAME);
+        Log.i("PreyPort", "PREY_MENU_TILT sensor=" + active);
+    }
+
+    private boolean capabilityBridge = true, wheelBridge = true;
+    private int readCapabilityMask() {
+        if (capabilityBridge) try { return nativeCapabilityMask(); }
+        catch (UnsatisfiedLinkError absent) {
+            capabilityBridge = false;
+            Log.i("PreyPort", "PREY_TOUCH_CAPS bridge=absent mask=-1");
+        }
+        return -1;
+    }
+    private boolean readWheelOpen() {
+        if (wheelBridge) try { return nativeWheelOpen(); }
+        catch (UnsatisfiedLinkError absent) {
+            wheelBridge = false;
+            Log.i("PreyPort", "PREY_TOUCH_WHEEL bridge=absent");
+        }
+        return false;
+    }
+    /** The virtual XInput pad that receives the game's force feedback without a real gamepad. */
+    static native void nativeVirtualGamepad(boolean on);
+    /** The key the player's profile binds to a Prey action (actionmaps.xml), or the fallback. */
+    static native int nativeActionKey(String action, int fallback);
+
+    /* ------------------------------------------------------------ vibration */
+    private android.os.Vibrator phoneVibrator;
+    /** "Vibration strength" when the player has not set it: half of the game's motor amplitudes. */
+    private static final int VIBRATION_STRENGTH_DEFAULT = 50;
+    private int rumbleAmplitude;
+
+    /** The game's controller force feedback (app.c rumble thread): XInput motor speeds 0..65535.
+     *  Plays on the phone (port setting phoneVibration) and on every gamepad with motors. */
+    public void onRumble(int strong, int weak) {
+        float level = Math.max(strong / 65535f, weak / 65535f * .6f);
+        // Port setting "Vibration strength" (10..200 %, default 50 %): the motor scale of the game's amplitudes.
+        float strength = Math.max(10, Math.min(200, prefInt(portPrefs(), "vibrationStrength", VIBRATION_STRENGTH_DEFAULT))) / 100f;
+        int amplitude = level <= 0 ? 0 : Math.max(1, Math.min(255, Math.round(level * strength * 255)));
+        boolean phone = portPrefs().getBoolean("phoneVibration", true);
+        try {
+            if (phoneVibrator == null) {
+                android.os.VibratorManager manager = getSystemService(android.os.VibratorManager.class);
+                phoneVibrator = manager != null ? manager.getDefaultVibrator() : null;
+            }
+            int wanted = phone ? amplitude : 0;
+            if (phoneVibrator != null && phoneVibrator.hasVibrator() && wanted != rumbleAmplitude) {
+                if (wanted == 0) phoneVibrator.cancel();
+                else phoneVibrator.vibrate(android.os.VibrationEffect.createOneShot(10000,
+                        phoneVibrator.hasAmplitudeControl() ? Math.max(1, wanted) : android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+                rumbleAmplitude = wanted;
+            }
+            for (int id : android.view.InputDevice.getDeviceIds()) {
+                android.view.InputDevice device = android.view.InputDevice.getDevice(id);
+                if (device == null || (device.getSources() & android.view.InputDevice.SOURCE_GAMEPAD) != android.view.InputDevice.SOURCE_GAMEPAD) continue;
+                android.os.Vibrator pad = device.getVibratorManager().getDefaultVibrator();
+                if (pad == null || !pad.hasVibrator()) continue;
+                if (amplitude == 0) pad.cancel();
+                else pad.vibrate(android.os.VibrationEffect.createOneShot(10000,
+                        pad.hasAmplitudeControl() ? Math.max(1, amplitude) : android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+            }
+        } catch (RuntimeException error) {
+            Log.w("PreyPort", "rumble", error);
+        }
+    }
+
+    static void press(int key) {
+        submitInput(key, true, 0, 0, 0);
+        submitInput(key, false, 0, 0, 0);
+    }
+
+    /** PERF-PLAN 2.4: the display mode whose refresh rate is a multiple of the frame limit (rdvk
+     *  present.cpp paces to PORT_OPTION_FPS_LIMIT): 120 Hz for 60 and 40, 90 Hz for 45, 60 Hz for 30.
+     *  The native ANativeWindow_setFrameRate vote alone left this phone at 60 Hz (2026-11-21), so the
+     *  window also names the mode.  debug.prey.fpslimit overrides the launcher option, as in app.c. */
+    private void preferRefreshRate() {
+        try {
+            String prop = (String) Class.forName("android.os.SystemProperties").getMethod("get", String.class)
+                .invoke(null, "debug.prey.fpslimit");
+            String option = Os.getenv("PORT_OPTION_FPS_LIMIT");
+            int limit = 60;
+            if (prop != null && !prop.isEmpty()) limit = Integer.parseInt(prop.trim());
+            else if (option != null && !option.isEmpty()) limit = Integer.parseInt(option.trim());
+            float want = limit == 45 ? 90f : limit == 30 ? 60f : 120f;
+            android.view.Display display = getWindowManager().getDefaultDisplay();
+            android.view.Display.Mode current = display.getMode(), best = null;
+            for (android.view.Display.Mode m : display.getSupportedModes()) {
+                if (m.getPhysicalWidth() != current.getPhysicalWidth() || m.getPhysicalHeight() != current.getPhysicalHeight()) continue;
+                if (Math.abs(m.getRefreshRate() - want) < 1f) { best = m; break; }
+            }
+            if (best == null) { Log.i("PreyPort", "PREY_DISPLAY_MODE none for " + want + " Hz"); return; }
+            WindowManager.LayoutParams attrs = getWindow().getAttributes();
+            attrs.preferredDisplayModeId = best.getModeId();
+            attrs.preferredRefreshRate = best.getRefreshRate();
+            getWindow().setAttributes(attrs);
+            Log.i("PreyPort", "PREY_DISPLAY_MODE limit=" + limit + " mode=" + best.getModeId() + " hz=" + best.getRefreshRate());
+        } catch (Exception | LinkageError e) {
+            Log.w("PreyPort", "PREY_DISPLAY_MODE failed", e);
+        }
+    }
+
+    @Override protected void onCreate(Bundle state) {
+        try {
+            launch = Launch.attach(this);
+            launch.starting();
+        } catch (RuntimeException error) {
+            Log.w("PreyPort", "launcher state unavailable", error);
+            launch = null;
+        }
+        russian = "ru".equals(Launch.language(this));
+        launchRenderScale = launch != null ? launch.option("render_scale") : Os.getenv("PORT_OPTION_RENDER_SCALE");
+        prepareGraphicsPreset();
+        // app.c turns the game's own force feedback option on in the profile when the phone vibrates.
+        setPortEnv("PORT_PHONE_VIBRATION", portPrefs().getBoolean("phoneVibration", true) ? "1" : "0");
+        publishPreorderEnv();
+        setPortEnv("PORT_OPTION_RENDER_SCALE", Integer.toString(getRenderScalePercent()));
+        setPortEnv("PORT_RESOLUTION_HEIGHT", Integer.toString(getResolutionHeight()));
+        publishPortSettings();
+        fpsLevel = startFpsLevel();
+        super.onCreate(state);
+        nativeVirtualGamepad(portPrefs().getBoolean("phoneVibration", true));
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        preferRefreshRate();
+        if (Build.VERSION.SDK_INT >= 33) {
+            /* targetSdk 36+: Android 16 no longer sends KEYCODE_BACK or onBackPressed by default.
+             * The back gesture must not close the running game; it is the game's own Back. */
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::gameBack);
+        }
+    }
+
+    /** System back gesture: Backspace in pointer menus (the "Назад" prompt: closes context
+     *  menus, popups and the inventory, also while a tutorial step locks the inventory key),
+     *  Escape (pause) in play. Never finishes the activity. */
+    private void gameBack() {
+        boolean play = gameplay();
+        Log.i("PreyPort", "PREY_BACK " + (play ? "pause" : "menu"));
+        press(play ? KeyEvent.KEYCODE_ESCAPE : KeyEvent.KEYCODE_DEL);
+    }
+
+    /** Native code (app.c) calls this once, after the first presented frame. Any thread. */
+    public void onFirstFrame() {
+        runOnUiThread(() -> {
+            if (launch != null) launch.firstFrame(null);
+            if (!isFinishing() && touch == null) addTouchControls();
+            Log.i("PreyPort", "PREY_FIRST_FRAME");
+        });
+    }
+
+    /** Native code (app.c) when the selected renderer failed: it did not start (driver library missing or
+     *  refused, wrong identity, instance/device/swapchain creation failed, a feature missing) or the GPU
+     *  device was lost. The launcher's renderer failure policy: no switch here; the record, then the
+     *  launcher offers the next renderer of its list. Any thread; it does not return. */
+    public void onRendererFailed(String reason, boolean deviceLost) {
+        Log.w("PreyPort", "PREY_RENDERER_FAILED lost=" + deviceLost + " " + reason);
+        Launch.rendererFailed(this, reason, deviceLost);
+    }
+
+    /** The retail Mooncrash menu action is intercepted before it can restart the game. */
+    public void onMooncrashUnavailable() {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || (mooncrashDialog != null && mooncrashDialog.isShowing())) return;
+            mooncrashDialog = new AlertDialog.Builder(this)
+                .setTitle("Prey: Mooncrash")
+                .setMessage(tr("The game is not installed and is not yet supported by this port.",
+                               "Игра не установлена и пока не поддерживается этим портом."))
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
+        });
+    }
+
+    /** The game's Port settings row calls this from the native UI bridge. */
+    public void onPortSettings() {
+        runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) showPortSettings(); });
+    }
+
+    private volatile boolean guestExited;
+
+    /** Called on the guest thread. The exit import may end this process as soon as we return. */
+    public int onGameExit(int code) {
+        guestExited = true;
+        PreyLauncherChoices.recordExit(this, code);
+        Log.i("PreyPort", "PREY_GAME_EXIT code=" + code);
+        finishAndRemoveTask();
+        return 1;
+    }
+
+    private String tr(String en, String ru) { return russian ? ru : en; }
+
+    private int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+
+    private GradientDrawable plate(int fill, int border) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(fill);
+        drawable.setStroke(dp(1), border);
+        return drawable;
+    }
+
+    private TextView text(String title, int size, int color) {
+        TextView view = new TextView(this);
+        view.setText(title);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        view.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        return view;
+    }
+
+    private TextView button(String title, Runnable action) {
+        TextView view = text(title, 15, 0xffe6e6e6);
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_pressed}, plate(0xffe6e6e6, 0xffffffff));
+        states.addState(new int[]{}, plate(0x00000000, 0xffd0d0d0));
+        view.setBackground(states);
+        view.setTextColor(new android.content.res.ColorStateList(
+                new int[][]{{android.R.attr.state_pressed}, {}}, new int[]{0xff101010, 0xffe6e6e6}));
+        view.setGravity(Gravity.CENTER);
+        view.setMinHeight(dp(44));
+        view.setPadding(dp(14), dp(6), dp(14), dp(6));
+        view.setFocusable(true);
+        view.setOnClickListener(v -> action.run());
+        return view;
+    }
+
+    /** Prey's ◀ ▶ value arrows: grey, white while pressed, no box. */
+    private TextView arrow(String glyph, Runnable action) {
+        TextView view = text(glyph, 16, 0xff9a9a9a);
+        view.setTextColor(new android.content.res.ColorStateList(
+                new int[][]{{android.R.attr.state_pressed}, {}}, new int[]{0xffffffff, 0xff9a9a9a}));
+        view.setGravity(Gravity.CENTER);
+        view.setMinWidth(dp(48));
+        view.setMinHeight(dp(40));
+        view.setFocusable(true);
+        view.setOnClickListener(v -> action.run());
+        return view;
+    }
+
+    private final TouchControls.Host touchHost = new TouchControls.Host() {
+        @Override public boolean russian() { return russian; }
+        @Override public SharedPreferences settings() { return portPrefs(); }
+        @Override public SharedPreferences layout() { return getSharedPreferences("prey_touch_layout", MODE_PRIVATE); }
+        @Override public void pause() { press(KeyEvent.KEYCODE_ESCAPE); }
+        @Override public void menu() { }
+        @Override public void portSettings() { showPortSettings(); }
+        @Override public void editLayout() { openLayoutEditor(portPrefs().getInt("touch_scale", 100)); }
+    };
+
+    private void addTouchControls() {
+        /* Window order is drawing order: the FPS counter under the touch controls, the tools on top. */
+        fpsPanel = new android.widget.FrameLayout(this);
+        WindowManager.LayoutParams fpsWindow = panel(-1, -1, Gravity.TOP | Gravity.START);
+        fpsWindow.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        fpsWindow.y = dp(64);
+        getWindowManager().addView(fpsPanel, fpsWindow);
+        touch = new TouchControls(this, touchHost, true);
+        touch.setVisibility(View.GONE);
+        touchWindow = panel(-1, -1, Gravity.FILL);
+        touchWindow.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        getWindowManager().addView(touch, touchWindow);
+        applyFpsCounter(fpsLevel);
+        uiHandler.post(uiModePoll);
+    }
+
+    private WindowManager.LayoutParams panel(int width, int height, int gravity) {
+        WindowManager.LayoutParams p = new WindowManager.LayoutParams(width, height,
+                WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL |
+                WindowManager.LayoutParams.FLAG_SPLIT_TOUCH | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT);
+        p.gravity = gravity;
+        p.token = getWindow().getDecorView().getWindowToken();
+        return p;
+    }
+
+    private void setGameplay(boolean enabled) {
+        if (touch == null) return;
+        if (enabled) touchWindow.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        else touchWindow.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        getWindowManager().updateViewLayout(touch, touchWindow);
+        touch.setVisibility(enabled ? View.VISIBLE : View.GONE);
+        touch.setPlaying(enabled);
+        Log.i("PreyPort", "PREY_TOUCH_CONTROLS shown=" + (enabled ? 1 : 0));
+        updatePointerCapture();
+    }
+
+    private boolean gameplay() { return touch != null && touch.getVisibility() == View.VISIBLE; }
+
+    /* ------------------------------------------------------------ mouse */
+    private int pointerChecks;
+    private static boolean mouseConnected() {
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            android.view.InputDevice device = android.view.InputDevice.getDevice(id);
+            if (device != null && !device.isVirtual() &&
+                    (device.getSources() & android.view.InputDevice.SOURCE_MOUSE) == android.view.InputDevice.SOURCE_MOUSE) return true;
+        }
+        return false;
+    }
+    /** In play a real mouse is captured: relative motion turns the camera (app.c MOUSE_RELATIVE);
+     *  in menus it is released and points as usual. */
+    private void updatePointerCapture() {
+        View decor = getWindow().getDecorView();
+        boolean want = gameplay() && hasWindowFocus() && mouseConnected();
+        if (want && !decor.hasPointerCapture()) { decor.requestPointerCapture(); Log.i("PreyPort", "PREY_POINTER_CAPTURE on"); }
+        else if (!want && decor.hasPointerCapture()) { decor.releasePointerCapture(); Log.i("PreyPort", "PREY_POINTER_CAPTURE off"); }
+    }
+
+    // Retain the previous render/overlay scale preferences across APK updates.
+    private SharedPreferences portPrefs() { return getSharedPreferences("prey_graphics", MODE_PRIVATE); }
+
+    /** Launcher option potato_graphics (port.json): in-game specs all Low, bilinear upscaling,
+     *  extra cvars below Low (win64.c prey_potato_args); render scale untouched. */
+    private boolean potatoGraphics() {
+        String value = null;
+        try { if (launch != null) value = launch.option("potato_graphics"); }
+        catch (RuntimeException error) { Log.w("PreyPort", "potato_graphics option", error); }
+        if (value == null || value.isEmpty()) value = Os.getenv("PORT_OPTION_POTATO_GRAPHICS");
+        return "1".equals(value);
+    }
+
+    private void prepareGraphicsPreset() {
+        if (potatoGraphics()) {
+            setPortEnv("PORT_OPTION_POTATO_GRAPHICS", "1");
+            setPortEnv("PORT_OPTION_UPSCALER", "bilinear");
+            String profile = nativeProfileName();
+            try {
+                java.nio.file.Path cfg = getFilesDir().toPath().resolve(profile)
+                        .resolve("Saved Games/Arkane Studios/Prey/game.cfg");
+                Log.i("PreyPort", "PREY_POTATO profile=" + profile + " result=" + GraphicsPreset.forceLowest(cfg));
+            } catch (java.io.IOException error) {
+                Log.w("PreyPort", "PREY_POTATO profile=" + profile, error);
+            }
+            return;
+        }
+        int spec = nativeDefaultGraphicsSpec();
+        if (spec == 0) return;
+        String profile = nativeProfileName();
+        String key = "graphicsDefaultV2." + profile;
+        boolean migratePrevious = !portPrefs().getBoolean(key, false);
+        try {
+            java.nio.file.Path cfg = getFilesDir().toPath().resolve(profile)
+                    .resolve("Saved Games/Arkane Studios/Prey/game.cfg");
+            String result = GraphicsPreset.prepare(cfg, spec, migratePrevious);
+            if (migratePrevious) portPrefs().edit().putBoolean(key, true).apply();
+            Log.i("PreyPort", "PREY_GRAPHICS_DEFAULT profile=" + profile + " result=" + result);
+        } catch (java.io.IOException error) {
+            Log.w("PreyPort", "PREY_GRAPHICS_DEFAULT profile=" + profile, error);
+        }
+    }
+
+    private void setPortEnv(String name, String value) {
+        try { Os.setenv(name, value, true); }
+        catch (android.system.ErrnoException error) { Log.w("PreyPort", name, error); }
+    }
+
+    /* ------------------------------------------------------------ FPS counter */
+    /** 0 off, 1 selected HUD rows, 2 legacy system lines. The launcher's option
+     *  (port.json fps_counter) when the launcher started the game, else the last in-game choice. */
+    private int startFpsLevel() {
+        String value = null;
+        try { if (launch != null) value = launch.option("fps_counter"); }
+        catch (RuntimeException error) { Log.w("PreyPort", "fps_counter option", error); }
+        if (value == null || value.isEmpty()) value = Os.getenv("PORT_OPTION_FPS_COUNTER");
+        if (value == null || value.isEmpty()) value = portPrefs().getString("fps_counter", "0");
+        int level = "0".equals(value) ? 0 : "2".equals(value) ? 2 : 1;
+        portPrefs().edit().putString("fps_counter", Integer.toString(level)).apply();
+        return level;
+    }
+
+    private void applyFpsCounter(int level) {
+        fpsLevel = level;
+        if (fpsPanel == null) return;
+        if (fps != null) {
+            fps.stop();
+            fpsPanel.removeView(fps);
+        }
+        fps = com.prey.staticrecomp.launcher.FpsOverlay.create(this, Integer.toString(level), GameActivity::nativeFrameTimes,
+            () -> Os.getenv("PORT_RENDERER"), () -> 0, null);
+        if (fps != null) {
+            fpsPanel.addView(fps);
+            fps.start();
+        }
+    }
+
+    private JSONObject portSpec() throws Exception {
+        try (InputStream in = getAssets().open("launcher/port.json")) {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            for (int n; (n = in.read(buffer)) != -1;) bytes.write(buffer, 0, n);
+            return new JSONObject(bytes.toString("UTF-8"));
+        }
+    }
+
+    private String title(JSONObject json, String field) {
+        JSONObject translations = json.optJSONObject(field);
+        return translations == null ? json.optString(field) : translations.optString(Launch.language(this), translations.optString("en"));
+    }
+
+    private RunnableChoice addPortChoice(LinearLayout content, String key, String label, JSONArray choices, String valueKey) throws Exception {
+        String[] labels = new String[choices.length() + 1], values = new String[labels.length];
+        values[0] = "";
+        labels[0] = tr("Default", "По умолчанию");
+        String current = PreyLauncherChoices.get(this, key);
+        int index = 0;
+        for (int i = 0; i < choices.length(); ++i) {
+            JSONObject opt = choices.getJSONObject(i);
+            values[i + 1] = opt.getString(valueKey);
+            labels[i + 1] = title(opt, "title");
+            if (current.equals(values[i + 1])) index = i + 1;
+            // A renderer saved under an older id (native_turnip, native_vulkan, ...) is the mode
+            // that lists it in its port.json aliases.
+            JSONArray aliases = opt.optJSONArray("aliases");
+            for (int a = 0; aliases != null && a < aliases.length(); ++a)
+                if (current.equals(aliases.optString(a))) index = i + 1;
+        }
+        int[] value = {index};
+        stepper(content, label, () -> labels[value[0]], step -> {
+            int next = Math.floorMod(value[0] + step, labels.length);
+            if ("renderer".equals(key)) {
+                while (next != value[0] && com.prey.staticrecomp.launcher.PreyLauncherHooks.rendererProblem(this, values[next]) != null)
+                    next = Math.floorMod(next + step, labels.length);
+            }
+            value[0] = next;
+        });
+        return prefs -> prefs.put(key, values[value[0]]);
+    }
+
+    private interface RunnableChoice { void save(java.util.Map<String, String> prefs); }
+
+    private void stepper(LinearLayout panel, String label, java.util.function.Supplier<String> value,
+                         java.util.function.IntConsumer change) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(3), dp(4), dp(3));
+        StateListDrawable rowStates = new StateListDrawable();
+        rowStates.addState(new int[]{android.R.attr.state_pressed}, plate(0x66808080, 0x00000000));
+        rowStates.addState(new int[]{}, plate(0x14ffffff, 0x00000000));
+        row.setBackground(rowStates);
+        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
+        layout.bottomMargin = dp(4);
+        panel.addView(row, layout);
+        TextView heading = text(label, 14, 0xff9a9a9a);
+        row.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView selected = text(value.get(), 14, 0xffffffff);
+        selected.setGravity(Gravity.CENTER);
+        TextView left = arrow("◀", () -> { change.accept(-1); selected.setText(value.get()); });
+        left.setContentDescription(tr("Previous: ", "Назад: ") + label);
+        row.addView(left);
+        row.addView(selected, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView right = arrow("▶", () -> { change.accept(1); selected.setText(value.get()); });
+        right.setContentDescription(tr("Next: ", "Далее: ") + label);
+        row.addView(right);
+    }
+
+    /** A stepper over fixed labels; index[0] holds the choice. */
+    private void choice(LinearLayout panel, String label, String[] labels, int[] index) {
+        index[0] = Math.max(0, Math.min(labels.length - 1, index[0]));
+        stepper(panel, label, () -> labels[index[0]], step -> index[0] = Math.floorMod(index[0] + step, labels.length));
+    }
+
+    private void heading(LinearLayout panel, String title) {
+        TextView view = text(title.toUpperCase(java.util.Locale.ROOT), 13, 0xffe6e6e6);
+        view.setLetterSpacing(.08f);
+        view.setPadding(dp(4), dp(14), dp(4), dp(4));
+        panel.addView(view);
+        View line = new View(this);
+        line.setBackgroundColor(0x80ffffff);
+        LinearLayout.LayoutParams lineLayout = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
+        lineLayout.bottomMargin = dp(6);
+        panel.addView(line, lineLayout);
+    }
+
+    private static float prefFloat(SharedPreferences p, String key, float fallback) {
+        try { return p.getFloat(key, fallback); } catch (ClassCastException wrongType) { return fallback; }
+    }
+    private static int prefInt(SharedPreferences p, String key, int fallback) {
+        try { return p.getInt(key, fallback); } catch (ClassCastException wrongType) { return fallback; }
+    }
+    private static String percent(int value) { return value + "%"; }
+    /** Look sensitivity in percent of one mouse count per dp: steps of 10 up to 200, then 20. */
+    private static int lookStep(int value, int step) {
+        int size = step > 0 ? (value >= 200 ? 20 : 10) : (value > 200 ? 20 : 10);
+        return Math.max(20, Math.min(400, value + size * step));
+    }
+
+    // JNI instance getters. A zero resolution height keeps the current display mode.
+    public boolean getCrosshairCentered() { return portPrefs().getBoolean("crosshairCentered", false); }
+    public int getUiScalePercent() { return Math.max(50, Math.min(150, prefInt(portPrefs(), "uiScale", 100))); }
+    public boolean getMenuTiltByGyro() { return portPrefs().getBoolean("menuTiltByGyro", true); }
+    public int getShadowMode() {
+        if (potatoGraphics()) return 0; /* potato: the game's own Low shadows, no port shadow floors */
+        return Math.max(0, Math.min(2, prefInt(portPrefs(), "shadowMode", 0)));
+    }
+    public boolean getCheatsEnabled() { return portPrefs().getBoolean("cheatsEnabled", false); }
+    /** Default on: EntitlementLibrary SteamID 550030 and Cosmonaut pack 601820. */
+    public boolean getPreorderBonus() { return portPrefs().getBoolean("preorderBonus", true); }
+    private void publishPreorderEnv() {
+        boolean on = getPreorderBonus();
+        setPortEnv("PORT_OPTION_PREORDER", on ? "1" : "0");
+        Log.i("PreyPort", "PREY_DLC preorder=" + (on ? 1 : 0) + " appid=550030,601820");
+    }
+    public int getResolutionHeight() { return prefInt(portPrefs(), "resolutionHeight", 0); }
+    public int getRenderScalePercent() {
+        int override = prefInt(portPrefs(), "render_scale", 0);
+        return override >= 25 && override <= 100 ? override : launcherRenderScale();
+    }
+    private static final int[] DISPLAY_HEIGHTS = {0, 720, 900, 1080};
+
+    // Called synchronously by the two retail list widgets. Each edit also feeds
+    // the Android panel and the next launch's render and output settings.
+    public int retailDisplayOption(int operation) {
+        boolean resolution = operation >= 9;
+        int step = resolution ? operation - 10 : operation;
+        int current = resolution ? getResolutionHeight() : getRenderScalePercent();
+        if (step != -1 && step != 1) return current;
+        int next;
+        if (resolution) {
+            int index = 0;
+            for (int i = 1; i < DISPLAY_HEIGHTS.length; i++) if (DISPLAY_HEIGHTS[i] == current) index = i;
+            next = DISPLAY_HEIGHTS[(index + step + DISPLAY_HEIGHTS.length) % DISPLAY_HEIGHTS.length];
+        } else {
+            next = current + step * 5;
+            if (next < 25) next = 100;
+            if (next > 100) next = 25;
+        }
+        String key = resolution ? "resolutionHeight" : "render_scale";
+        portPrefs().edit().putInt(key, next).apply();
+        Log.i("PreyPort", "PREY_RETAIL_DISPLAY " + key + "=" + next);
+        return next;
+    }
+    private int launcherRenderScale() {
+        String value = launchRenderScale;
+        if (value != null && !"auto".equals(value)) try {
+            int scale = Integer.parseInt(value);
+            if (scale >= 25 && scale <= 100) return scale;
+        } catch (NumberFormatException ignored) { }
+        android.view.Display.Mode mode = getWindowManager().getDefaultDisplay().getMode();
+        return nativeDefaultRenderScale((long) mode.getPhysicalWidth() * mode.getPhysicalHeight());
+    }
+
+    private void showCheats(java.util.ArrayList<Integer> selected) {
+        int available = nativeCheatChoices();
+        String[] names = {tr("Toggle flight", "Переключить полёт"),
+                tr("Toggle infinite ammo", "Переключить бесконечные патроны"),
+                tr("Give one medkit", "Дать аптечку"), tr("Give one Psi hypo", "Дать пси-гипоспрей"),
+                tr("Give 12 neuromods", "Дать 12 нейромодов"), tr("Give one suit repair kit", "Дать комплект ремонта костюма"),
+                tr("Toggle infinite neuromods", "Переключить бесконечные нейромоды"),
+                tr("Toggle half speed", "Переключить замедление времени вдвое"),
+                tr("Give crafting materials", "Дать материалы для фабрикатора"),
+                tr("Restore full health", "Восстановить здоровье полностью")};
+        java.util.ArrayList<String> labels = new java.util.ArrayList<>();
+        java.util.ArrayList<Integer> ids = new java.util.ArrayList<>();
+        for (int i = 0; i < names.length; ++i) if ((available & (1 << i)) != 0) {
+            ids.add(i);
+            labels.add(names[i]);
+        }
+        AlertDialog.Builder picker = new AlertDialog.Builder(this).setTitle(tr("Cheats", "Читы"))
+                .setNegativeButton(tr("Back", "Назад"), null);
+        if (ids.isEmpty()) picker.setMessage(tr("Load a game to use cheats.", "Загрузите игру для использования читов."));
+        else picker.setItems(labels.toArray(new String[0]), (dialog, which) -> {
+            int id = ids.get(which);
+            String message;
+            if (getCheatsEnabled()) {
+                message = nativeQueueCheat(id) ? tr("Command queued", "Команда в очереди") :
+                        tr("Command unavailable", "Команда недоступна");
+            } else {
+                selected.add(id);
+                message = tr("Press Apply to use cheat", "Нажмите «Применить», чтобы использовать чит");
+            }
+            android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show();
+        });
+        picker.show();
+    }
+
+    void showPortSettings() {
+        if (touch == null || isFinishing() || portDialogs > 0) return;
+        ++portDialogs;
+        setGameplay(false);
+        SharedPreferences prefs = portPrefs();
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        final int launcherPercent = launcherRenderScale();
+        int[] center = {getCrosshairCentered() ? 1 : 0}, uiScale = {getUiScalePercent()};
+        int[] menuTilt = {getMenuTiltByGyro() ? 1 : 0}, shadows = {getShadowMode()};
+        int[] cheats = {getCheatsEnabled() ? 1 : 0};
+        int[] preorder = {getPreorderBonus() ? 1 : 0};
+        int[] heights = DISPLAY_HEIGHTS, resolution = {0};
+        for (int i = 1; i < heights.length; ++i) if (heights[i] == getResolutionHeight()) resolution[0] = i;
+        int[] autoSprint = {prefs.getBoolean("stickSprint", true) ? 1 : 0};
+        int[] weaponTap = {prefInt(prefs, "weaponTap", 1)};
+        int[] weaponWheel = {prefs.getBoolean("weaponWheel", true) ? 1 : 0};
+        int[] weaponSwipe = {prefs.getBoolean("weaponSwipe", true) ? 1 : 0};
+        int[] weaponButtons = {prefs.getBoolean("weaponButtons", false) ? 1 : 0};
+        int[] allButtons = {prefs.getBoolean("showAllGameButtons", false) ? 1 : 0};
+        int[] render = {prefs.getInt("render_scale", 0)};
+        int[] controls = {Math.max(50, Math.min(150, prefs.getInt("touch_scale", 100)))};
+        int[] counter = {fpsLevel > 0 ? 1 : 0};
+        int[] look = {Math.round(100 * Math.max(.2f, Math.min(4, prefFloat(prefs, "touchSensitivity", 1))))};
+        int[] accel = {prefs.getBoolean("touchAcceleration", true) ? 1 : 0};
+        int[] invert = {prefs.getBoolean("touchInvertY", false) ? 1 : 0};
+        int[] stick = {prefInt(prefs, "touchStick", TouchControls.STICK_FLOATING)};
+        int[] gyroMode = {prefInt(prefs, "touchGyroMode", TouchControls.GYRO_OFF)};
+        int[] gyro = {Math.round(100 * Math.max(.1f, Math.min(5, prefFloat(prefs, "touchGyroSensitivity", 1))))};
+        int[] opacity = {Math.round(100 * Math.max(.2f, Math.min(1, prefFloat(prefs, "touchOpacity", .65f))))};
+        int[] hand = {prefs.getBoolean("touchLeftHanded", false) ? 1 : 0};
+        int[] vibration = {prefs.getBoolean("phoneVibration", true) ? 1 : 0};
+        int[] strength = {Math.max(10, Math.min(200, prefInt(prefs, "vibrationStrength", VIBRATION_STRENGTH_DEFAULT)))};
+        String[] onOff = {tr("Off", "Выкл."), tr("On", "Вкл.")};
+
+        heading(panel, tr("Display", "Экран"));
+        stepper(panel, tr("Render scale (restart)", "Масштаб рендера (после перезапуска)"),
+                () -> render[0] == 0 ? tr("Auto: ", "Авто: ") + launcherPercent + "%" : render[0] + "%", step -> {
+                    int next = render[0] == 0 ? (step > 0 ? 25 : 100) : render[0] + 5 * step;
+                    render[0] = next < 25 || next > 100 ? 0 : next;
+                });
+        choice(panel, tr("Resolution (restart)", "Разрешение (после перезапуска)"), new String[]{tr("Display default", "Как у экрана"),
+            "720p", "900p", "1080p"}, resolution);
+        stepper(panel, tr("UI scale", "Масштаб интерфейса"), () -> percent(uiScale[0]),
+            step -> uiScale[0] = Math.max(50, Math.min(150, uiScale[0] + 5 * step)));
+        choice(panel, tr("Centered crosshair", "Прицел по центру"), onOff, center);
+        choice(panel, tr("Menu tilt by gyro", "Наклон меню гироскопом"), onOff, menuTilt);
+        choice(panel, tr("Shadows", "Тени"), new String[]{tr("Game default", "Как в игре"), onOff[0], onOff[1]}, shadows);
+        choice(panel, tr("FPS counter", "Счётчик FPS"), new String[]{tr("Off", "Выключен"),
+            tr("On", "Включен")}, counter);
+
+        heading(panel, tr("Touch controls", "Сенсорное управление"));
+        stepper(panel, tr("Touch controls scale", "Масштаб сенсорного интерфейса"),
+                () -> controls[0] + "%", step -> controls[0] = Math.max(50, Math.min(150, controls[0] + 5 * step)));
+        stepper(panel, tr("Control opacity", "Непрозрачность кнопок"),
+                () -> percent(opacity[0]), step -> opacity[0] = Math.max(20, Math.min(100, opacity[0] + 5 * step)));
+        stepper(panel, tr("Look sensitivity", "Чувствительность обзора"),
+                () -> percent(look[0]), step -> look[0] = lookStep(look[0], step));
+        choice(panel, tr("Look acceleration", "Ускорение обзора"), onOff, accel);
+        choice(panel, tr("Invert look up/down", "Инверсия обзора по вертикали"), onOff, invert);
+        choice(panel, tr("Movement", "Движение"), new String[]{tr("Floating stick", "Плавающий стик"),
+            tr("Fixed stick", "Неподвижный стик"), tr("W/A/S/D cross", "Крестовина W/A/S/D")}, stick);
+        choice(panel, tr("Sprint by stick deflection", "Бег при отклонении стика"), onOff, autoSprint);
+        choice(panel, tr("Tap weapon button", "Касание кнопки оружия"),
+            new String[]{onOff[0], tr("Last weapon", "Последнее оружие"), tr("Next weapon", "Следующее оружие")}, weaponTap);
+        choice(panel, tr("Hold for weapon wheel", "Удержание для колеса оружия"), onOff, weaponWheel);
+        choice(panel, tr("Swipe weapon button to switch", "Смена оружия свайпом по кнопке"), onOff, weaponSwipe);
+        choice(panel, tr("Previous and next weapon buttons", "Кнопки предыдущего и следующего оружия"), onOff, weaponButtons);
+        choice(panel, tr("Show all game buttons", "Показывать все игровые кнопки"), onOff, allButtons);
+        choice(panel, tr("Gyroscope aim", "Прицел гироскопом"), new String[]{tr("Off", "Выкл."),
+            tr("While firing or Psi", "При стрельбе или пси"), tr("Always", "Всегда")}, gyroMode);
+        stepper(panel, tr("Gyroscope sensitivity", "Чувствительность гироскопа"),
+                () -> percent(gyro[0]), step -> gyro[0] = Math.max(10, Math.min(500, gyro[0] + 10 * step)));
+        choice(panel, tr("Left-handed layout", "Раскладка для левши"), onOff, hand);
+        choice(panel, tr("Vibration on the phone (applies on restart)",
+            "Вибрация телефона (после перезапуска)"), onOff, vibration);
+        stepper(panel, tr("Vibration strength", "Сила вибрации"),
+                () -> percent(strength[0]), step -> strength[0] = Math.max(10, Math.min(200, strength[0] + 10 * step)));
+
+        heading(panel, tr("Game", "Игра"));
+        choice(panel, tr("Pre-order bonus (restart)", "Бонус за предзаказ (после перезапуска)"), onOff, preorder);
+        java.util.ArrayList<Integer> selectedCheats = new java.util.ArrayList<>();
+        View picker = button(tr("Choose cheat", "Выбрать чит"), () -> showCheats(selectedCheats));
+        stepper(panel, tr("Cheats enabled", "Включить читы"), () -> onOff[cheats[0]], step -> {
+            cheats[0] = 1 - cheats[0];
+            picker.setVisibility(cheats[0] == 1 ? View.VISIBLE : View.GONE);
+            if (cheats[0] == 0) selectedCheats.clear();
+        });
+        panel.addView(picker);
+        picker.setVisibility(cheats[0] == 1 ? View.VISIBLE : View.GONE);
+        java.util.ArrayList<RunnableChoice> choices = new java.util.ArrayList<>();
+        try {
+            JSONObject spec = portSpec();
+            JSONArray options = spec.getJSONArray("options");
+            for (int i = 0; i < options.length(); ++i) {
+                JSONObject option = options.getJSONObject(i);
+                String key = option.getString("key");
+                if (key.equals("game_language") || key.equals("model_detail"))
+                    choices.add(addPortChoice(panel, key, title(option, "title"), option.getJSONArray("choices"), "value"));
+            }
+            choices.add(addPortChoice(panel, "renderer", tr("Vulkan driver", "Драйвер Vulkan"), spec.getJSONObject("renderers").getJSONArray("modes"), "id"));
+        } catch (Exception error) { Log.w("PreyPort", "port option definitions", error); }
+        panel.addView(text(tr("Extra languages require the original PC packs. "
+                + "Hold Pause to edit the touch layout.",
+                "Для других языков нужны оригинальные пакеты ПК-версии. "
+                + "Удерживайте «Паузу», чтобы изменить раскладку."),
+                13, 0xff9a9a9a));
+        Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setBackground(plate(0xf2080a0d, 0x00000000));
+        shell.setPadding(dp(16), dp(12), dp(16), dp(12));
+        TextView titleView = text("ANDROID", 26, 0xffffffff);
+        titleView.setLetterSpacing(.12f);
+        titleView.setGravity(Gravity.CENTER_HORIZONTAL);
+        shell.addView(titleView, new LinearLayout.LayoutParams(-1, -2));
+        TextView subtitle = text(tr("PORT SETTINGS", "НАСТРОЙКИ ПОРТА"), 13, 0xff9a9a9a);
+        subtitle.setLetterSpacing(.1f);
+        subtitle.setGravity(Gravity.CENTER_HORIZONTAL);
+        shell.addView(subtitle, new LinearLayout.LayoutParams(-1, -2));
+        View topLine = new View(this);
+        topLine.setBackgroundColor(0xb0ffffff);
+        LinearLayout.LayoutParams topLayout = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
+        topLayout.topMargin = dp(8);
+        shell.addView(topLine, topLayout);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(panel);
+        shell.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout footer = new LinearLayout(this);
+        footer.setGravity(Gravity.END);
+        footer.setPadding(0, dp(10), 0, 0);
+        java.util.function.Supplier<LinearLayout.LayoutParams> gap = () -> {
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
+            p.leftMargin = dp(10);
+            return p;
+        };
+        footer.addView(button(tr("Touch layout", "Раскладка"), () -> openLayoutEditor(controls[0])), gap.get());
+        footer.addView(button(tr("Cancel", "Отмена"), dialog::dismiss), gap.get());
+        footer.addView(button(tr("Apply", "Применить"), () -> {
+            java.util.Map<String, String> launcherChoices = new java.util.HashMap<>();
+            for (RunnableChoice choice : choices) choice.save(launcherChoices);
+            String rendererProblem = com.prey.staticrecomp.launcher.PreyLauncherHooks.rendererProblem(this, launcherChoices.get("renderer"));
+            if (rendererProblem != null) {
+                android.widget.Toast.makeText(this, rendererProblem, android.widget.Toast.LENGTH_LONG).show();
+                return;
+            }
+            // The launcher shows and exports the same FPS counter choice.
+            if (counter[0] != (fpsLevel > 0 ? 1 : 0)) launcherChoices.put("fps_counter", Integer.toString(counter[0]));
+            if (!PreyLauncherChoices.save(this, launcherChoices)) {
+                android.widget.Toast.makeText(this, tr("Could not save launcher choices", "Не удалось сохранить параметры запуска"), android.widget.Toast.LENGTH_LONG).show();
+                return;
+            }
+            SharedPreferences.Editor edit = prefs.edit().putInt("touch_scale", controls[0])
+                .putString("fps_counter", Integer.toString(counter[0]))
+                .putFloat("touchSensitivity", look[0] / 100f)
+                .putBoolean("crosshairCentered", center[0] == 1)
+                .putInt("uiScale", uiScale[0])
+                .putBoolean("menuTiltByGyro", menuTilt[0] == 1)
+                .putInt("shadowMode", shadows[0])
+                .putBoolean("cheatsEnabled", cheats[0] == 1)
+                .putBoolean("preorderBonus", preorder[0] == 1)
+                .putInt("resolutionHeight", heights[resolution[0]])
+                .putBoolean("stickSprint", autoSprint[0] == 1)
+                .putInt("weaponTap", weaponTap[0])
+                .putBoolean("weaponWheel", weaponWheel[0] == 1)
+                .putBoolean("weaponSwipe", weaponSwipe[0] == 1)
+                .putBoolean("weaponButtons", weaponButtons[0] == 1)
+                .putBoolean("showAllGameButtons", allButtons[0] == 1)
+                .putBoolean("touchAcceleration", accel[0] == 1)
+                .putBoolean("touchInvertY", invert[0] == 1)
+                .putInt("touchStick", stick[0])
+                .putInt("touchGyroMode", gyroMode[0])
+                .putFloat("touchGyroSensitivity", gyro[0] / 100f)
+                .putFloat("touchOpacity", opacity[0] / 100f)
+                .putBoolean("touchLeftHanded", hand[0] == 1)
+                .putBoolean("phoneVibration", vibration[0] == 1)
+                .putInt("vibrationStrength", strength[0]);
+            if (render[0] == 0) edit.remove("render_scale");
+            else edit.putInt("render_scale", render[0]);
+            edit.apply();
+            publishPreorderEnv();
+            publishPortSettings();
+            for (int id : selectedCheats) if (!nativeQueueCheat(id)) {
+                android.widget.Toast.makeText(this, tr("Command unavailable", "Команда недоступна"),
+                        android.widget.Toast.LENGTH_SHORT).show();
+                break;
+            }
+            Log.i("PreyPort", "PREY_PORT_SETTINGS render=" + getRenderScalePercent() + " height=" + getResolutionHeight()
+                + " ui=" + getUiScalePercent() + " centered=" + getCrosshairCentered() + " menuTilt=" + getMenuTiltByGyro()
+                + " shadows=" + getShadowMode() + " cheats=" + getCheatsEnabled()
+                + " preorder=" + (getPreorderBonus() ? 1 : 0) + " stickSprint=" + autoSprint[0]
+                + " showAll=" + allButtons[0] + " weaponTap=" + weaponTap[0]
+                + " weaponWheel=" + weaponWheel[0] + " weaponSwipe=" + weaponSwipe[0]);
+            touch.reloadSettings();
+            nativeVirtualGamepad(vibration[0] == 1);
+            if (vibration[0] == 0 && phoneVibrator != null) { phoneVibrator.cancel(); rumbleAmplitude = 0; }
+            if (counter[0] != (fpsLevel > 0 ? 1 : 0)) applyFpsCounter(counter[0]);
+            dialog.dismiss();
+        }), gap.get());
+        shell.addView(footer);
+        dialog.setContentView(shell);
+        dialog.setOnDismissListener(d -> portDialogs = Math.max(0, portDialogs - 1));
+        dialog.show();
+        android.view.Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawableResource(android.R.color.transparent);
+            window.setLayout(Math.min(dp(760), getResources().getDisplayMetrics().widthPixels - dp(24)),
+                    getResources().getDisplayMetrics().heightPixels - dp(24));
+            window.setDimAmount(.75f);
+        }
+    }
+
+    /** The layout editor over a preview of the controls; Save reloads the live overlay. */
+    private void openLayoutEditor(int scalePercent) {
+        if (touch == null || isFinishing() || (layoutEditor != null && layoutEditor.isShowing())) return;
+        ++portDialogs;
+        setGameplay(false);
+        layoutEditor = new TouchLayoutEditor(this, touchHost, scalePercent, () -> touch.reloadSettings());
+        layoutEditor.setOnDismissListener(d -> {
+            layoutEditor = null;
+            portDialogs = Math.max(0, portDialogs - 1);
+        });
+        layoutEditor.show();
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        if (touch != null) touch.focusChanged(focused);
+        super.onWindowFocusChanged(focused);
+        updateMenuSensor();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        updateMenuSensor();
+        nativeAudioPaused(false);
+        if (fps != null && fpsLevel > 0) fps.start();
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        updateMenuSensor();
+        if (phoneVibrator != null) { phoneVibrator.cancel(); rumbleAmplitude = 0; }
+        if (touch != null) touch.release();
+        if (fps != null) fps.stop();
+        nativeAudioPaused(true);
+        super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        if (layoutEditor != null) { layoutEditor.dismiss(); layoutEditor = null; }
+        if (fps != null) fps.stop();
+        if (fpsPanel != null) getWindowManager().removeViewImmediate(fpsPanel);
+        if (touch != null) {
+            uiHandler.removeCallbacks(uiModePoll);
+            touch.release();
+            getWindowManager().removeViewImmediate(touch);
+        }
+        super.onDestroy();
+        // A returned guest entry point leaves its native globals and helper threads behind.
+        if (guestExited) android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
+    @Override public void onBackPressed() {
+        gameBack();
+    }
+}

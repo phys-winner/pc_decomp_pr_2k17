@@ -1,0 +1,21 @@
+[submodule "third_party/pcrecomp"]
+	path = third_party/pcrecomp
+	url = https://github.com/sp00nznet/pcrecomp.git
+[submodule "third_party/astcenc"]
+	path = third_party/astcenc
+	url = https://github.com/ARM-software/astc-encoder.git
+[submodule "third_party/fsr1"]
+	path = third_party/fsr1
+	url = https://github.com/GPUOpen-Effects/FidelityFX-FSR.git
+[submodule "third_party/dxvk"]
+	path = third_party/dxvk
+	url = https://github.com/doitsujin/dxvk.git
+[submodule "third_party/meshoptimizer"]
+	path = third_party/meshoptimizer
+	url = https://github.com/zeux/meshoptimizer.git
+[submodule "third_party/bcdec"]
+	path = third_party/bcdec
+	url = https://github.com/iOrange/bcdec.git
+[submodule "third_party/zlib"]
+	path = third_party/zlib
+	url = https://github.com/madler/zlib.git

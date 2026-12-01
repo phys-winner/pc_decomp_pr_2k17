@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.prey.staticrecomp" android:versionCode="1" android:versionName="0.1-dev">
+  <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="37" />
+  <uses-feature android:name="android.hardware.vulkan.level" android:required="true" android:version="1" />
+  <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+  <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+  <!-- The game's controller force feedback on the phone and the gamepad (GameActivity.onRumble). -->
+  <uses-permission android:name="android.permission.VIBRATE" />
+  <!-- launcher:manifest -->
+  <application android:label="Prey" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:appCategory="game" android:debuggable="true" android:hasCode="true" android:extractNativeLibs="true" android:largeHeap="true" android:allowBackup="false" android:allowNativeHeapPointerTagging="false" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+    <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
+    <!-- The game. The home-screen entry is the launcher (added below by tools/launcher.py). -->
+    <activity android:name="com.prey.staticrecomp.GameActivity" android:exported="true" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|density|uiMode" android:launchMode="singleTop">
+      <meta-data android:name="android.app.lib_name" android:value="prey_app" />
+    </activity>
+    <!-- launcher:application -->
+  </application>
+</manifest>

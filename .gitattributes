@@ -1,0 +1,15 @@
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+*.c text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.inc text eol=lf
+*.bin binary
+*.png binary
+*.jpg binary
+*.patch text eol=lf
+# Preserve pinned upstream notices and driver receipts byte for byte.
+licenses/** -text -whitespace
+android/launcher/drivers/** -text -whitespace
+*.patch -whitespace

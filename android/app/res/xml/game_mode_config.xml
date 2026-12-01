@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- PERF-PLAN 2.3: the game supports the system's Performance and Battery game modes (Game Dashboard /
+     game space); GameManager.getGameMode() is shown by the FPS counter. No downscaling or FPS override
+     by the system: the port has its own render scale and frame limit. -->
+<game-mode-config xmlns:android="http://schemas.android.com/apk/res/android"
+    android:supportsPerformanceGameMode="true"
+    android:supportsBatteryGameMode="true"
+    android:allowGameDownscaling="false"
+    android:allowGameFpsOverride="false" />

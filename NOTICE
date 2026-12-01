@@ -1,0 +1,20 @@
+Prey (2017) Android ARM64 port
+Copyright (C) 2026 Eugene (phys-winner)
+
+Original port code is licensed under the GNU General Public License,
+version 3 or (at your option) any later version. See LICENSE.
+SPDX-License-Identifier: GPL-3.0-or-later
+
+This program is distributed WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+Existing third-party notices and licenses take precedence for their respective
+files. See THIRD_PARTY_NOTICES.md and the APK's assets/licenses directory.
+
+Prey, its executable and DLLs, game data, artwork, audio, video, and generated
+translations of proprietary code are outside this license grant. They remain
+subject to their respective owners' rights. This grant covers original port
+code and does not relicense the game or grant rights to redistribute it.
+
+This unofficial community project is not affiliated with or endorsed by
+Arkane Studios, Bethesda Softworks, or their respective rights holders.

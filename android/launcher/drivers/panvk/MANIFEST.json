@@ -1,0 +1,77 @@
+{
+  "name": "Mesa PanVK for Mali on kbase (mali-panvk 27.0.0-devel, JimVulkan r10) with the ports' fixes",
+  "library": {
+    "file": "libvulkan_panfrost.so",
+    "sha256": "04bde80d79916b6934fda15cc2aeb0a59e2a395a4eb564f3a7dece35d5e54492",
+    "bytes": 24355056,
+    "built": "2026-11-20",
+    "abi": "arm64-v8a"
+  },
+  "source": {
+    "mali_panvk": {
+      "repository": "https://github.com/JimVulkan/mali-panvk",
+      "revision": "58f2c55854",
+      "archive_sha256": "859ad10b834886ba69ba56778bf8425337b0ca72df464e9cddefebf1e77297b9"
+    },
+    "kraid": {
+      "repository": "https://gitlab.freedesktop.org/mesa/mesa (mirror chaotic-cx/mesa-mirror)",
+      "revision": "e7371b0711bb1cd38c39d1c05e5578c445cc6bca",
+      "archive_sha256": "cc00dc4318ff456081eaff3f4762e4a049ce90bb08095e0233b56bdab6da72cb",
+      "use": "src/panfrost/compiler/kraid and the Rust support sources JimVulkan omits"
+    }
+  },
+  "patches": [
+    {
+      "file": "panvk-r10.patch",
+      "sha256": "74ae56c6eb1b7574d64e864b822008f6c848c57dbac36dd6f7f9112f18d93570",
+      "fixes": [
+        "kbase_kmod.c: CSF tiler heap out-of-memory handler (csi_handlers = BASE_CSF_TILER_OOM_EXCEPTION_FLAG): a large scene no longer loses the device when the tiler heap fills",
+        "kbase_kmod.c: older kbase CSF ABIs (1.13 tiler heap ioctl size; EXEC_INIT rejected after the JIT VA zone): the driver opens on firmware that refused the newer ioctl layout",
+        "kbase_kmod.c: a deferred flush does not wait on its own signal slot; the completed fence is exported through the CPU wait (hangs after pause/resume and with host fences)",
+        "build.sh: GRALLOC=1 build path for Android window buffers (MESA_GRALLOC_LINEAR is honoured at run time: linear buffers for displays that corrupt scaled AFBC)",
+        "pan_compiler.c: Kraid compiles fragment shaders on Valhall v11 and newer (the Bifrost fragment compiler corrupted materials there)"
+      ]
+    }
+  ],
+  "history": [
+    {
+      "sha256": "6e85bc6f076289101b9da04373f1e36640f8cb2aea6132b9f31c49cf4285a836",
+      "bytes": 24353712,
+      "shipped": "Frostpunk 0.3-dev; pinned by BioShock (dependencies-panvk.json)",
+      "patch_sha256": "0ab95a4bb86f5248be7ed276ca2486af58c962f9d1641ea7fb1ffa969de98888",
+      "note": "same Mesa base and recipe; patch of 19 Nov 2026 with the tiler OOM handler and Kraid only. Superset checked on 24 Nov 2026: both patches applied to the pinned JimVulkan archive, every line the 0ab95a4b patch adds is in the 74ae56c6 result and every line it removes is removed there too; the binary carries its patch hash in its build path, and every other printable string of 6e85bc6f is also in 04bde80d. It lacks the older-CSF-ABI, deferred-flush/fence and gralloc changes."
+    },
+    {
+      "sha256": "5785ae57d7fdb2c8fc861b9f79f93f3efbe10142fbba5ab1f595e723d231de1e",
+      "bytes": 24353872,
+      "shipped": "Frostpunk 0.3.1-dev",
+      "patch_sha256": "2b01fe6062e7fce97d19a03a318cc7dd4c1c87edad047d21b404db7fdd88a8f9",
+      "note": "also a subset of the current patch (same check)."
+    }
+  ],
+  "build": {
+    "command": "sh build_panvk.sh /path/to/android-ndk   (Linux or WSL; output in ./build, the binary as build/libvulkan_panfrost-fixed.so)",
+    "recipe_sha256": "32887e987e35eef4168efa51bf150cc49b5470e1ca7575f0161f443861e50402",
+    "built_with": {
+      "recipe": "frostpunk/tools/build_panvk.sh",
+      "recipe_sha256": "6c5cf1270f138f14c466717d7d606e3b840300e2d08dd2273008aaf51521cf0c",
+      "patch_sha256": "74ae56c6eb1b7574d64e864b822008f6c848c57dbac36dd6f7f9112f18d93570",
+      "difference": "the copy here also finds the patch beside itself and writes to ./build; the build steps are the same"
+    },
+    "toolchain": "Android NDK r29, Meson 1.7 or newer, Rust 1.85 or newer with the aarch64-linux-android target, bindgen with libclang",
+    "reproducible": "the recipe pins both source archives by SHA-256 and keys its work folder by the patch hash; the binary embeds that work path (/root/frostpunk-kraid-release-cache/frostpunk-panvk/<patch>-<kraid>, i.e. XDG_CACHE_HOME=/root/frostpunk-kraid-release-cache). The binary here was built on 20 Nov 2026 and not rebuilt for this folder."
+  },
+  "requirements": {
+    "min_android_api": 30,
+    "why_api": "the library imports C11 threads (thrd_*, mtx_*, cnd_*) of API 30",
+    "page_size": "4 KiB kernel pages only (the launcher probe refuses other sizes)",
+    "gpu": "ARM Mali / Immortalis on the kbase kernel driver (Bifrost, Valhall, CSF)",
+    "loader": "libadrenotools custom-driver hooks"
+  },
+  "licence": {
+    "file": "NOTICE.txt",
+    "sha256": "a0dda6f48f48df50c29d07e1f4721b42a6ed861010efe51296c488465179d6ac",
+    "summary": "Mesa MIT and the notices of the components compiled in"
+  },
+  "verified": "hashes of the four files against this manifest, the superset of the 6e85bc6f and 5785ae57 builds (see history), and the published APKs 0.3-dev / 0.3.1-dev / 0.3.2-dev / 0.3.2.1-dev (6e85bc6f / 5785ae57 / 04bde80d / 04bde80d): 24 Nov 2026. Device runs: frostpunk/STATE.md, entries of 24 November 2026. Long-run stability is still to be tested by the owner."
+}
