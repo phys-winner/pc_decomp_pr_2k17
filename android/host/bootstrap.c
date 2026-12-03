@@ -2465,12 +2465,14 @@ int prey_android_main(const FrostpunkAndroidHost *host) {
     const int fail_driver = __system_property_get("debug.prey.renderer_fail", forced_failure) > 0 && forced_failure[0] == '1';
     if (fail_driver) fprintf(stderr, "PREY_RENDERER_FAIL_FORCED by debug.prey.renderer_fail=1\n");
     unsetenv("PREY_PANVK_CAN_RETRY");
+    int opened_panvk = 0;
     if (wants_turnip) {
         get = fail_driver ? NULL : prey_open_turnip();
         if (!get) prey_renderer_failed(fail_driver ? "Turnip driver refused (debug.prey.renderer_fail=1)"
                                                    : "The selected Turnip driver could not load or is not Turnip (see PREY_TURNIP_FAIL)", 0);
     } else if (wants_panvk) {
         get = fail_driver ? NULL : prey_open_panvk();
+        opened_panvk = get != NULL;
         if (!fail_driver && !adreno && access("/dev/mali0", F_OK) == 0) {
             if (get) {
                 setenv("PREY_PANVK_CAN_RETRY", "1", 1);
@@ -2488,6 +2490,7 @@ int prey_android_main(const FrostpunkAndroidHost *host) {
         if (!get) prey_renderer_failed(fail_driver ? "System Vulkan driver refused (debug.prey.renderer_fail=1)"
                                                    : "The system Vulkan loader (libvulkan.so vkGetInstanceProcAddr) is missing", 0);
     }
+    setenv("PREY_ACTIVE_VULKAN_PROVIDER", wants_turnip ? "turnip" : opened_panvk ? "panvk" : "system", 1);
     configure_memory_budget(get, adreno);
     win64_display_configure((uint32_t)width, (uint32_t)height, 60);
     fprintf(stderr, "PREY_DISPLAY %dx%d\n", width, height);

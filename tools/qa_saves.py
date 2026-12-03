@@ -3,6 +3,8 @@
 Requires an installed APK with debug.prey.qa_profile and Pillow on the host.
 Use --list to print the matrix. Final screenshots require visual verification.
 """
+from port_storage import read_port_file
+
 import argparse
 import base64
 import io
@@ -109,7 +111,7 @@ def attempt(source, slot, timeout, initial_wait, post_load_seconds, death_refere
         # The first Vulkan image can be black. A retail patch can also change the shell GFX.
         if pid.isdigit() and b'PREY_FIRST_FRAME' in adb('logcat', '-d', '--pid=' + pid.decode(), '-s', 'PreyPort'):
             if title_reference is None:
-                if b'PREY_FLAT_MENU verified danielle_shell.gfx' in private_read('files/native-qa.log'):
+                if b'PREY_FLAT_MENU verified danielle_shell.gfx' in read_port_file(adb, PACKAGE, 'native-qa.log'):
                     break
             else:
                 _, image = screen()
@@ -119,7 +121,7 @@ def attempt(source, slot, timeout, initial_wait, post_load_seconds, death_refere
                     break
         time.sleep(1)
     else:
-        native = private_read('files/native-qa.log')
+        native = read_port_file(adb, PACKAGE, 'native-qa.log')
         (folder / 'native.log').write_bytes(native)
         stops = [line for line in native.decode(errors='replace').splitlines() if line.startswith('STOP ')]
         return {'result': 'crash' if stops else 'no-first-frame', 'prompt': False, 'copied': False, 'stops': stops[-4:]}
@@ -198,9 +200,9 @@ def attempt(source, slot, timeout, initial_wait, post_load_seconds, death_refere
                     break
                 time.sleep(2)
             (folder / 'reload.png').write_bytes(screen()[0])
-    native = private_read('files/native-qa.log')
+    native = read_port_file(adb, PACKAGE, 'native-qa.log')
     (folder / 'native.log').write_bytes(native)
-    (folder / 'Game.log').write_bytes(private_read(PROFILE + '/Game.log'))
+    (folder / 'Game.log').write_bytes(read_port_file(adb, PACKAGE, 'profile-Game.log', PROFILE + '/Game.log'))
     lines = native.decode(errors='replace').splitlines()
     copied = any(line.startswith('COPY_FILE ok=1 ') and f'/{slot}/'.lower() in line.lower() for line in lines)
     stops = [line for line in lines if line.startswith('STOP ')]

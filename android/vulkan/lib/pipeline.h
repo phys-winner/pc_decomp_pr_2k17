@@ -38,7 +38,8 @@ struct GraphicsKey {
     VkFormat depth = VK_FORMAT_UNDEFINED;
     uint32_t color_count = 0, samples = 1, topology_class = 0, patch_points = 0, sample_mask = ~0u;
     uint32_t depth_clamp = 0, depth_clip = 1, stencil = 0;
-    uint32_t reserved = 0;   /* memcmp and hash include the final aligned word */
+    uint32_t reserved = 0;   /* legacy reserved word; keep zero for memcmp/hash */
+    uint32_t ssdo_scale[2] = {}; // float bits; zero selects the stock ratio 1
     bool operator==(const GraphicsKey& o) const { return !memcmp(this, &o, sizeof(*this)); }
 };
 

@@ -176,7 +176,7 @@ int guard_init() {
         log("RDVK_GUARD disabled (debug.fp.rdvk_guard=0) crash_report=1");
         return 1;
     }
-    std::string path = std::string(host->files_dir) + "/rdvk-guard.txt";
+    std::string path = std::string(diagnostics_dir()) + "/rdvk-guard.txt";
     unsigned crashes = 0;
     if (FILE* f = fopen(path.c_str(), "r")) {
         char line[256] = {};

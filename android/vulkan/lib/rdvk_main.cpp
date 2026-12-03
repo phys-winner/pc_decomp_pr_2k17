@@ -64,6 +64,7 @@ void note_present() { presented_once.store(true, std::memory_order_relaxed); }
     fprintf(stderr, "STOP rdvk renderer failure (%s): %s\n", device_lost ? "device lost" : "did not start", line);
     fflush(stderr);
     guard_fatal();
+    if (device_lost && !strstr(line, "TIMEOUT")) diag_failure(Diag::Lost, line, VK_ERROR_DEVICE_LOST);
     /* the runtime records it, opens the launcher and ends the process (it does not return) */
     if (host && host->renderer_failed) host->renderer_failed(line, device_lost ? 1 : 0);
     _Exit(73);

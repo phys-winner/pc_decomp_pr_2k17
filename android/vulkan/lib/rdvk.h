@@ -1,12 +1,26 @@
 /* libprey_rdvk.so internals shared by all translation units (fork of Frostpunk's libfrostpunk_rdvk.so). */
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include "rdvk_abi.h"
 
 namespace rdvk {
 extern const rdvk_host* host;
+inline const char* diagnostics_dir() {
+    const char* dir = std::getenv("PREY_PORT_DIR");
+    return dir ? dir : host->files_dir;
+}
+enum class Diag { IndexRange, Position, CopyBusy, UpdateBusy, StreamWrap, Pipeline, PipelineFallback, Shader, Texel, Src1, Dummy, VkError, Fence, Lost, Count };
+void diag(Diag kind, const char* format, ...) __attribute__((format(printf, 2, 3)));
+void diag_example(Diag kind, uint64_t n, const char* format, ...) __attribute__((format(printf, 3, 4)));
+void diag_snapshot(const std::string& hardware);
+void diag_poll();
+void diag_level(bool periodic);
+void diag_pass(const char* name);
+void diag_draw(uint64_t vs, uint64_t ps, uint64_t pass, const char* kind);
+void diag_failure(Diag kind, const char* what, int result);
 void log(const char* format, ...) __attribute__((format(printf, 1, 2)));
 [[noreturn]] void stop(const char* format, ...) __attribute__((format(printf, 1, 2)));
 /* The selected renderer failed (launcher policy, renderer_failure.h): did not start before the first presented

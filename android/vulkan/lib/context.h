@@ -9,7 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include "objects.h"
+#include "pipeline.h"
 
 namespace rdvk {
 
@@ -84,7 +84,7 @@ public:
     void clear_dsv(View* dsv, uint32_t flags, float depth, uint8_t stencil);
     void clear_uav(View* uav, const uint32_t values[4], bool floats);
     void draw(uint32_t count, uint32_t first, uint32_t instances = 1, uint32_t first_instance = 0);
-    void draw_indexed(uint32_t count, uint32_t first, int32_t base, uint32_t instances = 1, uint32_t first_instance = 0);
+    void draw_indexed(uint32_t count, uint32_t first, int32_t base, uint32_t instances = 1, uint32_t first_instance = 0, bool instanced = false);
     void dispatch(uint32_t x, uint32_t y, uint32_t z) { run_dispatch(x, y, z, nullptr, 0); }
     /* Prey: Draw(Indexed)InstancedIndirect and DispatchIndirect (arguments in a DRAWINDIRECT_ARGS buffer). */
     void draw_indirect(Buffer* args, uint32_t offset, bool indexed);
@@ -115,7 +115,7 @@ public:
     void reset_command_state();
     /* ---- uploads (any thread) */
     void upload_texture_initial(Texture* t, const d3d::SUBRESOURCE_DATA* data);
-    void upload_buffer(Buffer* b, uint32_t offset, const void* data, uint32_t bytes, bool in_stream);
+    void upload_buffer(Buffer* b, uint32_t offset, const void* data, uint32_t bytes, bool in_stream, bool staged_host_write = false);
     Slice stream_slice(VkDeviceSize bytes);
     /* An object is being destroyed: drop it from the bindings. */
     void forget(Object* o);
@@ -138,6 +138,7 @@ public:
     }
     /* ---- statistics */
     uint64_t draws = 0, passes = 0, pipelines_created = 0, frames = 0;
+    uint64_t diag_dummy_binds = 0;
     uint64_t frame_draws_mark_ = 0;   /* draws at the previous present */
     uint64_t pipelines_saved_ = 0;    /* pipelines_created at the last cache write */
     /* Why render passes ended (index = PassEnd), for RDVK_PASSES. */
@@ -164,6 +165,10 @@ public:
     bool skip_draw() { uint64_t i = frame_draw_++; return i >= skip_lo_ && i < skip_hi_; }   /* debug.fp.rdvk_debug bit 1: draws of the 1000x1334 texture opaque */   /* debug.fp.rdvk_dump=WxH: first such texture of the traced frame */
     void trace_draw(const char* kind, uint32_t count, uint32_t instances, bool skipped);
     void trace_poll();
+    const char* last_diag_draw_ = nullptr;
+    uint32_t diag_indexed_draws_ = 0;
+    void record_draw(const char* kind);
+    void sample_indices(uint32_t count, uint32_t first, int32_t base);
     /* GPU-hang hunt (debug.prey.rdvk_hunt=MODE[:FROM_FRAME], re-read every 30 frames): after the
      * immediate context's work calls, submit and wait for the GPU with a time limit.  MODE 1 syncs
      * after every non-draw operation and the first draw of each pass, MODE 2 after every call.
@@ -193,6 +198,12 @@ private:
     void open_query(Query* q);
     void close_query(Query* q);
     std::vector<Query*> active_queries_;
+    Shader* graphics_stages_[5] = {};
+    void backing_changed(Buffer* buffer);
+    GraphicsKey draw_key_;
+    VkPrimitiveTopology draw_topology_ = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+    bool retry_pipeline_ = false;
+    uint64_t prepared_draws_ = 0, keys_rebuilt_ = 0, descriptor_writes_skipped_ = 0;
     void prepare_draw();
     void prepare_dispatch();
     void bind_cb_set(VkPipelineBindPoint point, const PipelineLayout* layout);   /* debug.prey.rdvk_dyncb */

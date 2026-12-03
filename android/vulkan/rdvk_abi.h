@@ -16,7 +16,7 @@
 
 #include "rdvk_memory.h"
 
-#define RDVK_ABI 106
+#define RDVK_ABI 108
 #define RDVK_HOOK_MAX 256
 #define RDVK_SENTINEL UINT64_C(0xE6100000)
 #define RDVK_SENTINEL_BYTES UINT64_C(0x100000)
@@ -53,8 +53,12 @@ typedef struct rdvk_host {
     void (*gpu_time)(uint64_t present_serial, uint64_t ns);
     void (*playtest_work)(uint32_t kind, uint64_t ns);
     int (*in_gameplay)(void);
+    void (*level_name)(char*, size_t);
+    int (*render_percent)(void);
+    void (*graphics_snapshot)(char*, size_t);
     const prey_memory_budget *budget;
     rdvk_memory_stats *memory_stats;
+    uint64_t (*warm_little)(int pin);
 } rdvk_host;
 
 typedef struct rdvk_library {

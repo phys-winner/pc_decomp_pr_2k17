@@ -1,7 +1,7 @@
 package com.prey.staticrecomp;
 
 import android.content.Context;
-import android.content.SharedPreferences;
+import com.prey.staticrecomp.launcher.PortPreferences;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
@@ -38,9 +38,9 @@ final class TouchControls extends View implements SensorEventListener {
     interface Host {
         boolean russian();
         /** prey_graphics: the port's settings, touch_scale and the touch* options. */
-        SharedPreferences settings();
+        PortPreferences settings();
         /** prey_touch_layout: positions, sizes and hidden controls. */
-        SharedPreferences layout();
+        PortPreferences layout();
         /** Pause pressed: Escape, and the original menus want the pointer. */
         void pause();
         /** A menu screen opened by a key (inventory, map): the pointer is needed there. */
@@ -264,7 +264,7 @@ final class TouchControls extends View implements SensorEventListener {
     void reloadSettings() {
         releaseInput();
         dp = getResources().getDisplayMetrics().density;
-        SharedPreferences p = host.settings(), l = host.layout();
+        PortPreferences p = host.settings(), l = host.layout();
         sensitivity = clamp(floatPref(p, "touchSensitivity", 1), .2f, 4);
         altSensitivity = clamp(floatPref(p, "touchAltSensitivity", 1), .1f, 3);
         int percent = scaleOverride > 0 ? scaleOverride : intPref(p, "touch_scale", 100);
@@ -307,18 +307,18 @@ final class TouchControls extends View implements SensorEventListener {
     /** The editor previews a touch scale the settings dialog has not saved yet. */
     void previewScale(int percent) { scaleOverride = percent; reloadSettings(); }
 
-    private static float floatPref(SharedPreferences p, String key, float fallback) {
+    private static float floatPref(PortPreferences p, String key, float fallback) {
         try { return p.getFloat(key, fallback); } catch (ClassCastException wrongType) { return fallback; }
     }
-    private static int intPref(SharedPreferences p, String key, int fallback) {
+    private static int intPref(PortPreferences p, String key, int fallback) {
         try { return p.getInt(key, fallback); } catch (ClassCastException wrongType) { return fallback; }
     }
 
     /** PreyTouch's layout (role_<n>_x/_y/_size/_visible, sizes in percent of its small buttons) once
      *  into UT3's keys; positions the player never moved keep the new defaults. */
-    static void migrateLayout(SharedPreferences l) {
+    static void migrateLayout(PortPreferences l) {
         if (l.getBoolean("touchLayoutV2", false)) return;
-        SharedPreferences.Editor e = l.edit().putBoolean("touchLayoutV2", true);
+        PortPreferences.Editor e = l.edit().putBoolean("touchLayoutV2", true);
         int[] roles = {-3, -4, 4, 5, 6, 7, 8, 9, 10, -1};
         int[] controls = {TouchLayout.FIRE, TouchLayout.ALT, TouchLayout.JUMP, TouchLayout.DUCK, TouchLayout.USE,
             TouchLayout.RELOAD, TouchLayout.TAB, TouchLayout.SPRINT, TouchLayout.PAUSE, TouchLayout.STICK};
@@ -566,7 +566,7 @@ final class TouchControls extends View implements SensorEventListener {
             "Перетащите кнопки. Нажмите «Сохранить» для сохранения раскладки."));
     }
     void saveLayout() {
-        SharedPreferences.Editor e = host.layout().edit();
+        PortPreferences.Editor e = host.layout().edit();
         for (int i = 0; i < TouchLayout.COUNT; ++i) {
             String name = TouchLayout.NAMES[i];
             if (Float.isNaN(customX[i])) e.remove("touchX" + name).remove("touchY" + name);

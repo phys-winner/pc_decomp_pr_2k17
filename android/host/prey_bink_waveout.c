@@ -65,7 +65,7 @@ static pthread_mutex_t dump_file_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void *wave_dump_writer(void *user) {
     wout *w = user;
-    const char *files = getenv("PREY_FILES_DIR");
+    const char *files = getenv("PREY_PORT_DIR");
     char path[512];
     snprintf(path, sizeof path, "%s/waveout-%u.raw", files ? files : ".", w->rate);
     size_t saved = 0;

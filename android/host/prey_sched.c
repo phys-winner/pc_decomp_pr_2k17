@@ -150,6 +150,14 @@ static int apply_mask(pid_t tid, uint64_t mask) {
 
 int prey_sched_policy_active(void) { init(); return policy != 0; }
 
+/* Query the little tier at startup, or place the calling RDVK warm worker there. */
+uint64_t prey_sched_warm_little(int pin) {
+    init();
+    if (pin && mask_little && apply_mask(0, mask_little) != 0)
+        fprintf(stderr, "PREY_SCHED warm affinity failed mask=0x%" PRIx64 "\n", mask_little);
+    return mask_little;
+}
+
 /* native_start of every guest thread (win64_threads.c). */
 void prey_sched_thread_start(void) {
     init();
@@ -362,9 +370,12 @@ static void pgo_dump(int64_t ns) {
     if (!__llvm_profile_write_file || !__llvm_profile_set_filename) return;
     if (!ready) {
         ready = 1;
-        char path[160];
-        snprintf(path, sizeof path, "/data/data/com.prey.staticrecomp/files/pgo/prey-%d.profraw", (int)getpid());
-        mkdir("/data/data/com.prey.staticrecomp/files/pgo", 0770);
+        const char *base = getenv("PREY_PORT_DIR");
+        if (!base) return;
+        char dir[640], path[700];
+        snprintf(dir, sizeof dir, "%s/pgo", base);
+        mkdir(dir, 0770);
+        snprintf(path, sizeof path, "%s/prey-%d.profraw", dir, (int)getpid());
         __llvm_profile_set_filename(path);
         next_ns = ns + 30000000000LL;
         fprintf(stderr, "PREY_PGO profile=%s\n", path);

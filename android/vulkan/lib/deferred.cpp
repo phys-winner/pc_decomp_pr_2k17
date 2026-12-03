@@ -153,6 +153,7 @@ void replay_upload(const Command& cmd) {
     uint32_t sub = uint32_t(cmd.args[2]), type = uint32_t(cmd.args[3]);
     auto* data = reinterpret_cast<const uint8_t*>(cmd.args[4]);
     uint32_t size = uint32_t(cmd.args[5]), row = uint32_t(cmd.args[6]), depth = uint32_t(cmd.args[7]);
+    ++gpu.sync.replay;
     d3d::MAPPED_SUBRESOURCE m{};
     if (g_ctx.map(r, sub, type, 0, &m) != d3d::HR_S_OK || !m.pData) stop("command list upload: Map failed");
     auto* out = reinterpret_cast<uint8_t*>(m.pData);

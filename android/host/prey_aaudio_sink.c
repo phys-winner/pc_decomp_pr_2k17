@@ -601,7 +601,7 @@ static void put32(FILE *f, uint32_t v) { put16(f, (uint16_t)v); put16(f, (uint16
 static void *write_tee(void *arg) {
     tee_job *job = arg;
     char path[512];
-    const char *files = getenv("PREY_FILES_DIR");
+    const char *files = getenv("PREY_PORT_DIR");
     snprintf(path, sizeof path, "%s/aasink-tee.wav", files ? files : ".");
     FILE *f = fopen(path, "wb");
     if (f) {

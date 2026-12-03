@@ -2,7 +2,7 @@ package com.prey.staticrecomp;
 
 import android.app.AlertDialog;
 import android.app.NativeActivity;
-import android.content.SharedPreferences;
+import com.prey.staticrecomp.launcher.PortPreferences;
 import android.graphics.PixelFormat;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
@@ -15,6 +15,7 @@ import android.os.Bundle;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.app.Dialog;
@@ -78,6 +79,7 @@ public final class GameActivity extends NativeActivity {
             touch.setGameState(readCapabilityMask(), wheel, nativeTouchContext());
             // A tutorial card owns the pointer even if the underlying weapon wheel is still open.
             boolean tutorial = mode == 2;
+            showSplitControls(mode == 0 && splitAvailable());
             boolean want = !tutorial && (mode == 1 || wheel || (gameplay() && touch.wheelHeld())) && portDialogs == 0;
             if (want != gameplay() && (now - uiModeSince >= 120 || portDialogs > 0 || tutorial)) setGameplay(want);
             updateMenuSensor();
@@ -270,6 +272,8 @@ public final class GameActivity extends NativeActivity {
     }
 
     @Override protected void onCreate(Bundle state) {
+        graphics = new PortPreferences("prey-port");
+        touchLayout = new PortPreferences("prey-touch-layout");
         try {
             launch = Launch.attach(this);
             launch.starting();
@@ -279,6 +283,7 @@ public final class GameActivity extends NativeActivity {
         }
         russian = "ru".equals(Launch.language(this));
         launchRenderScale = launch != null ? launch.option("render_scale") : Os.getenv("PORT_OPTION_RENDER_SCALE");
+        publishBuildIdentity();
         prepareGraphicsPreset();
         // app.c turns the game's own force feedback option on in the profile when the phone vibrates.
         setPortEnv("PORT_PHONE_VIBRATION", portPrefs().getBoolean("phoneVibration", true) ? "1" : "0");
@@ -304,6 +309,10 @@ public final class GameActivity extends NativeActivity {
      *  Escape (pause) in play. Never finishes the activity. */
     private void gameBack() {
         boolean play = gameplay();
+        if (splitAvailable() && nativeUiMode() == 0) {
+            endSplit(KeyEvent.KEYCODE_ESCAPE);
+            return;
+        }
         Log.i("PreyPort", "PREY_BACK " + (play ? "pause" : "menu"));
         press(play ? KeyEvent.KEYCODE_ESCAPE : KeyEvent.KEYCODE_DEL);
     }
@@ -406,8 +415,8 @@ public final class GameActivity extends NativeActivity {
 
     private final TouchControls.Host touchHost = new TouchControls.Host() {
         @Override public boolean russian() { return russian; }
-        @Override public SharedPreferences settings() { return portPrefs(); }
-        @Override public SharedPreferences layout() { return getSharedPreferences("prey_touch_layout", MODE_PRIVATE); }
+        @Override public PortPreferences settings() { return portPrefs(); }
+        @Override public PortPreferences layout() { return touchLayout; }
         @Override public void pause() { press(KeyEvent.KEYCODE_ESCAPE); }
         @Override public void menu() { }
         @Override public void portSettings() { showPortSettings(); }
@@ -454,6 +463,118 @@ public final class GameActivity extends NativeActivity {
 
     private boolean gameplay() { return touch != null && touch.getVisibility() == View.VISIBLE; }
 
+    private static native boolean nativeSplitVisible();
+    private LinearLayout splitPanel;
+    private View splitHeld;
+    private int splitKey;
+    private long splitDownAt, splitSubmittedAt;
+
+    private boolean splitAvailable() {
+        return resumed && portDialogs == 0 && hasWindowFocus() && nativeSplitVisible()
+                && android.os.SystemClock.uptimeMillis() - splitSubmittedAt > 250;
+    }
+
+    private void stopSplitHold() {
+        uiHandler.removeCallbacks(splitRepeat);
+        if (splitHeld != null) splitHeld.setPressed(false);
+        splitHeld = null;
+    }
+
+    private final Runnable splitRepeat = new Runnable() {
+        @Override public void run() {
+            if (splitHeld == null || !splitAvailable() || nativeUiMode() != 0) {
+                stopSplitHold();
+                return;
+            }
+            long held = android.os.SystemClock.uptimeMillis() - splitDownAt;
+            int steps = held < 1600 ? 1 : held < 3000 ? 10 : 100;
+            for (int i = 0; i < steps; i++) press(splitKey);
+            uiHandler.postDelayed(this, steps == 100 ? 200 : 100);
+        }
+    };
+
+    private void endSplit(int key) {
+        splitSubmittedAt = android.os.SystemClock.uptimeMillis();
+        showSplitControls(false);
+        press(key);
+    }
+
+    private void showSplitControls(boolean show) {
+        if (!show) {
+            if (splitPanel != null) {
+                stopSplitHold();
+                getWindowManager().removeViewImmediate(splitPanel);
+                splitPanel = null;
+            }
+            return;
+        }
+        if (splitPanel != null) return;
+        String lang = Os.getenv("PORT_OPTION_GAME_LANGUAGE");
+        if (lang == null || lang.isEmpty() || lang.equals("auto")) lang = Launch.language(this);
+        String confirm = "Confirm", cancel = "Cancel";
+        switch (lang) {
+            case "ru": case "russian": confirm = "Подтвердить"; cancel = "Отмена"; break;
+            case "de": case "german": confirm = "Bestätigen"; cancel = "Abbrechen"; break;
+            case "pl": case "polish": confirm = "Potwierdź"; cancel = "Anuluj"; break;
+        }
+        splitPanel = new LinearLayout(this);
+        splitPanel.setOrientation(LinearLayout.VERTICAL);
+        addSplitButton(confirm, KeyEvent.KEYCODE_ENTER, false);
+        addSplitButton("+", KeyEvent.KEYCODE_W, true);
+        addSplitButton("−", KeyEvent.KEYCODE_S, true);
+        addSplitButton(cancel, KeyEvent.KEYCODE_ESCAPE, false);
+        WindowManager.LayoutParams window = panel(-2, -2, Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        window.x = dp(16);
+        getWindowManager().addView(splitPanel, window);
+    }
+
+    private void addSplitButton(String label, int key, boolean repeats) {
+        TextView view = text(label, 15, 0xffd7edf6);
+        view.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(dp(12), 0, dp(12), 0);
+        StateListDrawable background = new StateListDrawable();
+        GradientDrawable pressed = plate(0xee526f7c, 0xffd7edf6);
+        GradientDrawable idle = plate(0xdd14232d, 0x997d99a6);
+        pressed.setCornerRadius(dp(8));
+        idle.setCornerRadius(dp(8));
+        background.addState(new int[]{android.R.attr.state_pressed}, pressed);
+        background.addState(new int[]{}, idle);
+        view.setBackground(background);
+        view.setOnClickListener(v -> {
+            if (!splitAvailable() || nativeUiMode() != 0) return;
+            if (repeats) press(key);
+            else endSplit(key);
+        });
+        if (repeats) view.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    stopSplitHold();
+                    if (!splitAvailable() || nativeUiMode() != 0) return true;
+                    splitHeld = v;
+                    splitKey = key;
+                    splitDownAt = android.os.SystemClock.uptimeMillis();
+                    v.setPressed(true);
+                    v.performClick();
+                    uiHandler.postDelayed(splitRepeat, 400);
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (event.getX() >= 0 && event.getX() < v.getWidth() &&
+                            event.getY() >= 0 && event.getY() < v.getHeight()) break;
+                    // Leaving the button cancels this hold until the next press.
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_CANCEL:
+                case MotionEvent.ACTION_UP:
+                    if (splitHeld == v) stopSplitHold();
+                    break;
+            }
+            return true;
+        });
+        LinearLayout.LayoutParams row = new LinearLayout.LayoutParams(-1, dp(44));
+        if (splitPanel.getChildCount() > 0) row.topMargin = dp(4);
+        splitPanel.addView(view, row);
+    }
+
     /* ------------------------------------------------------------ mouse */
     private int pointerChecks;
     private static boolean mouseConnected() {
@@ -474,10 +595,11 @@ public final class GameActivity extends NativeActivity {
     }
 
     // Retain the previous render/overlay scale preferences across APK updates.
-    private SharedPreferences portPrefs() { return getSharedPreferences("prey_graphics", MODE_PRIVATE); }
+    private PortPreferences graphics, touchLayout;
+    private PortPreferences portPrefs() { return graphics; }
 
     /** Launcher option potato_graphics (port.json): in-game specs all Low, bilinear upscaling,
-     *  extra cvars below Low (win64.c prey_potato_args); render scale untouched. */
+     *  extra cvars below Low (win64.c prey_potato_args); Auto render scale is 20%. */
     private boolean potatoGraphics() {
         String value = null;
         try { if (launch != null) value = launch.option("potato_graphics"); }
@@ -490,6 +612,7 @@ public final class GameActivity extends NativeActivity {
         if (potatoGraphics()) {
             setPortEnv("PORT_OPTION_POTATO_GRAPHICS", "1");
             setPortEnv("PORT_OPTION_UPSCALER", "bilinear");
+            setPortEnv("PORT_OPTION_MODEL_DETAIL", "5");
             String profile = nativeProfileName();
             try {
                 java.nio.file.Path cfg = getFilesDir().toPath().resolve(profile)
@@ -514,6 +637,33 @@ public final class GameActivity extends NativeActivity {
         } catch (java.io.IOException error) {
             Log.w("PreyPort", "PREY_GRAPHICS_DEFAULT profile=" + profile, error);
         }
+    }
+
+    private void publishBuildIdentity() {
+        try {
+            android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            setPortEnv("PREY_PORT_VERSION", info.versionName + "/" + info.getLongVersionCode());
+            java.io.File apk = new java.io.File(getApplicationInfo().sourceDir);
+            java.io.File cache = new java.io.File(getCacheDir(), "render-apk.sha256");
+            String key = apk.getPath() + "|" + apk.length() + "|" + info.lastUpdateTime + "|";
+            String saved = cache.isFile() ? new String(java.nio.file.Files.readAllBytes(cache.toPath()), "UTF-8") : "";
+            String hash;
+            if (saved.startsWith(key) && saved.substring(key.length()).matches("[0-9a-f]{64}")) hash = saved.substring(key.length());
+            else {
+                java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+                try (java.io.InputStream input = new java.io.FileInputStream(apk)) {
+                    byte[] buffer = new byte[131072];
+                    int n;
+                    while ((n = input.read(buffer)) != -1) digest.update(buffer, 0, n);
+                }
+                StringBuilder hex = new StringBuilder();
+                for (byte b : digest.digest()) hex.append(String.format(java.util.Locale.ROOT,"%02x", b & 255));
+                hash = hex.toString();
+                setPortEnv("PREY_APK_SHA256", hash);
+                java.nio.file.Files.write(cache.toPath(), (key+hash).getBytes("UTF-8"));
+            }
+            setPortEnv("PREY_APK_SHA256", hash);
+        } catch (Exception e) { Log.w("PreyPort","APK identity",e); }
     }
 
     private void setPortEnv(String name, String value) {
@@ -638,10 +788,10 @@ public final class GameActivity extends NativeActivity {
         panel.addView(line, lineLayout);
     }
 
-    private static float prefFloat(SharedPreferences p, String key, float fallback) {
+    private static float prefFloat(PortPreferences p, String key, float fallback) {
         try { return p.getFloat(key, fallback); } catch (ClassCastException wrongType) { return fallback; }
     }
-    private static int prefInt(SharedPreferences p, String key, int fallback) {
+    private static int prefInt(PortPreferences p, String key, int fallback) {
         try { return p.getInt(key, fallback); } catch (ClassCastException wrongType) { return fallback; }
     }
     private static String percent(int value) { return value + "%"; }
@@ -670,7 +820,7 @@ public final class GameActivity extends NativeActivity {
     public int getResolutionHeight() { return prefInt(portPrefs(), "resolutionHeight", 0); }
     public int getRenderScalePercent() {
         int override = prefInt(portPrefs(), "render_scale", 0);
-        return override >= 25 && override <= 100 ? override : launcherRenderScale();
+        return override >= 20 && override <= 100 ? override : launcherRenderScale();
     }
     private static final int[] DISPLAY_HEIGHTS = {0, 720, 900, 1080};
 
@@ -688,8 +838,8 @@ public final class GameActivity extends NativeActivity {
             next = DISPLAY_HEIGHTS[(index + step + DISPLAY_HEIGHTS.length) % DISPLAY_HEIGHTS.length];
         } else {
             next = current + step * 5;
-            if (next < 25) next = 100;
-            if (next > 100) next = 25;
+            if (next < 20) next = 100;
+            if (next > 100) next = 20;
         }
         String key = resolution ? "resolutionHeight" : "render_scale";
         portPrefs().edit().putInt(key, next).apply();
@@ -700,8 +850,9 @@ public final class GameActivity extends NativeActivity {
         String value = launchRenderScale;
         if (value != null && !"auto".equals(value)) try {
             int scale = Integer.parseInt(value);
-            if (scale >= 25 && scale <= 100) return scale;
+            if (scale >= 20 && scale <= 100) return scale;
         } catch (NumberFormatException ignored) { }
+        if (potatoGraphics()) return 20;
         android.view.Display.Mode mode = getWindowManager().getDefaultDisplay().getMode();
         return nativeDefaultRenderScale((long) mode.getPhysicalWidth() * mode.getPhysicalHeight());
     }
@@ -744,7 +895,7 @@ public final class GameActivity extends NativeActivity {
         if (touch == null || isFinishing() || portDialogs > 0) return;
         ++portDialogs;
         setGameplay(false);
-        SharedPreferences prefs = portPrefs();
+        PortPreferences prefs = portPrefs();
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         final int launcherPercent = launcherRenderScale();
@@ -778,8 +929,8 @@ public final class GameActivity extends NativeActivity {
         heading(panel, tr("Display", "Экран"));
         stepper(panel, tr("Render scale (restart)", "Масштаб рендера (после перезапуска)"),
                 () -> render[0] == 0 ? tr("Auto: ", "Авто: ") + launcherPercent + "%" : render[0] + "%", step -> {
-                    int next = render[0] == 0 ? (step > 0 ? 25 : 100) : render[0] + 5 * step;
-                    render[0] = next < 25 || next > 100 ? 0 : next;
+                    int next = render[0] == 0 ? (step > 0 ? 20 : 100) : render[0] + 5 * step;
+                    render[0] = next < 20 || next > 100 ? 0 : next;
                 });
         choice(panel, tr("Resolution (restart)", "Разрешение (после перезапуска)"), new String[]{tr("Display default", "Как у экрана"),
             "720p", "900p", "1080p"}, resolution);
@@ -893,7 +1044,7 @@ public final class GameActivity extends NativeActivity {
                 android.widget.Toast.makeText(this, tr("Could not save launcher choices", "Не удалось сохранить параметры запуска"), android.widget.Toast.LENGTH_LONG).show();
                 return;
             }
-            SharedPreferences.Editor edit = prefs.edit().putInt("touch_scale", controls[0])
+            PortPreferences.Editor edit = prefs.edit().putInt("touch_scale", controls[0])
                 .putString("fps_counter", Integer.toString(counter[0]))
                 .putFloat("touchSensitivity", look[0] / 100f)
                 .putBoolean("crosshairCentered", center[0] == 1)
@@ -967,6 +1118,7 @@ public final class GameActivity extends NativeActivity {
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {
+        if (!focused) showSplitControls(false);
         if (touch != null) touch.focusChanged(focused);
         super.onWindowFocusChanged(focused);
         updateMenuSensor();
@@ -982,6 +1134,7 @@ public final class GameActivity extends NativeActivity {
 
     @Override protected void onPause() {
         resumed = false;
+        showSplitControls(false);
         updateMenuSensor();
         if (phoneVibrator != null) { phoneVibrator.cancel(); rumbleAmplitude = 0; }
         if (touch != null) touch.release();
@@ -991,6 +1144,7 @@ public final class GameActivity extends NativeActivity {
     }
 
     @Override protected void onDestroy() {
+        showSplitControls(false);
         if (layoutEditor != null) { layoutEditor.dismiss(); layoutEditor = null; }
         if (fps != null) fps.stop();
         if (fpsPanel != null) getWindowManager().removeViewImmediate(fpsPanel);

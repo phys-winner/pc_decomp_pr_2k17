@@ -24,7 +24,13 @@ final class State {
 
     private State() { }
 
+    static File sharedFolder;
+
     static File folder(Context context) {
+        return sharedFolder != null ? sharedFolder : privateFolder(context);
+    }
+
+    static File privateFolder(Context context) {
         File dir = new File(context.getFilesDir(), "launcher");
         if (!dir.isDirectory()) dir.mkdirs();
         return dir;

@@ -16,12 +16,13 @@ void init();
 void buffer_created(Buffer* buffer, const d3d::BUFFER_DESC& desc, const void* data);
 void layout_created(InputLayout* layout, const d3d::INPUT_ELEMENT_DESC* elements, uint32_t count);
 void forget(const Object* object);
-/* The index count a DrawIndexed of [start, start+count) of the bound index buffer is recorded with. */
-uint32_t draw(uint32_t count, uint32_t start, int32_t base);
-/* A draw whose range comes from a GPU buffer. */
-void draw_unknown_range();
-/* The game writes into a buffer (UpdateSubresource, CopyResource, CopySubresourceRegion). */
-void written(const Buffer* buffer);
+/* Optional private index buffer for this direct draw. */
+Buffer* draw(uint32_t& count, uint32_t start, int32_t base, bool instanced = false);
+void mapped(Buffer* buffer, uint32_t type);
+void unmapped(Buffer* buffer);
+void buffer_write(Buffer* buffer, uint32_t offset, uint32_t size, const void* data);
+const void* copied(Buffer* dst, uint32_t to, Buffer* src, uint32_t from, uint32_t size);
 void present();
+void draw_totals(uint64_t& skips, uint64_t& reduced);
 }  // namespace geometry
 }  // namespace rdvk

@@ -858,7 +858,69 @@ function portInventoryAction(row)
     after('PDA/Common/ContextMenu', 'function contextSelect()\n   {',
           '      if(_root.portInventoryAction(this.contextBtnArray[this.contextNav - 1])) { return; }')]
 
-# Split/drop amount row: the retail arrows step the amount by one per click (C++ answers each
+# The split quantity screen has its own global footer (W/S, Enter, Backspace).
+# Retail removes the unavailable direction at each quantity bound.
+RULES['danielle_PDA.gfx'] += [
+    after('PDA/Common/Global', 'this.promptVisArray.push(isVis);',
+          '      promptLoc["prompt" + Place].portBinding = isVis ? String(Prompt).toLowerCase() : "";'),
+    after('PDA/Common/Global', 'prompt.formatPromptsHorizontal("right",promptLoc,this.promptVisArray);', '''
+      var up = false;
+      var down = false;
+      var confirm = false;
+      var cancel = false;
+      for(var i = 1; i <= 8; i++) {
+         var p = promptLoc["prompt" + i];
+         if(!p._visible) { continue; }
+         up = up || p.portBinding == "w";
+         down = down || p.portBinding == "s";
+         var label = String(p.portLabel).toLowerCase();
+         confirm = confirm || label == "@ui_confirm" || label == "confirm" ||
+                   label == "подтвердить" || label == "bestätigen" || label == "potwierdź";
+         cancel = cancel || label == "@ui_cancel" || label == "cancel" ||
+                  label == "отмена" || label == "abbrechen" || label == "anuluj";
+      }
+      var split = _root.btn.currentPage == "INVENTORY" &&
+                  (up || down || (confirm && cancel && !_root.context.contextIsOpen));
+      if(split) {
+         for(i = 1; i <= 8; i++) { promptLoc["prompt" + i]._visible = false; }
+      }
+      _root.portSetSplit(split);'''),
+    frame_after('var invPrompt = new code.PDA.Common.InventoryPrompts();', '''
+function portSetSplit(open)
+{
+   if(open) {
+      fscommand("portInventorySplit","open");
+      if(_root.portSplitPulse == undefined) {
+         _root.portSplitPulse = setInterval(_root.portReportSplit,150);
+      }
+   } else if(!open && _root.portSplitPulse != undefined) {
+      clearInterval(_root.portSplitPulse);
+      _root.portSplitPulse = undefined;
+      fscommand("portInventorySplit","close");
+   }
+}
+function portReportSplit()
+{
+   if(code.HUD.Common.PromptFormat.portShown(_root.master_mc.page2_mc.inventory_mc) &&
+      code.HUD.Common.PromptFormat.portShown(_root.master_mc.footer_mc.prompts_mc)) {
+      fscommand("portInventorySplit","visible");
+   }
+}'''),
+    after('PDA/Inventory', 'function onMouseDown(button, targetPath, mouseIdx, x, y, dblClick)\n   {', '''
+      // Enter confirms the quantity in keyboard mode, leaving the stack in hand.
+      // An empty grid cell has no item clip to start the retail mouse drag.
+      if(button == 1 && Key.getAscii(0,0,20562) != 0 && this.moveBool &&
+         !this.mouseController.isDragging() && _root.portSplitPulse == undefined &&
+         Loc.Grid_mc.null_mc.sizeBorder.hitTest(_root._xmouse,_root._ymouse,false)) {
+         var pos = new flash.geom.Point();
+         this.getMouseGridPos(pos);
+         fscommand("inventoryDragPos",[pos.x,pos.y]);
+         fscommand("inventoryPlaceItem",this.currentID);
+         return;
+      }'''),
+    after('PDA/Inventory', 'function exitPage()\n   {', '      _root.portSetSplit(false);')]
+
+# Drop amount row: the retail arrows step the amount by one per click (C++ answers each
 # popupMenuArrowPress with contextMenuDropAmount). Holding an arrow (a touch held 350 ms is a
 # held left button) repeats it after 0.4 s and accelerates: steps of 1, then 10 after 1.6 s,
 # then 100 after 3 s, until release or the C++ side hides the arrow at the bound.

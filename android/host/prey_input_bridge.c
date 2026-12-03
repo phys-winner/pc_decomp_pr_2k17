@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 #include <sys/system_properties.h>
 
 void prey_touch_context(int flags) __attribute__((weak));
@@ -160,12 +161,37 @@ void prey_options_dropdown(CPU *c) {
 }
 
 static atomic_int info_popups;
+static atomic_uint_fast64_t split_visible_until;
+
+static uint64_t split_millis(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_prey_staticrecomp_GameActivity_nativeSplitVisible(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return atomic_load(&split_visible_until) > split_millis();
+}
+
 /* Bit 0 is TutorialCard, bit 1 is the TranScribe note reader. */
 int prey_info_popups(void) { return atomic_load(&info_popups); }
 
 void prey_fscommand(CPU *c) {
     const char *cmd = c->rdx ? (const char *)(uintptr_t)c->rdx : "";
     const char *args = c->r8 ? (const char *)(uintptr_t)c->r8 : "";
+    if (!strcmp(cmd, "portInventorySplit")) {
+        /* An invisible/unloaded PDA stops refreshing the lease. A pointer movie
+         * superseding the PDA invalidates it even if the old timeline is ticking. */
+        if (!strcmp(args, "open") || (!strcmp(args, "visible") && atomic_load(&split_visible_until)))
+            atomic_store(&split_visible_until, split_millis() + 450);
+        else atomic_store(&split_visible_until, 0);
+        c->rax = 0;
+        c->rsp += 8;
+        return;
+    }
+    if (!strcmp(cmd, "portPointerMenu") || !strcmp(cmd, "portLoad") || !strcmp(cmd, "portAttract"))
+        atomic_store(&split_visible_until, 0);
     if (!strcmp(cmd,"portLoad") || (!strcmp(cmd,"portWheel") && (!strcmp(args,"2") || !strcmp(args,"3")))) {
         atomic_store(&wheel_tap, 0);
         atomic_store(&spiral_open, !strcmp(cmd,"portWheel") && !strcmp(args,"3"));

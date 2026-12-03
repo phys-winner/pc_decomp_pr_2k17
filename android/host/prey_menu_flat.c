@@ -82,7 +82,7 @@ static void dump_movie(CPU *cpu, const char *name, uint64_t file, uint32_t len) 
     uint8_t *buffer=read_whole(cpu,file,len);
     file_call(cpu,file,0x70,0,0);
     if (!buffer) return;
-    const char *files=getenv("PREY_FILES_DIR");
+    const char *files=getenv("PREY_PORT_DIR");
     char out[512];
     snprintf(out,sizeof out,"%s/gfxdump",files?files:".");
     mkdir(out,0700);

@@ -33,6 +33,7 @@ static void note_device_lost(VkResult r) {
 }
 void vk_check(VkResult r, const char* what) {
     if (r == VK_SUCCESS) return;
+    diag_failure(Diag::VkError, what, int(r));
     note_device_lost(r);
     /* the launcher's renderer failure policy: a lost device, or a failure before the first presented frame */
     if (r == VK_ERROR_DEVICE_LOST) renderer_failure(true, "%s: VK_ERROR_DEVICE_LOST (%d)", what, int(r));
@@ -272,23 +273,50 @@ int32_t Ring::make(VkDeviceSize size) {
     bytes_ += size;
     return index;
 }
-Slice Ring::allocate(VkDeviceSize size, VkDeviceSize alignment) {
+Slice Ring::allocate(VkDeviceSize size, VkDeviceSize alignment, bool pin) {
     if (!alignment) alignment = alignment_;
-    std::lock_guard lock(mutex_);
-    if (active_ < 0 || (chunks_[size_t(active_)].used + alignment - 1) / alignment * alignment + size > chunks_[size_t(active_)].size) {
-        if (active_ >= 0) retired_.push_back(active_);   /* serial set at frame_end */
-        VkDeviceSize want = std::max(chunk_, (size + chunk_ - 1) / chunk_ * chunk_);
-        /* Most recently idled first: chunks that stay idle age out and are freed (frame_done). */
-        auto it = std::find_if(idle_.rbegin(), idle_.rend(), [&](int32_t i) { return chunks_[size_t(i)].size >= want; });
-        if (it != idle_.rend()) { active_ = *it; idle_.erase(std::next(it).base()); }
-        else active_ = make(want);
-        chunks_[size_t(active_)].used = 0;
+    std::unique_lock lock(mutex_);
+    for (;;) {
+        if (active_ < 0 || (chunks_[size_t(active_)].used + alignment - 1) / alignment * alignment + size > chunks_[size_t(active_)].size) {
+            if (active_ >= 0) {
+                if (this == &gpu.stream) diag(Diag::StreamWrap, "chunk=%d used=%llu request=%llu", active_, (unsigned long long)chunks_[active_].used, (unsigned long long)size);
+                retired_.push_back(active_);
+            }   /* serial set at frame_end */
+            VkDeviceSize want = std::max(chunk_, (size + chunk_ - 1) / chunk_ * chunk_);
+            /* Most recently idled first: chunks that stay idle age out and are freed (frame_done). */
+            auto it = std::find_if(idle_.rbegin(), idle_.rend(), [&](int32_t i) { return chunks_[size_t(i)].size >= want; });
+            if (it != idle_.rend()) { active_ = *it; idle_.erase(std::next(it).base()); }
+            else {
+                missed_capacity_ = std::max(missed_capacity_, want);
+                active_ = make(want);
+            }
+            Chunk& next = chunks_[size_t(active_)];
+            next.used = 0;
+            next.recyclable = false;
+            ++next.generation;
+        }
+        Chunk& c = chunks_[size_t(active_)];
+        c.serial.store(UINT64_MAX, std::memory_order_relaxed);   /* used by the commands being recorded */
+        VkDeviceSize offset = (c.used + alignment - 1) / alignment * alignment;
+        c.used = offset + size;
+        Slice slice{c.buffer, offset, size, c.memory.mapped + offset, active_};
+        if (pin) {
+            if (!gpu.fix_pin) {
+                // Control arm preserves the split pin window. Never hand a stale slice to the caller.
+                uint64_t generation = c.generation;
+                lock.unlock();
+                lock.lock();
+                if (c.recyclable || generation != c.generation) {
+                    ++rejected_pins_;
+                    if (rejected_pins_ <= 5 || (rejected_pins_ & (rejected_pins_ - 1)) == 0)
+                        log("RDVK_STREAM_RACE rejected=%llu chunk=%d", (unsigned long long)rejected_pins_, slice.chunk);
+                    continue;
+                }
+            }
+            c.refs.fetch_add(1, std::memory_order_relaxed);
+        }
+        return slice;
     }
-    Chunk& c = chunks_[size_t(active_)];
-    c.serial.store(UINT64_MAX, std::memory_order_relaxed);   /* used by the commands being recorded */
-    VkDeviceSize offset = (c.used + alignment - 1) / alignment * alignment;
-    c.used = offset + size;
-    return Slice{c.buffer, offset, size, c.memory.mapped + offset, active_};
 }
 void Ring::frame_end(uint64_t serial) {
     std::lock_guard lock(mutex_);
@@ -302,13 +330,17 @@ void Ring::frame_done(uint64_t completed) {
     for (size_t i = 0; i < retired_.size();) {
         Chunk& c = chunks_[size_t(retired_[i])];
         /* refs first: a release bumps the serial before it drops its reference. */
-        if (c.refs.load(std::memory_order_acquire) <= 0 && c.serial.load(std::memory_order_acquire) <= completed) {
+        bool pressure = missed_capacity_ && c.size >= missed_capacity_;
+        if (c.refs.load(std::memory_order_acquire) <= 0 && gpu.can_retire(c.serial.load(std::memory_order_acquire), pressure)) {
+            if (pressure) missed_capacity_ = 0;
+            c.recyclable = true;
             c.idle_since = completed;
             idle_.push_back(retired_[i]); retired_.erase(retired_.begin() + long(i));
         } else ++i;
     }
     /* Chunks idle for 600 submissions go back to the allocator (load-time peaks, the chunks of
      * big DISCARDs); two stay for the next spike. */
+    missed_capacity_ = 0;
     size_t keep = 2;
     for (size_t i = 0; i < idle_.size();) {
         Chunk& c = chunks_[size_t(idle_[i])];
@@ -325,6 +357,7 @@ void Ring::frame_done(uint64_t completed) {
 }
 void Ring::release(int32_t chunk, uint64_t serial) {
     if (chunk < 0) return;
+    std::lock_guard lock(mutex_);
     Chunk& c = chunks_[size_t(chunk)];
     uint64_t current = c.serial.load(std::memory_order_relaxed);
     while (current < serial && !c.serial.compare_exchange_weak(current, serial, std::memory_order_release, std::memory_order_relaxed)) {}
@@ -377,6 +410,16 @@ static bool bio_option(const char* name) {
 }
 bool Gpu::init() {
     static const bool depthstore = bio_option("depthstore"), reaper = bio_option("reaper");
+    statecache = property("debug.prey.rdvk_statecache") != "0";
+    descskip = property("debug.prey.rdvk_descskip") != "0";
+    log("RDVK_DRAW_CACHE statecache=%d descskip=%d", statecache, descskip);
+    fix_pin = property("debug.prey.rdvk_fix_pin") != "0";
+    fix_copy = property("debug.prey.rdvk_fix_copy") != "0";
+    fix_compact = property("debug.prey.rdvk_fix_compact") != "0";
+    fix_update = property("debug.prey.rdvk_fix_update") != "0";
+    fix_retire = property("debug.prey.rdvk_fix_retire") != "0";
+    log("RDVK_FIXES pin=%d copy=%d compact=%d update=%d retire=%d",
+        fix_pin, fix_copy, fix_compact, fix_update, fix_retire);
     bo_depthstore = depthstore;
     bo_reaper = reaper;
     auto get = reinterpret_cast<PFN_vkGetInstanceProcAddr>(host->vk_get_instance_proc_addr());
@@ -390,6 +433,7 @@ bool Gpu::init() {
     physical = VK_NULL_HANDLE;
     caps = {};
     vk = {};
+    setenv("PREY_ACTIVE_VULKAN_PROVIDER", "system", 1);
     log("RDVK_GPU fallback=system previous=panvk stage=device_init");
     void* loader = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     auto stock = loader ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(loader, "vkGetInstanceProcAddr")) : nullptr;
@@ -413,7 +457,7 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     info.ppEnabledExtensionNames = instance_extensions;
     VkInstance created_instance = VK_NULL_HANDLE;
     VkResult r = vk.vkCreateInstance ? vk.vkCreateInstance(&info, nullptr, &created_instance) : VK_ERROR_INITIALIZATION_FAILED;
-    if (r != VK_SUCCESS) { log("RDVK_GPU vkCreateInstance %s", vk_result(r)); return false; }
+    if (r != VK_SUCCESS) { diag_failure(Diag::VkError, "device_initialization", int(r)); log("RDVK_GPU vkCreateInstance %s", vk_result(r)); return false; }
     instance = created_instance;
 #define RDVK_LOAD_I(name) vk.name = reinterpret_cast<PFN_##name>(vk.vkGetInstanceProcAddr(instance, #name));
     RDVK_VK_INSTANCE(RDVK_LOAD_I)
@@ -449,6 +493,8 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     caps.max_stage_storage_buffers = limits.maxPerStageDescriptorStorageBuffers;
     caps.non_coherent_atom = limits.nonCoherentAtomSize;
     caps.timestamp_period = limits.timestampPeriod;
+    // Adreno timestamps tick at 19.2 MHz; some Turnip builds advertise 33.1 ns (W125: GPU ms read 1.57x low).
+    if (driver.driverID == VK_DRIVER_ID_MESA_TURNIP) caps.timestamp_period = float(1e9 / 19.2e6);
     caps.max_anisotropy = limits.maxSamplerAnisotropy;
     caps.max_dynamic_ubo = limits.maxDescriptorSetUniformBuffersDynamic;
     snprintf(caps.name, sizeof(caps.name), "%s", props.properties.deviceName);
@@ -496,6 +542,18 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     want.shaderInt16 = core.shaderInt16;
     want.vertexPipelineStoresAndAtomics = core.vertexPipelineStoresAndAtomics;
     caps.tessellation = want.tessellationShader; caps.geometry = want.geometryShader; caps.bc = want.textureCompressionBC;
+    auto env = [](const char* key) { const char* v=getenv(key); return v ? v : "default"; };
+    if (caps.vendor == 0x1010) {
+        if (strcmp(env("PORT_OPTION_PVR_TESSELLATION"), "1") != 0) {
+            caps.tessellation = false;
+            log("RDVK_PVR_TESS off (launcher option pvr_tessellation=0)");
+        } else {
+            log("RDVK_PVR_TESS on (launcher option)");
+        }
+    }
+    /* Diagnostics (W142): debug.prey.rdvk_notess=1 treats tessellation as unsupported, so tessellated draws are
+     * skipped (pipeline.cpp RDVK_FALLBACK). Tests the PowerVR GEOM lockup. Off by default. */
+    if (property("debug.prey.rdvk_notess") == "1") { caps.tessellation = false; log("RDVK_NOTESS tessellation draws skipped"); }
     caps.astc = want.textureCompressionASTC_LDR; caps.depth_clamp = want.depthClamp; caps.sampler_anisotropy = want.samplerAnisotropy;
     caps.independent_blend = want.independentBlend;
     caps.depth_bias_clamp = want.depthBiasClamp; caps.dual_src_blend = want.dualSrcBlend;
@@ -537,6 +595,12 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     if (has_extension(extensions, "VK_EXT_robustness2") && robust2.nullDescriptor) {
         device_extensions.push_back("VK_EXT_robustness2");
         wr2.nullDescriptor = VK_TRUE;
+        /* Diagnostics (W141): debug.prey.rdvk_robust2=1 also turns on robustBufferAccess2 (bounds-checked
+         * vertex/index/storage fetches) to test the PowerVR GEOM lockup. Off by default. */
+        if (property("debug.prey.rdvk_robust2") == "1" && robust2.robustBufferAccess2) {
+            wr2.robustBufferAccess2 = VK_TRUE;
+            want.robustBufferAccess = VK_TRUE;   /* robustBufferAccess2 requires robustBufferAccess */
+        }
         *chain = &wr2; chain = &wr2.pNext;
         caps.robustness2_null = true;
     }
@@ -584,7 +648,7 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     device_info.ppEnabledExtensionNames = device_extensions.data();
     VkDevice created_device = VK_NULL_HANDLE;
     r = vk.vkCreateDevice(physical, &device_info, nullptr, &created_device);
-    if (r != VK_SUCCESS) { log("RDVK_GPU vkCreateDevice %s", vk_result(r)); return false; }
+    if (r != VK_SUCCESS) { diag_failure(Diag::VkError, "device_initialization", int(r)); log("RDVK_GPU vkCreateDevice %s", vk_result(r)); return false; }
     device = created_device;
     device_created = true;
 #define RDVK_LOAD_D(name) vk.name = reinterpret_cast<PFN_##name>(vk.vkGetDeviceProcAddr(device, #name));
@@ -644,7 +708,7 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     CountedObjects<VkBufferCreateInfo, VkBuffer>::install(vk.vkCreateBuffer, vk.vkDestroyBuffer, &stats->buffers);
     memory.init(memory_properties, limits.bufferImageGranularity);
     stream.init(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 8ull << 20,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 8ull << 20,
                 std::max<VkDeviceSize>({caps.min_uniform_offset, caps.min_storage_offset, 16}));
     staging.init(VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 32ull << 20, 64);
     for (Frame& f : frames_) {
@@ -691,7 +755,10 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     std::string lag = property("debug.prey.rdvk_presentlag");
     presentlag_dxgi_ = lag == "dxgi";
     presentlag_limit_ = presentlag_dxgi_ ? std::min(std::max(dxgi_frame_latency(), 1u), 4u) : throttle_value(lag, 4);
-    log("RDVK_FRAME_LATENCY game=%u", dxgi_frame_latency());
+    // Adreno (Turnip/KGSL): unbounded queue depth with the fast buffer marker loses the device
+    // (2026-12-02 W105: presentlag=1 0/10 losses at equal FPS vs ~30 % without). "0" disables.
+    if (lag.empty() && caps.vendor == 0x5143) presentlag_limit_ = 1;
+    log("RDVK_FRAME_LATENCY game=%u presentlag=%u", dxgi_frame_latency(), presentlag_limit_);
     begin_frame();
     if (caps.vendor == 0x1010 && guard_level() == 0) {
         caps.defer_attachment_transitions = true;
@@ -710,8 +777,40 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     }
     /* robustImageAccess is enabled with the 1.3 features. The robustness2 *2 bits are queried and not
      * turned on; nullDescriptor is the bit actually enabled on the device. */
-    log("RDVK_ROBUST robustImageAccess=%d robustBufferAccess2=%d robustImageAccess2=%d nullDescriptor=%d",
-        int(w13.robustImageAccess), int(robust2.robustBufferAccess2), int(robust2.robustImageAccess2), int(wr2.nullDescriptor));
+    log("RDVK_ROBUST robustImageAccess=%d robustBufferAccess2=%d robustImageAccess2=%d nullDescriptor=%d rba2_enabled=%d",
+        int(w13.robustImageAccess), int(robust2.robustBufferAccess2), int(robust2.robustImageAccess2), int(wr2.nullDescriptor),
+        int(wr2.robustBufferAccess2));
+    std::string extensions_used = "extensions VK_KHR_surface VK_KHR_android_surface";
+    for (auto ext : device_extensions) extensions_used += " " + std::string(ext);
+    std::string soc = property("ro.soc.model");
+    if (soc.empty()) soc = property("ro.board.platform");
+    char line[1024];
+    snprintf(line,sizeof line,"device model=%s soc=%s gpu=%s vendor=0x%x device_id=0x%x driver=%s driver_id=%u driver_version=0x%x info=%s provider=%s api=%u.%u.%u",
+        property("ro.product.model").c_str(),soc.c_str(),caps.name,caps.vendor,caps.device_id,driver.driverName,caps.driver_id,props.properties.driverVersion,
+        driver.driverInfo, env("PREY_ACTIVE_VULKAN_PROVIDER"),
+        VK_API_VERSION_MAJOR(caps.api),VK_API_VERSION_MINOR(caps.api),VK_API_VERSION_PATCH(caps.api));
+    std::string block = std::string(line)+"\n"+extensions_used+"\n";
+    snprintf(line,sizeof line,"features dynamicRendering=1 synchronization2=1 nullDescriptor=%d pushDescriptor=%d tessellation=%d geometry=%d robustImageAccess=%u",
+        caps.robustness2_null,caps.push_descriptor,caps.tessellation,caps.geometry,w13.robustImageAccess);
+    block += std::string(line)+"\n";
+    for (unsigned i=0;i<memory_properties.memoryHeapCount;++i) {
+        const auto& heap=memory_properties.memoryHeaps[i];
+        snprintf(line,sizeof line,"heap index=%u bytes=%llu flags=0x%x",i,(unsigned long long)heap.size,heap.flags);
+        block += std::string(line)+"\n";
+    }
+    snprintf(line,sizeof line,"build version=%s apk_sha256=%s",env("PREY_PORT_VERSION"),env("PREY_APK_SHA256"));
+    block += std::string(line)+"\n";
+    const char* marker = timeline_ ? "timeline" : marker_query_ ? "query" : write_map_ ? "write" :
+        !has_marker() ? "off" : marker_amd_ ? "amd" : "buffer";
+    std::string preset = property("debug.prey.gpu_preset");
+    if (preset.empty()) preset = getenv("PORT_OPTION_GPU_PRESET") ? getenv("PORT_OPTION_GPU_PRESET") : "game";
+    std::string potato = property("debug.prey.potato");
+    if (potato.empty()) potato = env("PORT_OPTION_POTATO_GRAPHICS");
+    snprintf(line,sizeof line,"effective render_scale=%d model_detail=%d potato=%s preset=%s pvr_tessellation=%s presentlag=%u inflight=%u marker=%s marker_prop=%s presentlag_prop=%s inflight_prop=%s",
+        host->render_percent(),host->geometry_detail(),potato.c_str(),preset.c_str(),env("PORT_OPTION_PVR_TESSELLATION"),presentlag_limit_,inflight_limit_,marker,
+        property("debug.prey.rdvk_marker").c_str(),lag.c_str(),property("debug.prey.rdvk_inflight").c_str());
+    block += std::string(line)+"\n";
+    diag_snapshot(block);
     log("RDVK_GPU driver_name=%s driver_version=0x%x driver_info=%s", driver.driverName, props.properties.driverVersion, driver.driverInfo);
     log("RDVK_GPU device=%s vendor=0x%x driver_id=%u api=%u.%u.%u push_descriptors=%d(%u) null_descriptor=%d tessellation=%d "
         "geometry=%d bc_all=%d astc=%d eds3_clamp=%d eds3_clip=%d maxTexelBufferElements=%u minStorageBufferOffsetAlignment=%llu",
@@ -894,10 +993,8 @@ void Gpu::begin_frame() {
         if (dt > 50000) { ++sync.slot_waits; sync.slot_wait_ns += dt; }
         if (fencegate_ && marker_on_) marker = marker_done();
     }
-    if (fencegate_) {
-        note_fence(f.serial);             /* this fence just proved the serial the slot still holds */
-        if (marker_on_) note_marker_gap(marker);
-    }
+    note_fence(f.serial);
+    if (fencegate_ && marker_on_) note_marker_gap(marker);
     if (f.serial > completed_.load()) completed_.store(f.serial, std::memory_order_release);
     if (gputime && f.timing) {
         if (f.timing_used) timing_harvest(f);
@@ -980,8 +1077,11 @@ void Gpu::timing_report(uint64_t frames) {
     std::sort(order.begin(), order.end(), [](const std::pair<double, const TimingStat*>& a, const std::pair<double, const TimingStat*>& b) { return a.first > b.first; });
     log("RDVK_GPU_FRAME frames=%llu timed_ms_per_frame=%.2f span_ms_per_frame=%.2f kinds=%zu",
         (unsigned long long)frames, total / 1e6 / double(frames), timing_slot_ns_ / 1e6 / double(frames), order.size());
-    for (size_t i = 0; i < order.size() && i < 18; ++i) {
+    for (size_t i = 0; i < order.size(); ++i) {
         const TimingStat& s = *order[i].second;
+        // Keep SSDO A/B measurable even when the half-size pass falls below
+        // the general top-18 budget. This is only active with GPU timing.
+        if (i >= 18 && !strstr(s.label, "a448d9af5b6d18ab") && !strstr(s.label, "535b800e21eed30f")) continue;
         log("RDVK_GPU_PASS rank=%zu ms_per_frame=%.3f share=%.1f%% per_frame=%.2f draws_per=%.1f %s", i + 1,
             s.ns / 1e6 / double(frames), total > 0 ? 100.0 * s.ns / total : 0.0, double(s.count) / double(frames),
             s.count ? double(s.draws) / double(s.count) : 0.0, s.label);
@@ -993,8 +1093,8 @@ void Gpu::upload(std::function<void(VkCommandBuffer)> record) {
     uploads_.push_back(UploadJob{VK_NULL_HANDLE, VK_NULL_HANDLE, VkBufferCopy{}, std::move(record)});
 }
 
-void Gpu::upload_copy(VkBuffer src, VkBuffer dst, const VkBufferCopy& region) {
-    uploads_.push_back(UploadJob{src, dst, region, nullptr});
+void Gpu::upload_copy(VkBuffer src, VkBuffer dst, const VkBufferCopy& region, uint64_t prior_use) {
+    uploads_.push_back(UploadJob{src, dst, region, nullptr, prior_use});
 }
 
 void Gpu::wait_fence(VkFence fence, const char* what) {
@@ -1009,6 +1109,7 @@ void Gpu::wait_fence(VkFence fence, const char* what) {
             continue;
         }
         /* An unbounded wait that times out: a GPU hang (Turnip/KGSL) unless it clears. */
+        if (r == VK_TIMEOUT) diag_failure(Diag::Fence, what, int(r));
         if (r == VK_TIMEOUT && ++timeouts <= 3 && vk.vkGetFenceStatus(device, fence) != VK_ERROR_DEVICE_LOST) {
             log("RDVK_WAIT_RETRY %s VK_TIMEOUT retry=%u", what, timeouts);
             continue;
@@ -1048,7 +1149,13 @@ void Gpu::submit(VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore 
                 playtest_queries_, 3 * uint32_t(serial_ % FRAMES));
             for (UploadJob& job : uploads_) {
                 if (job.record) job.record(f.upload);
-                else vk.vkCmdCopyBuffer(f.upload, job.src, job.dst, 1, &job.region);
+                else {
+                    if (fix_copy && job.prior_use > proven()) {
+                        before_buffer_copy(f.upload);
+                        ++sync.upload_dep;
+                    }
+                    vk.vkCmdCopyBuffer(f.upload, job.src, job.dst, 1, &job.region);
+                }
             }
             uploads_.clear();
             /* Uploads finish before any command of the frame reads them. */
@@ -1160,6 +1267,47 @@ void Gpu::stop_submit_thread() {
     submission_stop_ = false;
 }
 
+void Gpu::before_buffer_copy(VkCommandBuffer cmd) {
+    VkMemoryBarrier dep{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    dep.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    dep.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            0, 1, &dep, 0, nullptr, 0, nullptr);
+}
+
+bool Gpu::can_retire(uint64_t serial, bool pressure) {
+    if (!fix_retire) return serial <= completed();
+    if (serial <= proven()) return true;
+    if (!pressure || serial > completed() || serial >= serial_ || retirement_probe_frame_ == serial_) return false;
+    Frame& slot = frames_[serial % FRAMES];
+    if (slot.serial != serial) return false;
+    retirement_probe_frame_ = serial_;
+    ++sync.retire_checks;
+    uint64_t start = mono_ns();
+    VkResult status = vk.vkGetFenceStatus(device, slot.fence);
+    ++sync.status_calls;
+    sync.status_ns += mono_ns() - start;
+    if (status == VK_NOT_READY) return false;
+    vk_check(status, "vkGetFenceStatus(retire)");
+    note_fence(serial);
+    ++sync.retire_ready;
+    return true;
+}
+
+bool Gpu::staged_write_ready(uint64_t serial, bool blocking) {
+    if (serial <= proven()) return true;
+    Frame& slot = frames_[serial % FRAMES];
+    if (slot.serial != serial) stop("rdvk: missing staged write fence");
+    if (blocking) wait_fence(slot.fence, "vkWaitForFences(staged write)");
+    else {
+        VkResult status = vk.vkGetFenceStatus(device, slot.fence);
+        if (status == VK_NOT_READY) return false;
+        vk_check(status, "vkGetFenceStatus(staged write)");
+    }
+    note_fence(serial);
+    return true;
+}
+
 void Gpu::note_fence(uint64_t serial) {
     if (!serial) return;
     uint64_t prev = fence_done_.load(std::memory_order_relaxed);
@@ -1264,8 +1412,10 @@ void Gpu::wait_serial(uint64_t serial) {
     }
     uint64_t t0 = mono_ns();
     for (Frame& f : frames_)
-        if (f.serial == serial || (f.serial > completed() && f.serial <= serial))
+        if (f.serial == serial || (f.serial > completed() && f.serial <= serial)) {
             wait_fence(f.fence, "vkWaitForFences(serial)");
+            note_fence(f.serial);
+        }
     uint64_t dt = mono_ns() - t0;
     if (dt > 50000) { ++sync.fence_waits; sync.fence_wait_ns += dt; }
     uint64_t done = completed();
@@ -1282,6 +1432,7 @@ VkResult Gpu::wait_serial_for(uint64_t serial, uint64_t timeout_ns) {
         for (Frame& f : frames_) {
             if (f.serial != serial) continue;
             VkResult r = vk.vkWaitForFences(device, 1, &f.fence, VK_TRUE, timeout_ns);
+        if (r == VK_TIMEOUT) diag_failure(Diag::Fence, "vkWaitForFences(serial)", int(r));
             if (r == VK_SUCCESS) { note_fence(serial); cap_marker(serial); }
             return r;
         }
@@ -1291,7 +1442,11 @@ VkResult Gpu::wait_serial_for(uint64_t serial, uint64_t timeout_ns) {
     for (Frame& f : frames_) {
         if (f.serial != serial) continue;
         VkResult r = vk.vkWaitForFences(device, 1, &f.fence, VK_TRUE, timeout_ns);
-        if (r == VK_SUCCESS && serial > completed()) completed_.store(serial, std::memory_order_release);
+        if (r == VK_TIMEOUT) diag_failure(Diag::Fence, "vkWaitForFences(serial)", int(r));
+        if (r == VK_SUCCESS) {
+            note_fence(serial);
+            if (serial > completed()) completed_.store(serial, std::memory_order_release);
+        }
         return r;
     }
     return VK_SUCCESS;   /* the slot was reused: that submission completed */
@@ -1359,7 +1514,7 @@ void Gpu::poll() {
             ++sync.status_calls;
             if (vk.vkGetFenceStatus(device, f.fence) == VK_SUCCESS) {
                 done = std::max(done, f.serial);
-                if (fencegate_) note_fence(f.serial);
+                note_fence(f.serial);
             }
         }
     sync.status_ns += mono_ns() - t0;

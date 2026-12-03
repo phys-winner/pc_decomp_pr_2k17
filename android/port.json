@@ -204,19 +204,19 @@
         "pl": "Rozdzielczość renderowania"
       },
       "hint": {
-        "en": "Auto is 50% on every device. The game renders fewer pixels and the screen scales the picture up. 100% is the native screen resolution; text and edges get softer below it.",
-        "ru": "Авто — 50% на любом устройстве. Игра рисует меньше пикселей, а экран растягивает картинку. 100% — родное разрешение экрана; ниже текст и края становятся мягче.",
-        "de": "Für schwache GPUs: Das Spiel rendert weniger Pixel und der Bildschirm skaliert das Bild hoch. 100 % ist die native Auflösung; darunter werden Text und Kanten weicher.",
-        "pl": "Dla słabych GPU: gra renderuje mniej pikseli, a ekran skaluje obraz w górę. 100% to natywna rozdzielczość ekranu; poniżej tekst i krawędzie są bardziej miękkie."
+        "en": "Auto is 50%, or 20% with Potato graphics. Explicit choices override the preset. The game renders fewer pixels and the screen scales the picture up. 100% is the native screen resolution; text and edges get softer below it.",
+        "ru": "Авто — 50%, с картофельной графикой — 20%. Явный выбор важнее пресета. Игра рисует меньше пикселей, а экран растягивает картинку. 100% — родное разрешение экрана; ниже текст и края становятся мягче.",
+        "de": "Auto: 50 %, mit Kartoffelgrafik 20 %. Eine feste Auswahl hat Vorrang. Das Spiel rendert weniger Pixel und der Bildschirm skaliert das Bild hoch. 100 % ist die native Auflösung; darunter werden Text und Kanten weicher.",
+        "pl": "Auto: 50%, z ziemniaczaną grafiką 20%. Ręczny wybór ma pierwszeństwo. Gra renderuje mniej pikseli, a ekran skaluje obraz w górę. 100% to natywna rozdzielczość ekranu; poniżej tekst i krawędzie są bardziej miękkie."
       },
       "choices": [
         {
           "value": "auto",
           "title": {
-            "en": "Auto (50%)",
-            "ru": "Авто (50%)",
-            "de": "Auto (50 %)",
-            "pl": "Auto (50%)"
+            "en": "Auto",
+            "ru": "Авто",
+            "de": "Auto",
+            "pl": "Auto"
           }
         },
         {
@@ -262,6 +262,15 @@
             "ru": "50%",
             "de": "50 %",
             "pl": "50%"
+          }
+        },
+        {
+          "value": "20",
+          "title": {
+            "en": "20%",
+            "ru": "20%",
+            "de": "20 %",
+            "pl": "20%"
           }
         }
       ]
@@ -316,6 +325,79 @@
       }
     },
     {
+      "key": "model_detail",
+      "type": "choice",
+      "default": "full",
+      "title": {
+        "en": "Model detail",
+        "ru": "Детализация моделей",
+        "de": "Modelldetails",
+        "pl": "Szczegółowość modeli"
+      },
+      "hint": {
+        "en": "Lower levels simplify static meshes. Applies on the next start.",
+        "ru": "Низкие уровни упрощают статические модели. Изменение вступит в силу при следующем запуске.",
+        "de": "Niedrigere Stufen vereinfachen statische Modelle. Gilt ab dem nächsten Start.",
+        "pl": "Niższe poziomy upraszczają modele statyczne. Zmiana obowiązuje od następnego uruchomienia."
+      },
+      "choices": [
+        {
+          "value": "auto",
+          "title": {
+            "en": "Auto",
+            "ru": "Авто",
+            "de": "Automatisch",
+            "pl": "Automatyczna"
+          }
+        },
+        {
+          "value": "full",
+          "title": {
+            "en": "Full",
+            "ru": "Полная",
+            "de": "Voll",
+            "pl": "Pełna"
+          }
+        },
+        {
+          "value": "high",
+          "title": {
+            "en": "High",
+            "ru": "Высокая",
+            "de": "Hoch",
+            "pl": "Wysoka"
+          }
+        },
+        {
+          "value": "medium",
+          "title": {
+            "en": "Medium",
+            "ru": "Средняя",
+            "de": "Mittel",
+            "pl": "Średnia"
+          }
+        },
+        {
+          "value": "low",
+          "title": {
+            "en": "Low",
+            "ru": "Низкая",
+            "de": "Niedrig",
+            "pl": "Niska"
+          }
+        },
+        {
+          "value": "lowest",
+          "title": {
+            "en": "Lowest",
+            "ru": "Минимальная",
+            "de": "Niedrigste",
+            "pl": "Najniższa"
+          }
+        }
+      ]
+    },
+    {
       "key": "potato_graphics",
       "type": "bool",
       "default": "0",
@@ -326,10 +408,27 @@
         "pl": "Ziemniaczana grafika"
       },
       "hint": {
-        "en": "Below the game's Low preset: every in-game graphics setting is forced to Low at each start, bilinear upscaling, shorter draw and shadow distances, coarser LODs, no anisotropic filtering, fog or particle shadows. The render resolution is not changed. Nearby objects and pickups stay visible.",
-        "ru": "Ниже пресета «Низкие» самой игры: при каждом запуске все графические настройки игры ставятся на «Низкие», билинейное масштабирование, меньшая дальность прорисовки и теней, более грубые LOD, без анизотропной фильтрации, теней тумана и частиц. Разрешение рендера не меняется. Ближние предметы и подбираемые вещи остаются видны.",
-        "de": "Unter der niedrigsten Spielstufe: Bei jedem Start werden alle Grafikoptionen des Spiels auf Niedrig gesetzt, bilineare Skalierung, kürzere Sicht- und Schattendistanz, gröbere LODs, keine anisotrope Filterung, keine Nebel- und Partikelschatten. Die Renderauflösung bleibt unverändert. Nahe Objekte bleiben sichtbar.",
-        "pl": "Poniżej niskiego ustawienia gry: przy każdym starcie wszystkie opcje grafiki gry są ustawiane na Niskie, skalowanie dwuliniowe, krótszy zasięg rysowania i cieni, prostsze LOD, bez filtrowania anizotropowego oraz cieni mgły i cząsteczek. Rozdzielczość renderowania się nie zmienia. Bliskie obiekty pozostają widoczne."
+        "en": "Below the game's Low preset: every in-game graphics setting is forced to Low at each start, bilinear upscaling, shorter draw and shadow distances, coarser LODs, no anisotropic filtering, fog or particle shadows. Auto render resolution is 20%; an explicit choice takes priority. Nearby objects and pickups stay visible.",
+        "ru": "Ниже пресета «Низкие» самой игры: при каждом запуске все графические настройки игры ставятся на «Низкие», билинейное масштабирование, меньшая дальность прорисовки и теней, более грубые LOD, без анизотропной фильтрации, теней тумана и частиц. Разрешение рендера «Авто» — 20%; явный выбор важнее. Ближние предметы и подбираемые вещи остаются видны.",
+        "de": "Unter der niedrigsten Spielstufe: Bei jedem Start werden alle Grafikoptionen des Spiels auf Niedrig gesetzt, bilineare Skalierung, kürzere Sicht- und Schattendistanz, gröbere LODs, keine anisotrope Filterung, keine Nebel- und Partikelschatten. Auto-Renderauflösung: 20 %; eine feste Auswahl hat Vorrang. Nahe Objekte bleiben sichtbar.",
+        "pl": "Poniżej niskiego ustawienia gry: przy każdym starcie wszystkie opcje grafiki gry są ustawiane na Niskie, skalowanie dwuliniowe, krótszy zasięg rysowania i cieni, prostsze LOD, bez filtrowania anizotropowego oraz cieni mgły i cząsteczek. Rozdzielczość Auto wynosi 20%; ręczny wybór ma pierwszeństwo. Bliskie obiekty pozostają widoczne."
+      }
+    },
+    {
+      "key": "pvr_tessellation",
+      "type": "bool",
+      "default": "0",
+      "title": {
+        "en": "Tessellation on PowerVR",
+        "ru": "Тесселяция на PowerVR",
+        "de": "Tessellation auf PowerVR",
+        "pl": "Teselacja na PowerVR"
+      },
+      "hint": {
+        "en": "Only affects PowerVR GPUs (e.g. Pixel 10). Off by default: tessellated surfaces are drawn without tessellation, because on PowerVR they can hang the GPU and restart the phone while shaders compile. Other GPUs always use tessellation.",
+        "ru": "Влияет только на GPU PowerVR (например, Pixel 10). По умолчанию выключено: поверхности с тесселяцией рисуются без неё, поскольку на PowerVR они могут вызвать зависание GPU и перезагрузку телефона во время компиляции шейдеров. Другие GPU всегда используют тесселяцию.",
+        "de": "Betrifft nur PowerVR-GPUs (z. B. Pixel 10). Standardmäßig aus: Tessellierte Oberflächen werden ohne Tessellation gezeichnet, da sie auf PowerVR während der Shader-Kompilierung die GPU zum Hängen bringen und das Telefon neu starten können. Andere GPUs verwenden immer Tessellation.",
+        "pl": "Dotyczy tylko GPU PowerVR (np. Pixel 10). Domyślnie wyłączona: powierzchnie z teselacją są rysowane bez niej, ponieważ na PowerVR mogą zawiesić GPU i spowodować restart telefonu podczas kompilacji shaderów. Inne GPU zawsze używają teselacji."
       }
     },
     {

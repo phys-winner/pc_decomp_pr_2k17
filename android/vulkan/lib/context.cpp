@@ -1,5 +1,6 @@
 #include "stability.h"
 #include "context.h"
+#include <sys/stat.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -119,10 +120,22 @@ struct DynamicCache {
 DynamicCache dyn;
 
 /* Descriptors pushed in the current command buffer (per layout entry). */
-struct PushedEntry { uint64_t a = 0, b = 0, c = 0; };
+struct PushedEntry { uint64_t a = 0, b = 0, c = 0, generation = 0; };
 const PipelineLayout* pushed_layout = nullptr;
 VkPipelineBindPoint pushed_point = VK_PIPELINE_BIND_POINT_MAX_ENUM;
+// One bit per stage and D3D binding space. Only the current set-0 layout owns
+// these bits. All resources used by a hit were already marked in this command buffer.
+constexpr uint32_t descriptor_bit(uint32_t stage, uint32_t space) { return 1u << (stage * 5 + space); }
+constexpr uint32_t all_stage_cb = descriptor_bit(VS, 0) | descriptor_bit(HS, 0) | descriptor_bit(DS, 0) |
+                                  descriptor_bit(GS, 0) | descriptor_bit(PS, 0) | descriptor_bit(CS, 0);
+constexpr uint32_t buffer_spaces = all_stage_cb | (all_stage_cb << 2) | (all_stage_cb << 3);
+uint32_t changed_spaces = ~0u;
+// Upload command buffers can update a published texture's tracked layout off-thread.
+std::atomic<uint64_t> uploaded_layout_epoch{0};
+uint64_t last_upload_epoch = 0;
 PushedEntry pushed[64];
+std::vector<PushedEntry> wide_pushed;
+VkDescriptorSet last_set0 = VK_NULL_HANDLE;
 
 /* debug.prey.rdvk_dyncb (PERF-PLAN 4.6): constant buffer sets (set 1) cached by set layout, buffers
  * and ranges; a draw passes the places of its constants as dynamic offsets.  Turnip copies the whole
@@ -147,7 +160,7 @@ struct CbKeyHash {
         return size_t(h);
     }
 };
-struct CbBound { const PipelineLayout* layout = nullptr; VkDescriptorSet set = VK_NULL_HANDLE; CbKey key; uint32_t offset[16] = {}; };
+struct CbBound { const PipelineLayout* layout = nullptr; VkDescriptorSet set = VK_NULL_HANDLE; CbKey key; uint32_t offset[16] = {}; uint64_t generation[16] = {}; };
 CbBound cb_bound[2];   /* graphics, compute: what the current command buffer has in set 1 */
 struct CbSet { VkDescriptorSet set; VkDescriptorPool pool; };
 std::unordered_map<CbKey, CbSet, CbKeyHash> cb_sets;
@@ -161,17 +174,16 @@ std::vector<VkBuffer> cb_forget_list;
 std::atomic<bool> cb_forget_pending{false};
 uint64_t cb_stat_hits = 0, cb_stat_new = 0, cb_stat_offsets = 0, cb_stat_flushes = 0, cb_stat_evicted = 0;
 
-void cb_reclaim() {
-    uint64_t done = gpu.completed();
+void cb_reclaim(bool pressure = false) {
     for (size_t i = 0; i < cb_free_later.size();) {
-        if (cb_free_later[i].serial <= done) {
+        if (gpu.can_retire(cb_free_later[i].serial, pressure && cb_free_pools.empty())) {
             vk.vkFreeDescriptorSets(gpu.device, cb_free_later[i].set.pool, 1, &cb_free_later[i].set.set);
             cb_free_later[i] = cb_free_later.back();
             cb_free_later.pop_back();
         } else ++i;
     }
     for (size_t i = 0; i < cb_retired.size();) {
-        if (cb_retired[i].first <= done) {
+        if (gpu.can_retire(cb_retired[i].first, pressure && cb_free_pools.empty())) {
             vk.vkResetDescriptorPool(gpu.device, cb_retired[i].second, 0);
             cb_free_pools.push_back(cb_retired[i].second);
             cb_retired.erase(cb_retired.begin() + long(i));
@@ -196,7 +208,7 @@ CbSet cb_allocate(VkDescriptorSetLayout layout) {
             VkDescriptorSet set;
             if (vk.vkAllocateDescriptorSets(gpu.device, &info, &set) == VK_SUCCESS) return CbSet{set, cb_pools.back()};
         }
-        cb_reclaim();
+        cb_reclaim(true);
         if (!cb_free_pools.empty()) { cb_pools.push_back(cb_free_pools.back()); cb_free_pools.pop_back(); continue; }
         VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 16384}};
         VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -401,7 +413,7 @@ void Context::init() {
     viewport_ = d3d::VIEWPORT{0, 0, 1, 1, 0, 1};
 }
 
-Slice Context::stream_slice(VkDeviceSize bytes) { return gpu.stream.allocate((bytes + 15) & ~VkDeviceSize(15)); }
+Slice Context::stream_slice(VkDeviceSize bytes) { return gpu.stream.allocate((bytes + 15) & ~VkDeviceSize(15), 0, true); }
 
 /* ------------------------------------------------------------------ whole state (Prey: command lists, ClearState) */
 void Context::save_state(SavedState& out) const {
@@ -428,6 +440,7 @@ void Context::save_state(SavedState& out) const {
     out.rt_count = rt_count_;
 }
 void Context::restore_state(const SavedState& in) {
+    if (gpu.descskip) pushed_layout = nullptr;
     for (uint32_t st = 0; st < STAGES; ++st) { set_shader(Stage(st), in.shader[st]); stage_[st] = in.stage[st]; }
     set_input_layout(in.layout);
     set_blend(in.blend, in.blend_factor, in.sample_mask);
@@ -448,7 +461,12 @@ void Context::restore_state(const SavedState& in) {
 }
 
 /* ------------------------------------------------------------------ state setters */
-void Context::set_shader(Stage stage, Shader* shader) { if (shader_[stage] != shader) { shader_[stage] = shader; dirty_ |= D_PIPELINE | D_DESCRIPTORS | D_LAYOUT; } }
+void Context::set_shader(Stage stage, Shader* shader) {
+    if (shader_[stage] == shader) return;
+    shader_[stage] = shader;
+    dirty_ |= D_PIPELINE | D_DESCRIPTORS | D_LAYOUT;
+    if (stage == VS || stage == PS) last_diag_draw_ = nullptr;
+}
 
 /* Pipeline layouts by shader combination, without building the binding list per draw. */
 const PipelineLayout* Context::layout_for(const Shader* const* shaders, uint32_t count, bool compute) {
@@ -461,39 +479,69 @@ const PipelineLayout* Context::layout_for(const Shader* const* shaders, uint32_t
     layout_cache_.emplace(key, layout);
     return layout;
 }
-void Context::set_constant_buffer(Stage stage, uint32_t slot, Buffer* b) { if (slot < MAX_CB) { stage_[stage].cb[slot] = b; dirty_ |= D_DESCRIPTORS; } }
+void Context::set_constant_buffer(Stage stage, uint32_t slot, Buffer* b) {
+    if (slot < MAX_CB && stage_[stage].cb[slot] != b) {
+        changed_spaces |= descriptor_bit(stage, 0);
+        stage_[stage].cb[slot] = b; dirty_ |= D_DESCRIPTORS;
+    }
+}
 void Context::set_srv(Stage stage, uint32_t slot, View* v) {
     if (slot >= MAX_SRV) return;
     View*& old = stage_[stage].srv[slot];
-    if (old != v && stage != CS && ((old && old->ssbo_texel_count) || (v && v->ssbo_texel_count)))
+    if (old == v) return;
+    changed_spaces |= descriptor_bit(stage, 2);
+    if (stage != CS && ((old && old->ssbo_texel_count) || (v && v->ssbo_texel_count)))
         dirty_ |= D_PIPELINE | D_LAYOUT;
     old = v;
     dirty_ |= D_DESCRIPTORS;
 }
-void Context::set_sampler(Stage stage, uint32_t slot, Sampler* s) { if (slot < MAX_SAMPLER) { stage_[stage].sampler[slot] = s; dirty_ |= D_DESCRIPTORS; } }
-void Context::set_uav(uint32_t slot, View* v) { if (slot < MAX_UAV) { uav_[slot] = v; dirty_ |= D_DESCRIPTORS; } }
+void Context::set_sampler(Stage stage, uint32_t slot, Sampler* s) {
+    if (slot < MAX_SAMPLER && stage_[stage].sampler[slot] != s) {
+        changed_spaces |= descriptor_bit(stage, 1);
+        stage_[stage].sampler[slot] = s; dirty_ |= D_DESCRIPTORS;
+    }
+}
+void Context::set_uav(uint32_t slot, View* v) {
+    if (slot < MAX_UAV && uav_[slot] != v) {
+        changed_spaces |= descriptor_bit(CS, 3);
+        uav_[slot] = v; dirty_ |= D_DESCRIPTORS;
+    }
+}
 void Context::set_uav_gfx(uint32_t slot, View* v) {
     if (slot >= MAX_UAV || uav_gfx_[slot] == v) return;
     if ((uav_gfx_[slot] && uav_gfx_[slot]->ssbo_texel_count) || (v && v->ssbo_texel_count))
         dirty_ |= D_PIPELINE | D_LAYOUT;
+    changed_spaces |= all_stage_cb << 3;
     uav_gfx_[slot] = v;
     dirty_ |= D_DESCRIPTORS;
 }
 void Context::set_vertex_buffer(uint32_t slot, Buffer* b, uint32_t offset, uint32_t stride) {
     if (slot >= MAX_VB) return;
+    const VertexBinding& old = vb_[slot];
+    if (gpu.statecache && old.buffer == b && old.offset == offset && old.stride == stride) return;
     vb_[slot] = VertexBinding{b, offset, stride};
     dirty_ |= D_VB;
 }
 void Context::set_index_buffer(Buffer* b, uint32_t dxgi, uint32_t offset) { ib_ = b; ib_format_ = dxgi; ib_offset_ = offset; dirty_ |= D_IB; }
-void Context::set_input_layout(InputLayout* l) { if (layout_ != l) { layout_ = l; dirty_ |= D_PIPELINE; } }
+void Context::set_input_layout(InputLayout* l) {
+    if (layout_ == l) return;
+    layout_ = l;
+    // The highest binding in the input layout also sets the dummy VB span.
+    dirty_ |= D_PIPELINE | (gpu.statecache ? D_VB : 0);
+}
 void Context::set_topology(uint32_t t) { if (topology_ != t) { topology_ = t; dirty_ |= D_TOPOLOGY | D_PIPELINE; } }
 void Context::set_blend(BlendState* s, const float factor[4], uint32_t mask) {
+    static constexpr float white[4] = {1, 1, 1, 1};
+    if (gpu.statecache && blend_ == s && sample_mask_ == mask && !memcmp(blend_factor_, factor ? factor : white, 16)) return;
     if (blend_ != s || sample_mask_ != mask) dirty_ |= D_PIPELINE;
     blend_ = s; sample_mask_ = mask;
     if (factor) memcpy(blend_factor_, factor, 16); else { for (float& f : blend_factor_) f = 1.0f; }
     dirty_ |= D_BLEND;
 }
-void Context::set_depth(DepthState* s, uint32_t ref) { depth_ = s; stencil_ref_ = ref; dirty_ |= D_DEPTH; }
+void Context::set_depth(DepthState* s, uint32_t ref) {
+    if (gpu.statecache && depth_ == s && stencil_ref_ == ref) return;
+    depth_ = s; stencil_ref_ = ref; dirty_ |= D_DEPTH;
+}
 void Context::set_raster(RasterState* s) {
     if (raster_ != s) {
         bool clip_changed = !raster_ || !s || raster_->desc.DepthClipEnable != s->desc.DepthClipEnable;
@@ -501,8 +549,14 @@ void Context::set_raster(RasterState* s) {
         dirty_ |= D_RASTER | D_SCISSOR | (clip_changed ? D_PIPELINE : 0);
     }
 }
-void Context::set_viewport(const d3d::VIEWPORT& v) { viewport_ = v; viewport_set_ = true; dirty_ |= D_VIEWPORT; }
-void Context::set_scissor(const d3d::RECT& r) { scissor_ = r; scissor_set_ = true; dirty_ |= D_SCISSOR; }
+void Context::set_viewport(const d3d::VIEWPORT& v) {
+    if (gpu.statecache && viewport_set_ && !memcmp(&viewport_, &v, sizeof(v))) return;
+    viewport_ = v; viewport_set_ = true; dirty_ |= D_VIEWPORT;
+}
+void Context::set_scissor(const d3d::RECT& r) {
+    if (gpu.statecache && scissor_set_ && !memcmp(&scissor_, &r, sizeof(r))) return;
+    scissor_ = r; scissor_set_ = true; dirty_ |= D_SCISSOR;
+}
 
 void Context::set_targets(uint32_t count, View* const* rtvs, View* dsv) {
     count = std::min(count, MAX_RT);
@@ -516,6 +570,9 @@ void Context::set_targets(uint32_t count, View* const* rtvs, View* dsv) {
     end_pass(PE_TARGETS);
     for (uint32_t i = 0; i < MAX_RT; ++i) rtv_[i] = i < used ? next[i] : nullptr;
     rt_count_ = used;
+    // A repeated OMSetDepthStencilState may now be elided. Attachment presence,
+    // stencil aspect and read-only depth also feed the emitted dynamic state.
+    if (gpu.statecache && dsv_ != dsv) dirty_ |= D_DEPTH;
     dsv_ = dsv;
     dirty_ |= D_PIPELINE | D_SCISSOR | D_VIEWPORT;
 }
@@ -546,6 +603,7 @@ void Context::transition(Texture* t, const VkImageSubresourceRange& range, VkIma
             b.subresourceRange = VkImageSubresourceRange{t->aspect, mip, 1, layer, 1};
             barriers.images.push_back(b);
             barriers.src |= src; barriers.dst |= dst;
+            changed_spaces |= all_stage_cb << 2;
             current = layout;
             if (!gpu.caps.defer_attachment_transitions &&
                 (layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)) {
@@ -718,16 +776,19 @@ void Context::begin_pass(bool clear_only) {
         pass_q0_ = gpu.timestamp(cmd_);
         pass_draws0_ = draws;
     }
+    diag_pass(rt_count_ > 1 ? "multiple_color_targets" : rt_count_ ? (dsv_ ? "color_depth" : "color") : "depth_only");
     vk.vkCmdBeginRendering(cmd_, &info);
     for (PendingClear& c : clear_) c = PendingClear{};
     in_pass_ = true;
     pass_vk_draws_ = 0;
+    if (gpu.statecache) dirty_ |= D_PIPELINE;
     if (gpu.caps.reset_dynamic_per_pass) {
         dyn = DynamicCache{};
         dirty_ |= D_VIEWPORT | D_SCISSOR | D_RASTER | D_DEPTH | D_BLEND | D_TOPOLOGY | D_VB;
     }
     for (Query* q : active_queries_) open_query(q);
     ++passes;
+    last_diag_draw_ = nullptr;
 }
 
 /* Ends the current pass.  Outside a pass, clears still folded into the load ops of the current
@@ -754,8 +815,7 @@ bool is_occlusion(const Query* q) { return q->desc.Query == d3d::QUERY_OCCLUSION
 VkQueryPool pool_of(uint32_t slot) { return query_pools[slot / QUERY_POOL_SIZE]; }
 
 uint32_t take_slot() {
-    uint64_t done = gpu.completed();
-    while (!retired_slots.empty() && retired_slots.front().first <= done) {
+    while (!retired_slots.empty() && gpu.can_retire(retired_slots.front().first, free_slots.empty())) {
         uint32_t s = retired_slots.front().second;
         retired_slots.pop_front();
         vk.vkResetQueryPool(gpu.device, pool_of(s), s % QUERY_POOL_SIZE, 1);
@@ -826,7 +886,7 @@ void Context::trace_poll() {
         if (rgba) {
             for (size_t i = 0; i < size_t(w) * h; ++i) { nonzero += (rgba[i * 4] | rgba[i * 4 + 1] | rgba[i * 4 + 2]) != 0; alpha += rgba[i * 4 + 3] != 0; }
             char path[512];
-            snprintf(path, sizeof(path), "%s/rdvk-dump-%ux%u.rgba", host->files_dir, w, h);
+            snprintf(path, sizeof(path), "%s/rdvk-dump-%ux%u.rgba", diagnostics_dir(), w, h);
             if (FILE* file = fopen(path, "wb")) { fwrite(rgba, 4, size_t(w) * h, file); fclose(file); }
             free(rgba);
         }
@@ -855,6 +915,14 @@ void Context::trace_poll() {
         skip_lo_ = a; skip_hi_ = b;
     }
     if (frames % 60) return;
+    static timespec trace_stamp{};
+    struct stat trace_file{};
+    std::string trace_path = std::string(diagnostics_dir()) + "/render-trace.txt";
+    if (!stat(trace_path.c_str(), &trace_file) && (trace_stamp.tv_sec != trace_file.st_mtim.tv_sec || trace_stamp.tv_nsec != trace_file.st_mtim.tv_nsec)) {
+        tracing = true;
+        log("RDVK_TRACE begin file=render-trace.txt frame=%llu", (unsigned long long)frames+1);
+    }
+    trace_stamp = trace_file.st_mtim;
     std::string now = property("debug.fp.rdvk_trace");
     if (now != last && !now.empty() && now != "0") { tracing = true; log("RDVK_TRACE begin frame=%llu draws so far=%llu", (unsigned long long)frames + 1, (unsigned long long)draws); }
     last = now;
@@ -1056,9 +1124,9 @@ void Context::hunt_dump() {
         if (std::find(dumped.begin(), dumped.end(), s->hash) != dumped.end()) continue;
         dumped.push_back(s->hash);
         char path[512];
-        snprintf(path, sizeof(path), "%s/rdvk-hang-%s.dxbc", host->files_dir, s->name);
+        snprintf(path, sizeof(path), "%s/rdvk-hang-%s.dxbc", diagnostics_dir(), s->name);
         if (FILE* f = fopen(path, "wb")) { fwrite(s->bytecode.data(), 1, s->bytecode.size(), f); fclose(f); }
-        snprintf(path, sizeof(path), "%s/rdvk-hang-%s.spv", host->files_dir, s->name);
+        snprintf(path, sizeof(path), "%s/rdvk-hang-%s.spv", diagnostics_dir(), s->name);
         if (FILE* f = fopen(path, "wb")) { fwrite(s->spirv().data(), 4, s->spirv().size(), f); fclose(f); }
         log("RDVK_HUNT_SHADER %s dxbc=%zu spirv=%zu", s->name, s->bytecode.size(), s->spirv().size() * 4);
     }
@@ -1446,7 +1514,16 @@ void Context::clear_uav(View* v, const uint32_t values[4], bool floats) {
 /* ------------------------------------------------------------------ descriptors */
 void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* layout, const Shader* const* shaders, uint32_t count) {
     (void)shaders; (void)count;
-    if (layout->entries.empty()) return;
+    const bool layout_changed = pushed_layout != layout || pushed_point != point;
+    if (gpu.descskip && layout_changed) {
+        cb_bound[point == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0] = CbBound{};
+        last_set0 = VK_NULL_HANDLE;
+    }
+    if (layout->entries.empty()) {
+        pushed_layout = layout;
+        pushed_point = point;
+        return;
+    }
     const size_t limit = layout->entries.size();
     VkWriteDescriptorSet local_writes[64], *writes = local_writes;
     VkDescriptorBufferInfo local_buffers[64], *buffers = local_buffers;
@@ -1465,25 +1542,53 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
         wide_texels.resize(limit); texels = wide_texels.data();
     }
     uint32_t n = 0;
-    bool reset = pushed_layout != layout || pushed_point != point || !layout->push;
-    if (reset) { pushed_layout = layout; pushed_point = point; for (PushedEntry& p : pushed) p = PushedEntry{}; }
+    bool reset = layout_changed || (!layout->push && (!gpu.descskip || !last_set0));
+    PushedEntry* previous = pushed;
+    size_t cached = 64;
+    if (gpu.descskip && limit > cached) {
+        wide_pushed.resize(limit);
+        previous = wide_pushed.data();
+        cached = limit;
+    }
+    // A changed ordinary set is immutable once recorded. Copy its unchanged bindings
+    // into the new set. If every entry matches, leave the original set bound.
+    thread_local std::vector<VkCopyDescriptorSet> unchanged;
+    unchanged.clear();
+    pushed_layout = layout; pushed_point = point;
+    const bool fast_push = gpu.descskip && layout->push;
+    uint32_t dirty_spaces = changed_spaces;
+    if (fast_push) {
+        uint64_t epoch = uploaded_layout_epoch.load(std::memory_order_acquire);
+        if (epoch != last_upload_epoch) dirty_spaces |= all_stage_cb << 2;
+        last_upload_epoch = epoch;
+        changed_spaces = 0;
+    }
     const bool dyncb = gpu.caps.dyncb;
     for (size_t i = 0; i < limit; ++i) {
         const LayoutEntry& e = layout->entries[i];
         if (dyncb && e.space == 0) continue;   /* set 1: bind_cb_set */
+        if (fast_push && !reset && !(dirty_spaces & descriptor_bit(e.stage, e.space))) {
+            ++descriptor_writes_skipped_;
+            continue;
+        }
         VkWriteDescriptorSet& w = writes[n];
         w = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstBinding = e.binding; w.descriptorCount = 1; w.descriptorType = e.type;
         PushedEntry value{};
         const StageBindings& sb = stage_[e.stage];
+        uint64_t generation = 0;
+        auto dummy = [&] {
+            if (++diag_dummy_binds <= 3) diag_example(Diag::Dummy, diag_dummy_binds, "stage=%u space=%u slot=%u binding=%u type=%d", unsigned(e.stage), unsigned(e.space), unsigned(e.slot), e.binding, int(e.type));
+        };
         switch (e.space) {
         case 0: {  /* constant buffer */
             VkDescriptorBufferInfo& bi = buffers[n];
             if (e.icb) bi = VkDescriptorBufferInfo{e.icb->uniform, 0, VkDeviceSize((e.icb->uniform_data.size() + 15) & ~size_t(15))};
             else if (Buffer* b = e.slot < MAX_CB ? sb.cb[e.slot] : nullptr) {
                 bi = VkDescriptorBufferInfo{b->buffer, b->offset, std::min<VkDeviceSize>(b->desc.ByteWidth, 65536)};
+                generation = b->backing_generation;
                 use(b);
-            } else bi = VkDescriptorBufferInfo{dummy_buffer, 0, 65536};
+            } else { dummy(); bi = VkDescriptorBufferInfo{dummy_buffer, 0, 65536}; }
             w.pBufferInfo = &bi;
             value = PushedEntry{uint64_t(bi.buffer), bi.offset, bi.range};
             break;
@@ -1491,6 +1596,7 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
         case 1: {  /* sampler */
             VkDescriptorImageInfo& ii = images[n];
             Sampler* s = e.slot < MAX_SAMPLER ? sb.sampler[e.slot] : nullptr;
+            if (!s) dummy();
             ii = VkDescriptorImageInfo{s ? s->sampler : default_sampler_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
             w.pImageInfo = &ii;
             value = PushedEntry{uint64_t(ii.sampler), 0, 0};
@@ -1499,10 +1605,14 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
         case 2: case 3: {  /* SRV / UAV */
             View* const* uavs = point == VK_PIPELINE_BIND_POINT_COMPUTE ? uav_ : uav_gfx_;
             View* v = e.space == 2 ? (e.slot < MAX_SRV ? sb.srv[e.slot] : nullptr) : (e.slot < MAX_UAV ? uavs[e.slot] : nullptr);
+            if (v && v->buffer) generation = v->buffer->backing_generation;
             if (e.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || e.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
                 VkDescriptorImageInfo& ii = images[n];
                 VkImageView typed = v && v->texture && v->view ? view_of_type(v, e.view) : VK_NULL_HANDLE;
                 bool ok = typed != VK_NULL_HANDLE;
+                if (fast_push && !ok && v && v->texture && v->view)
+                    changed_spaces |= descriptor_bit(e.stage, e.space);
+                if (!ok) dummy();
                 VkImageView none = ok ? VK_NULL_HANDLE : dummy_view(e.view);
                 ii = VkDescriptorImageInfo{VK_NULL_HANDLE, ok ? typed : none,
                                            ok ? (e.space == 3 ? VK_IMAGE_LAYOUT_GENERAL : v->texture->layout(v->range.baseMipLevel, v->range.baseArrayLayer))
@@ -1511,6 +1621,7 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
                 w.pImageInfo = &ii;
                 value = PushedEntry{uint64_t(ii.imageView), uint64_t(ii.imageLayout), 0};
             } else if (e.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || e.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+                if (!v || !v->texel) dummy();
                 texels[n] = v && v->texel ? v->texel : dummy_texel();
                 if (v && v->buffer) use(v->buffer);
                 w.pTexelBufferView = &texels[n];
@@ -1529,7 +1640,7 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
                         bi.range = (bias + std::min(step, bi.range - page_offset) + 3) & ~VkDeviceSize(3);
                     }
                     use(b);
-                } else bi = VkDescriptorBufferInfo{dummy_buffer, 0, 65536};
+                } else { dummy(); bi = VkDescriptorBufferInfo{dummy_buffer, 0, 65536}; }
                 w.pBufferInfo = &bi;
                 value = PushedEntry{uint64_t(bi.buffer), bi.offset, bi.range};
             }
@@ -1543,8 +1654,19 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
             break;
         }
         }
-        if (i < 64 && !reset && pushed[i].a == value.a && pushed[i].b == value.b && pushed[i].c == value.c) continue;
-        if (i < 64) pushed[i] = value;
+        value.generation = gpu.descskip ? generation : 0;
+        if (i < cached && !reset && !memcmp(&previous[i], &value, sizeof(value))) {
+            if (!layout->push) {
+                VkCopyDescriptorSet copy{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
+                copy.srcSet = last_set0;
+                copy.srcBinding = copy.dstBinding = e.binding;
+                copy.descriptorCount = 1;
+                unchanged.push_back(copy);
+            }
+            ++descriptor_writes_skipped_;
+            continue;
+        }
+        if (i < cached) previous[i] = value;
         ++n;
     }
     if (n) {
@@ -1553,7 +1675,9 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
         } else {
             VkDescriptorSet set = allocate_set(layout->set_layout);
             for (uint32_t i = 0; i < n; ++i) writes[i].dstSet = set;
-            vk.vkUpdateDescriptorSets(gpu.device, n, writes, 0, nullptr);
+            for (auto& copy : unchanged) copy.dstSet = set;
+            vk.vkUpdateDescriptorSets(gpu.device, n, writes, uint32_t(unchanged.size()), unchanged.data());
+            last_set0 = set;
             vk.vkCmdBindDescriptorSets(cmd_, point, layout->layout, 0, 1, &set, 0, nullptr);
         }
     }
@@ -1580,6 +1704,7 @@ void Context::bind_cb_set(VkPipelineBindPoint point, const PipelineLayout* layou
     key.layout = layout->cb_set_layout;
     key.n = uint32_t(std::min<size_t>(layout->cb_index.size(), 16));
     uint32_t offset[16];
+    uint64_t generation[16] = {};
     for (uint32_t k = 0; k < key.n; ++k) {
         const LayoutEntry& e = layout->entries[layout->cb_index[k]];
         const StageBindings& sb = stage_[e.stage];
@@ -1588,12 +1713,17 @@ void Context::bind_cb_set(VkPipelineBindPoint point, const PipelineLayout* layou
         if (e.icb) { buffer = e.icb->uniform; range = VkDeviceSize((e.icb->uniform_data.size() + 15) & ~size_t(15)); }
         else if (Buffer* b = e.slot < MAX_CB ? sb.cb[e.slot] : nullptr) {
             buffer = b->buffer; off = b->offset; range = std::min<VkDeviceSize>(b->desc.ByteWidth, 65536);
+            generation[k] = b->backing_generation;
             use(b);
         }
+        if (buffer == dummy_buffer && ++diag_dummy_binds <= 3)
+            diag_example(Diag::Dummy, diag_dummy_binds, "dynamic_cb stage=%u slot=%u", unsigned(e.stage), unsigned(e.slot));
         key.buffer[k] = buffer; key.range[k] = uint32_t(range); offset[k] = uint32_t(off);
     }
+    const bool same_generation = !gpu.descskip || !memcmp(bound.generation, generation, sizeof(uint64_t) * key.n);
+    if (!same_generation) memcpy(bound.generation, generation, sizeof(uint64_t) * key.n);
     if (!layout->cb_dynamic) {   /* more constant buffers than dynamic descriptors: a set per change */
-        if (bound.layout == layout && bound.key == key && !memcmp(bound.offset, offset, 4 * key.n)) return;
+        if (same_generation && bound.layout == layout && bound.key == key && !memcmp(bound.offset, offset, 4 * key.n)) return;
         VkDescriptorSet set = allocate_set(layout->cb_set_layout);
         VkWriteDescriptorSet writes[16];
         VkDescriptorBufferInfo infos[16];
@@ -1611,7 +1741,7 @@ void Context::bind_cb_set(VkPipelineBindPoint point, const PipelineLayout* layou
     if (cb_forget_pending.load(std::memory_order_relaxed)) cb_evict();
     if (cb_sets.size() > 16384) cb_flush();
     if (bound.layout == layout && bound.set && bound.key == key) {
-        if (!memcmp(bound.offset, offset, 4 * key.n)) return;
+        if (same_generation && !memcmp(bound.offset, offset, 4 * key.n)) return;
         vk.vkCmdBindDescriptorSets(cmd_, point, layout->layout, 1, 1, &bound.set, key.n, offset);
         memcpy(bound.offset, offset, 4 * key.n);
         ++cb_stat_offsets;
@@ -1672,8 +1802,10 @@ Shader* shader_texel_variant(Shader* base, const std::vector<texel::Slot>& slots
     auto s = std::make_unique<Shader>(base->kind);
     s->texel_base = base;
     s->texel_slots = slots;
-    if (!texel::specialize(base->spirv(), slots, s->override_words))
+    if (!texel::specialize(base->spirv(), slots, s->override_words)) {
+        diag(Diag::Shader, "specialize=%s binding=%u",base->name, slots.front().binding);
         return nullptr;
+    }
     s->stage = base->stage; s->hash = base->hash; s->bindings = base->bindings;
     s->uniform = base->uniform; s->uniform_data = base->uniform_data;
     s->input_mask = base->input_mask; s->output_mask = base->output_mask; s->patch_vertices = base->patch_vertices;
@@ -1684,7 +1816,7 @@ Shader* shader_texel_variant(Shader* base, const std::vector<texel::Slot>& slots
             if (b.binding != slot.binding) continue;
             b.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             b.oversized = true;
-            log("RDVK_TEXEL_SHADER shader=%s slot=%c%u dxgi=%u elements=%u byte_bias=%u", base->name,
+            diag(Diag::Texel, "shader=%s slot=%c%u dxgi=%u elements=%u byte_bias=%u", base->name,
                 b.space == 2 ? 't' : 'u', b.slot, slot.format, slot.count, slot.bias);
             if (slot.page_elements) {
                 auto page_binding = b;
@@ -1699,7 +1831,12 @@ Shader* shader_texel_variant(Shader* base, const std::vector<texel::Slot>& slots
     }
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     ci.codeSize = s->override_words.size() * 4; ci.pCode = s->override_words.data();
-    if (vk.vkCreateShaderModule(gpu.device, &ci, nullptr, &s->module) != VK_SUCCESS) return nullptr;
+    VkResult result = vk.vkCreateShaderModule(gpu.device, &ci, nullptr, &s->module);
+    if (result != VK_SUCCESS) {
+        diag(Diag::Shader,"texel_module=%s result=%d",base->name,int(result));
+        diag_failure(Diag::VkError,"vkCreateShaderModule(texel)",int(result));
+        return nullptr;
+    }
     base->texel_variants.push_back(std::move(s));
     return base->texel_variants.back().get();
 }
@@ -1718,12 +1855,11 @@ void Context::maybe_split_submit() {
 void Context::prepare_draw() {
     if (!in_pass_) maybe_split_submit();
     cmd_ = gpu.cmd();
-    Shader* graphics[5] = {shader_[VS], shader_[HS], shader_[DS], shader_[GS], shader_[PS]};
     /* Shader resources reach their sampling layout before the pass (or split it). */
     for (uint32_t s = 0; s < 5; ++s) {
-        if (!graphics[s]) continue;
+        if (!shader_[s]) continue;
         const StageBindings& sb = stage_[s];
-        for (const Shader::BindingInfo& b : graphics[s]->bindings) {
+        for (const Shader::BindingInfo& b : shader_[s]->bindings) {
             if (b.space != 2 || b.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || b.slot >= MAX_SRV) continue;
             View* v = sb.srv[b.slot];
             if (!v || !v->texture) continue;
@@ -1744,7 +1880,7 @@ void Context::prepare_draw() {
             }
             transition_view(v, want);
         }
-        for (const Shader::BindingInfo& b : graphics[s]->bindings) {
+        for (const Shader::BindingInfo& b : shader_[s]->bindings) {
             if (b.space != 3 || b.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || b.slot >= MAX_UAV) continue;
             View* v = uav_gfx_[b.slot];
             if (v && v->texture && v->texture->holds_clear()) settle(v->texture);
@@ -1765,14 +1901,39 @@ void Context::prepare_draw() {
     if (!in_pass_) begin_pass();
     else barriers.flush(cmd_);
 
+    ++prepared_draws_;
+    uint32_t ssdo_scale[2] = {};
+    if (shader_[PS] && (shader_[PS]->hash == 0x535b800e21eed30full || shader_[PS]->hash == 0xa448d9af5b6d18abull)) {
+        View* depth = stage_[PS].srv[1];
+        View* normal = stage_[PS].srv[0];
+        Texture* rt = rt_count_ && rtv_[0] ? rtv_[0]->texture : nullptr;
+        Texture* src = depth ? depth->texture : nullptr;
+        if (src && rt && normal && normal->texture && normal->texture->width == src->width && normal->texture->height == src->height &&
+            rt->width == (src->width+1)/2 && rt->height == (src->height+1)/2 &&
+            viewport_.TopLeftX == 0 && viewport_.TopLeftY == 0 && viewport_.Width == rt->width && viewport_.Height == rt->height) {
+            float ratio[] = {float(src->width)/rt->width, float(src->height)/rt->height};
+            memcpy(ssdo_scale, ratio, sizeof ratio);
+            static unsigned logged = 0;
+            if (logged++ < 4) log("RDVK_SSDO_HALF source=%ux%u output=%ux%u ratio=%g,%g",src->width,src->height,rt->width,rt->height,ratio[0],ratio[1]);
+        }
+    }
+    if (memcmp(draw_key_.ssdo_scale, ssdo_scale, sizeof ssdo_scale)) dirty_ |= D_PIPELINE;
+    const bool rebuild = dirty_ & (D_PIPELINE | D_TOPOLOGY);
     uint32_t klass = 2, points = 0;
-    VkPrimitiveTopology topology = vk_topology(topology_, &klass, &points);
-    if ((dirty_ & (D_LAYOUT | D_PIPELINE | D_TOPOLOGY)) || !graphics_layout_)
+    if (rebuild || !gpu.statecache) draw_topology_ = vk_topology(topology_, &klass, &points);
+    VkPrimitiveTopology topology = draw_topology_;
+    Shader** graphics = graphics_stages_;
+    // Shader specialization depends on the shader and texel views, independent of
+    // blend state, input layout and primitive topology.
+    if ((dirty_ & D_LAYOUT) || !graphics_layout_ || (!gpu.statecache && rebuild))
         for (unsigned s = 0; s < 5; ++s) graphics[s] = shader_for_views(Stage(s));
     if ((dirty_ & D_LAYOUT) || !graphics_layout_) { graphics_layout_ = layout_for(graphics, 5, false); dirty_ &= ~D_LAYOUT; }
     const PipelineLayout* layout = graphics_layout_;
-    if (dirty_ & (D_PIPELINE | D_TOPOLOGY)) {
-        GraphicsKey key;
+    GraphicsKey& key = draw_key_;
+    if (rebuild) {
+        ++keys_rebuilt_;
+        key = GraphicsKey{};
+        memcpy(key.ssdo_scale, ssdo_scale, sizeof ssdo_scale);
         for (int i = 0; i < 5; ++i) key.shader[i] = graphics[i];
         key.input = layout_ ? layout_->key : 0;
         key.blend = blend_ ? blend_->key : 0;
@@ -1786,14 +1947,18 @@ void Context::prepare_draw() {
         key.sample_mask = sample_mask_;
         key.depth_clamp = 1;
         key.depth_clip = raster_ ? raster_->desc.DepthClipEnable : 1;
+    }
+    if (rebuild || retry_pipeline_) {
         /* Async compile only for scene/shadow draws (the pass has a depth attachment). Full-screen,
          * post, UI and the backbuffer have no depth: skipping those flashes. An open occlusion query
          * reads the draw back, so it stays on the render thread. Stream-out is not implemented. */
         bool defer = dsv_ != nullptr && active_queries_.empty();
         bool deferred = false;
         VkPipeline pipeline = graphics_pipeline(key, layout, layout_, blend_, nullptr, defer, &deferred);
+        retry_pipeline_ = deferred && gpu.statecache;
         if (deferred) {
-            /* Keep D_PIPELINE so the next draw looks the map up again. A null bind skips vkCmdDraw. */
+            // Retry the lookup on the next draw, reusing the key until a key input changes.
+            if (gpu.statecache) dirty_ &= ~D_PIPELINE;
             bound_pipeline_ = VK_NULL_HANDLE;
         } else {
             if (pipeline != bound_pipeline_) {
@@ -1917,6 +2082,15 @@ void Context::note_big_draw(const char* kind, uint32_t count, uint32_t instances
         raster_ ? raster_->desc.DepthBias : 0, static_cast<void*>(v0.buffer), v0.offset, v0.stride, static_cast<void*>(layout_));
 }
 
+inline void Context::record_draw(const char* kind) {
+    // VS/PS changes and new graphics passes invalidate the published breadcrumb.
+    if (last_diag_draw_ != kind) {
+        diag_draw(shader_[VS]->hash, shader_[PS] ? shader_[PS]->hash : 0, passes, kind);
+        last_diag_draw_ = kind;
+    }
+    ++draws;
+}
+
 void Context::draw(uint32_t count, uint32_t first, uint32_t instances, uint32_t first_instance) {
     if (!count || !instances || !shader_[VS]) return;
     if (skip_draw()) return;
@@ -1925,21 +2099,62 @@ void Context::draw(uint32_t count, uint32_t first, uint32_t instances, uint32_t 
     if (tracing) trace_draw("draw", count, instances, false);
     if (pass_big_) note_big_draw("draw", count, instances, first);
     if (bound_pipeline_) { vk.vkCmdDraw(cmd_, count, instances, first, first_instance); ++pass_vk_draws_; }
-    ++draws;
+    record_draw("draw");
     if (fp_lowres_) fp_finish_lowres();
 }
 
-void Context::draw_indexed(uint32_t count, uint32_t first, int32_t base, uint32_t instances, uint32_t first_instance) {
+void Context::sample_indices(uint32_t count, uint32_t first, int32_t base) {
+    if (!layout_ || !ib_->mapped || !ib_->dynamic || ib_->map_open ||
+        (ib_->desc.BindFlags & d3d::BIND_UNORDERED_ACCESS) ||
+        std::max(ib_->last_write,ib_->queued_write) > gpu.proven()) return;
+    unsigned width = ib_format_ == 57 ? 2 : ib_format_ == 42 ? 4 : 0;
+    uint64_t begin = ib_offset_ + uint64_t(first)*width;
+    if (!width || begin + uint64_t(count)*width > ib_->desc.ByteWidth) return;
+    for (unsigned sample : {0u, count/2, count-1}) {
+        uint32_t index = 0;
+        memcpy(&index,ib_->mapped+begin+uint64_t(sample)*width,width);
+        if ((topology_==3 || topology_==5) && index==(width==2 ? 0xffffu : UINT32_MAX)) continue;
+        int64_t vertex = int64_t(index)+base;
+        for (const auto& binding : layout_->bindings) {
+            if (binding.instanced || binding.binding>=MAX_VB) continue;
+            const auto& vb = vb_[binding.binding];
+            if (!vb.buffer || !vb.stride) continue;
+            // Each consumed attribute must fit, including a partial final stride.
+            for (const auto& attr : layout_->attributes) {
+                if (attr.binding!=binding.binding) continue;
+                uint64_t start = uint64_t(vb.offset)+attr.offset;
+                if (vertex>=0 && start <= vb.buffer->desc.ByteWidth &&
+                    format(attr.format_dxgi).bytes <= vb.buffer->desc.ByteWidth-start &&
+                    uint64_t(vertex) <= (vb.buffer->desc.ByteWidth-start-format(attr.format_dxgi).bytes)/vb.stride) continue;
+                diag(Diag::IndexRange, "sample=%u index=%u base=%d binding=%u vb_bytes=%u stride=%u vs=%s",
+                    sample,index,base,binding.binding,vb.buffer->desc.ByteWidth,vb.stride,shader_[VS]->name);
+                return;
+            }
+        }
+    }
+}
+
+void Context::draw_indexed(uint32_t count, uint32_t first, int32_t base, uint32_t instances, uint32_t first_instance, bool instanced) {
     if (!count || !instances || !shader_[VS] || !ib_) return;
     if (skip_draw()) return;
     if (fp_skip_draw()) { if (tracing) trace_draw("indexed", count, instances, true); return; }
-    if (geometry::drawing.load(std::memory_order_relaxed)) count = geometry::draw(count, first, base);
+    if ((diag_indexed_draws_++ & 4095) == 0) sample_indices(count, first, base);
+    Buffer* reduced = geometry::drawing.load(std::memory_order_relaxed) ? geometry::draw(count, first, base, instanced) : nullptr;
     prepare_draw();
     if (tracing) trace_draw("indexed", count, instances, false);
     if (pass_big_) note_big_draw("indexed", count, instances, first);
-    if (bound_pipeline_) { vk.vkCmdDrawIndexed(cmd_, count, instances, first, base, first_instance); ++pass_vk_draws_; }
+    if (bound_pipeline_) {
+        if (reduced) {
+            vk.vkCmdBindIndexBuffer(cmd_, reduced->buffer, reduced->offset, VK_INDEX_TYPE_UINT32);
+            use(reduced);
+            first = 0;
+            dirty_ |= D_IB;
+        }
+        vk.vkCmdDrawIndexed(cmd_, count, instances, first, base, first_instance);
+        ++pass_vk_draws_;
+    }
     if (tracing) capture_after_draw();
-    ++draws;
+    record_draw("indexed");
     if (fp_lowres_) fp_finish_lowres();
 }
 
@@ -1955,13 +2170,14 @@ void Context::draw_indirect(Buffer* args, uint32_t offset, bool indexed) {
         else vk.vkCmdDrawIndirect(cmd_, args->buffer, args->offset + offset, 1, 16);
     }
     use(args);
-    ++draws;
+    record_draw("indirect");
 }
 
 void Context::run_dispatch(uint32_t x, uint32_t y, uint32_t z, Buffer* indirect, uint32_t indirect_offset) {
     Shader* cs = shader_for_views(CS);
     if (!cs || !x || !y || !z) return;
     if (!indirect) fp_clamp_dispatch(x, y);
+    diag_pass("compute");
     end_pass(PE_DISPATCH);
     maybe_split_submit();
     cmd_ = gpu.cmd();
@@ -2036,6 +2252,15 @@ void Context::run_dispatch(uint32_t x, uint32_t y, uint32_t z, Buffer* indirect,
 /* A dynamic buffer of more than 1 MiB (the engine's user vertex/index buffers: 40 MiB, discarded
  * when they wrap) gets an allocation of its own for every DISCARD instead of a stream chunk of that
  * size; the old one is freed once the GPU used it. */
+void Context::backing_changed(Buffer* b) {
+    ++b->backing_generation;
+    changed_spaces |= buffer_spaces;
+    dirty_ |= D_DESCRIPTORS | D_VB | D_IB;
+    // Texel-specialized shaders encode the storage offset bias and page length.
+    if (gpu.statecache && (b->desc.BindFlags & (d3d::BIND_SHADER_RESOURCE | d3d::BIND_UNORDERED_ACCESS)))
+        dirty_ |= D_LAYOUT | D_PIPELINE;
+}
+
 bool Context::discard_home(Buffer* b) {
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = (b->desc.ByteWidth + 15) & ~VkDeviceSize(15);
@@ -2055,19 +2280,19 @@ bool Context::discard_home(Buffer* b) {
     b->home = home; b->home_memory = memory;
     b->buffer = home; b->offset = 0; b->mapped = memory.mapped; b->chunk = -1;
     ++b->discards;
-    dirty_ |= D_DESCRIPTORS | D_VB | D_IB;
+    backing_changed(b);
     return true;
 }
 
 uint8_t* Context::discard(Buffer* b, uint32_t bytes) {
+    b->last_write = 0;  // A DISCARD replaces the backing targeted by any pending staged update.
     if (b->desc.ByteWidth > (1u << 20) && discard_home(b)) return b->mapped;
-    Slice s = gpu.stream.allocate((std::max<uint32_t>(bytes, b->desc.ByteWidth) + 15) & ~uint32_t(15));
-    gpu.stream.retain(s.chunk);
+    Slice s = gpu.stream.allocate((std::max<uint32_t>(bytes, b->desc.ByteWidth) + 15) & ~uint32_t(15), 0, true);
     gpu.stream.release(b->chunk, gpu.serial());
     if (b->home) release_home(b);
     ++b->discards;
     b->buffer = s.buffer; b->offset = s.offset; b->mapped = s.data; b->chunk = s.chunk;
-    dirty_ |= D_DESCRIPTORS | D_VB | D_IB;
+    backing_changed(b);
     return s.data;
 }
 
@@ -2085,6 +2310,11 @@ void Context::compact_stream() {
     VkBufferUsageFlags usage = gpu.stream.usage();
     for_each_dynamic_buffer([&](Buffer* b) {
         if (b->chunk < 0 || !std::binary_search(pinned.begin(), pinned.end(), b->chunk)) return;
+        if (b->map_open) {
+            ++gpu.sync.compact_open;
+            if (gpu.fix_compact) return;
+        }
+        if (b->last_write > gpu.proven()) return;
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.size = (b->desc.ByteWidth + 15) & ~VkDeviceSize(15);
         info.usage = usage;
@@ -2102,9 +2332,9 @@ void Context::compact_stream() {
         gpu.stream.release(b->chunk, gpu.serial());
         b->home = home; b->home_memory = memory;
         b->buffer = home; b->offset = 0; b->mapped = memory.mapped; b->chunk = -1;
+        backing_changed(b);
         ++moved; bytes += info.size;
     });
-    if (moved) dirty_ |= D_DESCRIPTORS | D_VB | D_IB;
     home_buffers_ += moved;
     home_bytes_ += bytes;
 }
@@ -2122,6 +2352,7 @@ bool map_write_waits() {
 
 /* MAP_WRITE that would return while the GPU still owns the staging resource. Logged either way. */
 void note_map_write_skip(Resource* r) {
+    if (!map_write_waits()) ++gpu.sync.stage_skip;
     uint64_t completed = gpu.completed();
     if (r->last_use <= completed) return;
     static uint64_t n = 0;
@@ -2173,10 +2404,23 @@ void Context::timed_wait_for(Resource* r, uint32_t type, uint32_t flags) {
 }
 
 uint32_t Context::map(Resource* r, uint32_t sub, uint32_t type, uint32_t flags, d3d::MAPPED_SUBRESOURCE* out) {
+    // Only staged CPU updates set last_write. DISCARD on a dynamic buffer gets fresh storage.
+    if (r->last_write && !(r->kind == Kind::Buffer && static_cast<Buffer*>(r)->dynamic && type == d3d::MAP_WRITE_DISCARD)) {
+        if (r->last_write == gpu.serial()) flush();
+        bool blocking = !(flags & MAP_FLAG_DO_NOT_WAIT) || property_flag_wait();
+        if (!gpu.staged_write_ready(r->last_write, blocking)) {
+            ++gpu.sync.map_busy;
+            return DXGI_ERROR_WAS_STILL_DRAWING;
+        }
+        r->last_write = 0;
+    }
     if (r->kind == Kind::Buffer) {
         auto* b = static_cast<Buffer*>(r);
         if (b->dynamic) {
             if (type == d3d::MAP_WRITE_DISCARD) discard(b, b->desc.ByteWidth);
+            else ++gpu.sync.dynamic_keep;
+            b->map_open = true;
+            if (b->geometry) geometry::mapped(b, type);
             out->pData = reinterpret_cast<uint64_t>(b->mapped);
             out->RowPitch = out->DepthPitch = b->desc.ByteWidth;
             return d3d::HR_S_OK;
@@ -2188,6 +2432,7 @@ uint32_t Context::map(Resource* r, uint32_t sub, uint32_t type, uint32_t flags, 
                 if (staging_busy(b, flags)) return DXGI_ERROR_WAS_STILL_DRAWING;
                 timed_wait_for(b, type, flags);
             }
+            if (b->geometry) geometry::mapped(b, type);
             out->pData = reinterpret_cast<uint64_t>(b->mapped);
             out->RowPitch = out->DepthPitch = b->desc.ByteWidth;
             return d3d::HR_S_OK;
@@ -2219,8 +2464,7 @@ uint32_t Context::map(Resource* r, uint32_t sub, uint32_t type, uint32_t flags, 
         /* A dynamic texture: the CPU writes a stream slice, Unmap copies it into the image. */
         uint32_t pitch = row_bytes(f, t->sub_width(mip));
         VkDeviceSize bytes = VkDeviceSize(pitch) * row_count(f, t->sub_height(mip)) * t->sub_depth(mip);
-        Slice s = gpu.stream.allocate(bytes, 16);
-        gpu.stream.retain(s.chunk);
+        Slice s = gpu.stream.allocate(bytes, 16, true);
         if (t->sub_offset.size() != size_t(t->mips) * t->layers) { t->sub_offset.assign(size_t(t->mips) * t->layers, 0); t->sub_pitch.assign(size_t(t->mips) * t->layers, 0); }
         t->sub_offset[sub] = s.offset;
         t->sub_pitch[sub] = pitch;
@@ -2443,7 +2687,11 @@ uint32_t guard_buffer_image(const char* site, const Texture* image, bool to_imag
 }  // namespace
 
 void Context::unmap(Resource* r, uint32_t sub) {
-    if (r->kind != Kind::Buffer) {
+    if (r->kind == Kind::Buffer) {
+        auto* b = static_cast<Buffer*>(r);
+        b->map_open = false;
+        if (b->geometry) geometry::unmapped(b);
+    } else {
         auto* t = static_cast<Texture*>(r);
         if (t->usage == d3d::USAGE_DYNAMIC && t->linear) {
             end_pass(PE_UNMAP);
@@ -2467,7 +2715,7 @@ void Context::unmap(Resource* r, uint32_t sub) {
     }
 }
 
-void Context::upload_buffer(Buffer* b, uint32_t offset, const void* data, uint32_t bytes, bool in_stream) {
+void Context::upload_buffer(Buffer* b, uint32_t offset, const void* data, uint32_t bytes, bool in_stream, bool staged_host_write) {
     if (in_stream) {
         end_pass(PE_UPDATE_BUFFER);
         cmd_ = gpu.cmd();
@@ -2476,6 +2724,8 @@ void Context::upload_buffer(Buffer* b, uint32_t offset, const void* data, uint32
         memcpy(s.data, data, bytes);
         VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         before.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        if (staged_host_write || (gpu.fix_copy && std::max(b->last_use, b->queued_write) > gpu.proven()))
+            before.srcAccessMask |= VK_ACCESS_MEMORY_WRITE_BIT;
         before.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
         VkBufferCopy copy{s.offset, b->offset + offset, bytes};
@@ -2483,14 +2733,21 @@ void Context::upload_buffer(Buffer* b, uint32_t offset, const void* data, uint32
         VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         after.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-        vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
+        VkPipelineStageFlags next = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        if (staged_host_write) {
+            after.dstAccessMask |= VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+            next |= VK_PIPELINE_STAGE_HOST_BIT;
+        }
+        vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, next, 0, 1, &after, 0, nullptr, 0, nullptr);
         use(b);
         return;
     }
     auto lock = gpu.upload_lock();
     Slice s = gpu.staging.allocate(bytes, 16);
     memcpy(s.data, data, bytes);
-    gpu.upload_copy(s.buffer, b->buffer, VkBufferCopy{s.offset, b->offset + offset, bytes});
+    gpu.upload_copy(s.buffer, b->buffer, VkBufferCopy{s.offset, b->offset + offset, bytes},
+                    std::max(b->last_use, b->queued_write));
+    b->queued_write = gpu.serial();
 }
 
 namespace {
@@ -2573,8 +2830,21 @@ void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box,
         auto* b = static_cast<Buffer*>(r);
         uint32_t offset = box ? box->left : 0, bytes = box ? box->right - box->left : b->desc.ByteWidth;
         if (!bytes) return;
-        geometry::written(b);
-        if (b->dynamic || b->staging) { memcpy(b->mapped + offset, data, bytes); return; }
+        const auto diag_proven = gpu.proven();
+        if (b->last_use > diag_proven) diag(Diag::UpdateBusy, "offset=%u bytes=%u last=%llu proven=%llu", offset, bytes, (unsigned long long)b->last_use, (unsigned long long)diag_proven);
+        if (b->geometry) geometry::buffer_write(b, offset, bytes, data);
+        if (b->dynamic || b->staging) {
+            if (b->last_use > gpu.proven()) {
+                ++gpu.sync.busy_update;
+                if (gpu.fix_update) {
+                    upload_buffer(b, offset, data, bytes, true, true);
+                    b->last_write = gpu.serial();
+                    return;
+                }
+            }
+            memcpy(b->mapped + offset, data, bytes);
+            return;
+        }
         upload_buffer(b, offset, data, bytes, b->last_use >= gpu.serial());
         return;
     }
@@ -2592,6 +2862,38 @@ void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box,
                             y >= t->sub_height(mip) || h > t->sub_height(mip) - y || z || d != 1)) return;
     if (t->usage == d3d::USAGE_STAGING) {
         uint32_t rows = row_count(f, h);
+        if (t->last_use > gpu.proven()) {
+            ++gpu.sync.busy_update;
+            if (gpu.fix_update) {
+                end_pass(PE_UPDATE_BUFFER);
+                cmd_ = gpu.cmd();
+                barriers.flush(cmd_);
+                uint32_t width = row_bytes(f, w);
+                Slice source = gpu.stream.allocate(VkDeviceSize(width) * rows * d, 16);
+                std::vector<VkBufferCopy> regions;
+                for (uint32_t zz = 0; zz < d; ++zz) {
+                    for (uint32_t yy = 0; yy < rows; ++yy) {
+                        VkDeviceSize packed = (VkDeviceSize(zz) * rows + yy) * width;
+                        VkDeviceSize dst = t->sub_offset[sub] + (VkDeviceSize(z + zz) * row_count(f, t->sub_height(mip)) +
+                            y / f.block + yy) * t->sub_pitch[sub] + x / f.block * f.bytes;
+                        memcpy(source.data + packed, static_cast<const uint8_t*>(data) + size_t(zz) * depth_pitch + size_t(yy) * row_pitch, width);
+                        if (!regions.empty() && regions.back().dstOffset + regions.back().size == dst)
+                            regions.back().size += width;
+                        else regions.push_back(VkBufferCopy{source.offset + packed, dst, width});
+                    }
+                }
+                gpu.before_buffer_copy(cmd_);
+                vk.vkCmdCopyBuffer(cmd_, source.buffer, t->linear, uint32_t(regions.size()), regions.data());
+                VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                after.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+                vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                        0, 1, &after, 0, nullptr, 0, nullptr);
+                use(t);
+                t->last_write = gpu.serial();
+                return;
+            }
+        }
         for (uint32_t zz = 0; zz < d; ++zz)
             for (uint32_t yy = 0; yy < rows; ++yy)
                 memcpy(t->linear_memory.mapped + t->sub_offset[sub] + (size_t(z + zz) * row_count(f, t->sub_height(mip)) + y / f.block + yy) * t->sub_pitch[sub] + x / f.block * f.bytes,
@@ -2673,6 +2975,7 @@ void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box,
             vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, dst, 0, 0, nullptr, 0, nullptr, 1, &x);
         });
         t->layouts[layer * t->mips + mip] = final_layout;
+        uploaded_layout_epoch.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -2693,9 +2996,22 @@ void Context::copy_resource(Resource* dst, Resource* src) {
     cmd_ = gpu.cmd();
     if (dst->kind == Kind::Buffer && src->kind == Kind::Buffer) {
         auto* d = static_cast<Buffer*>(dst); auto* s = static_cast<Buffer*>(src);
-        geometry::written(d);
+        uint32_t size = std::min(d->desc.ByteWidth, s->desc.ByteWidth);
+        const auto diag_proven = gpu.proven();
+        if (std::max({d->last_use, s->queued_write, d->queued_write}) > diag_proven)
+            diag(Diag::CopyBusy, "dst_offset=%u bytes=%llu dst_last=%llu src_write=%llu proven=%llu", 0u, (unsigned long long)size, (unsigned long long)d->last_use, (unsigned long long)s->queued_write, (unsigned long long)diag_proven);
+        if (d->geometry) {
+            if (const void* bytes = geometry::copied(d, 0, s, 0, size)) {
+                upload_buffer(d, 0, bytes, size, true);
+                return;
+            }
+        }
         barriers.flush(cmd_);
-        VkBufferCopy copy{s->offset, d->offset, std::min(d->desc.ByteWidth, s->desc.ByteWidth)};
+        if (gpu.fix_copy && std::max({s->last_use, d->last_use, s->queued_write, d->queued_write}) > gpu.proven()) {
+            gpu.before_buffer_copy(cmd_);
+            ++gpu.sync.copy_dep;
+        }
+        VkBufferCopy copy{s->offset, d->offset, size};
         vk.vkCmdCopyBuffer(cmd_, s->buffer, d->buffer, 1, &copy);
         VkMemoryBarrier mem{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mem.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mem.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT;
@@ -2806,7 +3122,15 @@ void Context::copy_region(Resource* dst, uint32_t dst_sub, uint32_t x, uint32_t 
         if (from >= sb->desc.ByteWidth || x >= d->desc.ByteWidth || !size) return;
         size = std::min(size, VkDeviceSize(sb->desc.ByteWidth) - from);
         size = std::min(size, VkDeviceSize(d->desc.ByteWidth) - x);
-        geometry::written(d);
+        const auto diag_proven = gpu.proven();
+        if (std::max({d->last_use, sb->queued_write, d->queued_write}) > diag_proven)
+            diag(Diag::CopyBusy, "dst_offset=%u bytes=%llu dst_last=%llu src_write=%llu proven=%llu", x, (unsigned long long)size, (unsigned long long)d->last_use, (unsigned long long)sb->queued_write, (unsigned long long)diag_proven);
+        if (d->geometry) {
+            if (const void* bytes = geometry::copied(d, x, sb, uint32_t(from), uint32_t(size))) {
+                upload_buffer(d, x, bytes, uint32_t(size), true);
+                return;
+            }
+        }
         barriers.flush(cmd_);
         vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
         VkBufferCopy copy{sb->offset + from, d->offset + x, size};
@@ -2835,6 +3159,11 @@ void Context::copy_region(Resource* dst, uint32_t dst_sub, uint32_t x, uint32_t 
         /* Texture streaming into a BC texture whose image is translated (texcache.h): the STAGING copy
          * holds the guest's blocks, which the game wrote before this copy; translate them like an
          * UpdateSubresource of the same region. */
+        if (s->last_write) {
+            if (s->last_write == gpu.serial()) flush();
+            gpu.staged_write_ready(s->last_write, true);
+            s->last_write = 0;
+        }
         const uint8_t* blocks = s->linear_memory.mapped + linear_offset(s, src_sub, uint32_t(from.x), uint32_t(from.y), uint32_t(from.z));
         d3d::BOX region{x, y, z, x + extent.width, y + extent.height, z + extent.depth};
         update_subresource(d, dst_sub, &region, blocks, s->sub_pitch[src_sub], s->sub_pitch[src_sub] * row_count(sf, s->sub_height(smip)));
@@ -2987,6 +3316,7 @@ void Context::reset_command_state() {
 }
 
 void Context::forget(Object* o) {
+    if (gpu.descskip) pushed_layout = nullptr;
     for (auto& s : stage_) {
         for (auto& b : s.cb) if (b == o) b = nullptr;
         for (auto& v : s.srv) if (v == o) v = nullptr;

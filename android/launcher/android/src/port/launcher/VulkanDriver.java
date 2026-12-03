@@ -31,7 +31,7 @@ enum VulkanDriver {
         titleKey = kind + ".title";
     }
 
-    File folder(Context context) { return new File(State.folder(context), kind); }
+    File folder(Context context) { return new File(State.privateFolder(context), kind); }
 
     /** The player's driver; null for the port's own (or when its file has gone). */
     File chosen(Context context) {

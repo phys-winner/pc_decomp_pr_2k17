@@ -1817,7 +1817,7 @@ public final class LauncherActivity extends Activity {
         } else source = file.getAbsolutePath();
         String mountedSource = source;
         File index = Install.archiveIndex(this, part.distribution, part.part);
-        File sidecar = new File(State.folder(this), "mount-" + part.distribution.id + "-" + part.part.id);
+        File sidecar = new File(State.privateFolder(this), "mount-" + part.distribution.id + "-" + part.part.id);
         startJob(new MountJob(zip, part, index, sidecar, () -> State.update(this, State.CHOICES, values -> {
             values.setProperty(Install.key(part.distribution, part.part), sidecar.getAbsolutePath());
             values.setProperty(Install.key(part.distribution, part.part) + ".mount", mountedSource);

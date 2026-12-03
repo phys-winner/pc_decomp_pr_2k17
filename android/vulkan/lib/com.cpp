@@ -424,7 +424,7 @@ bool context_call_inner(CPU* c, unsigned slot) {
         return true;
     }
     case 19: g_ctx.set_index_buffer(as<Buffer>(arg(c, 1)), uint32_t(arg(c, 2)), uint32_t(arg(c, 3))); return true;
-    case 20: g_ctx.draw_indexed(uint32_t(arg(c, 1)), uint32_t(arg(c, 3)), int32_t(arg(c, 4)), uint32_t(arg(c, 2)), uint32_t(arg(c, 5))); return true;
+    case 20: g_ctx.draw_indexed(uint32_t(arg(c, 1)), uint32_t(arg(c, 3)), int32_t(arg(c, 4)), uint32_t(arg(c, 2)), uint32_t(arg(c, 5)), true); return true;
     case 21: g_ctx.draw(uint32_t(arg(c, 1)), uint32_t(arg(c, 3)), uint32_t(arg(c, 2)), uint32_t(arg(c, 4))); return true;   /* DrawInstanced */
     case 39: case 40: g_ctx.draw_indirect(as<Buffer>(arg(c, 1)), uint32_t(arg(c, 2)), slot == 39); return true;   /* Draw(Indexed)InstancedIndirect */
     case 42: g_ctx.dispatch_indirect(as<Buffer>(arg(c, 1)), uint32_t(arg(c, 2))); return true;                    /* DispatchIndirect */
@@ -495,6 +495,10 @@ bool context_call_inner(CPU* c, unsigned slot) {
         return true;
     }
     case 35: {  /* OMSetBlendState(state, factor, mask) */
+        if (gpu.statecache) {
+            g_ctx.set_blend(as<BlendState>(arg(c, 1)), reinterpret_cast<const float*>(arg(c, 2)), uint32_t(arg(c, 3)));
+            return true;
+        }
         float factor[4] = {1, 1, 1, 1};
         if (arg(c, 2)) memcpy(factor, reinterpret_cast<const void*>(arg(c, 2)), 16);
         g_ctx.set_blend(as<BlendState>(arg(c, 1)), factor, uint32_t(arg(c, 3)));

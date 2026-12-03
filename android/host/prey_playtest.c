@@ -467,7 +467,7 @@ static void *writer(void *unused) {
     pthread_setname_np(pthread_self(),"PreyPlaytest");
     setpriority(PRIO_PROCESS,0,10);
     pthread_mutex_lock(&drain_lock);
-    const char *dir=getenv("PREY_FILES_DIR");
+    const char *dir=getenv("PREY_PORT_DIR");
     if (!dir || !*dir) dir="/data/data/com.prey.staticrecomp/files";
     snprintf(log_path,sizeof log_path,"%s/playtest.log",dir);
     snprintf(old_path,sizeof old_path,"%s/playtest.log.1",dir);

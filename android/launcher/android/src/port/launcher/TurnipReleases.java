@@ -29,8 +29,8 @@ final class TurnipReleases {
     static JSONArray releases(Context context, String repo) throws IOException {
         if (repo == null || !repo.matches("[\\w.-]+/[\\w.-]+")) throw new IOException("invalid repository");
         String safe = repo.replace('/', '_');
-        File body = new File(State.folder(context), "github-" + safe + ".json");
-        File stamp = new File(State.folder(context), "github-" + safe + ".stamp");
+        File body = new File(State.privateFolder(context), "github-" + safe + ".json");
+        File stamp = new File(State.privateFolder(context), "github-" + safe + ".stamp");
         if (body.isFile() && stamp.isFile() && Math.abs(System.currentTimeMillis() - stamp.lastModified()) < FRESH_MS) {
             try { return new JSONArray(read(body, 2 << 20)); }
             catch (JSONException | IOException ignored) { body.delete(); stamp.delete(); }

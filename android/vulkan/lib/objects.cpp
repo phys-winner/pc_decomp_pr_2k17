@@ -291,7 +291,7 @@ void destroy_object(Object* o) {
 }
 
 /* ------------------------------------------------------------------ buffers */
-uint32_t create_buffer(const d3d::BUFFER_DESC& desc, const d3d::SUBRESOURCE_DATA* data, Buffer** out) {
+uint32_t create_buffer(const d3d::BUFFER_DESC& desc, const d3d::SUBRESOURCE_DATA* data, Buffer** out, bool capture_geometry) {
     *out = nullptr;
     if (!desc.ByteWidth) return d3d::HR_E_INVALIDARG;
     auto* b = new Buffer();
@@ -304,13 +304,13 @@ uint32_t create_buffer(const d3d::BUFFER_DESC& desc, const d3d::SUBRESOURCE_DATA
          * with initial data gets a slice now. */
         Slice s = g_ctx.stream_slice(size);
         b->buffer = s.buffer; b->offset = s.offset; b->mapped = s.data; b->chunk = s.chunk;
-        gpu.stream.retain(s.chunk);
         if (data && data->pSysMem) memcpy(b->mapped, reinterpret_cast<const void*>(data->pSysMem), desc.ByteWidth);
         else memset(b->mapped, 0, desc.ByteWidth);
         {
             std::lock_guard<std::mutex> lock(dynamic_mutex);
             dynamic_buffers.insert(b);
         }
+        if (capture_geometry) geometry::buffer_created(b, desc, data ? reinterpret_cast<const void*>(data->pSysMem) : nullptr);
         *out = b;
         return d3d::HR_S_OK;
     }
@@ -340,8 +340,8 @@ uint32_t create_buffer(const d3d::BUFFER_DESC& desc, const d3d::SUBRESOURCE_DATA
     if (data && data->pSysMem) {
         if (b->mapped) memcpy(b->mapped, reinterpret_cast<const void*>(data->pSysMem), desc.ByteWidth);
         else g_ctx.upload_buffer(b, 0, reinterpret_cast<const void*>(data->pSysMem), desc.ByteWidth, false);
-        geometry::buffer_created(b, desc, reinterpret_cast<const void*>(data->pSysMem));
     }
+    if (capture_geometry) geometry::buffer_created(b, desc, data ? reinterpret_cast<const void*>(data->pSysMem) : nullptr);
     *out = b;
     return d3d::HR_S_OK;
 }
@@ -910,7 +910,7 @@ uint64_t blend_attachment_key(VkPipelineColorBlendAttachmentState (&attachments)
                 changed |= single != *f;
                 *f = single;
             }
-            if (changed && first_time("dual_src_blend")) log("RDVK_FALLBACK dualSrcBlend unsupported: SRC1 blend factors use the first output");
+            if (changed) diag(Diag::Src1, "dualSrcBlend unsupported: SRC1 blend factors use the first output");
         }
         const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&a);
         for (size_t j = 0; j < sizeof(a); ++j) { key ^= bytes[j]; key *= 1099511628211ull; }

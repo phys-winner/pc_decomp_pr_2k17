@@ -71,8 +71,7 @@ struct Slice {
 class Ring {
 public:
     void init(VkBufferUsageFlags usage, VkDeviceSize chunk, VkDeviceSize alignment);
-    Slice allocate(VkDeviceSize size, VkDeviceSize alignment = 0);
-    void retain(int32_t chunk) { if (chunk >= 0) chunks_[size_t(chunk)].refs.fetch_add(1, std::memory_order_relaxed); }
+    Slice allocate(VkDeviceSize size, VkDeviceSize alignment = 0, bool pin = false);
     /* The contents in `chunk` are no longer kept from now on; commands recorded up to `serial` may
      * still read them, so the chunk is not reused before that submission completed. */
     void release(int32_t chunk, uint64_t serial);
@@ -89,18 +88,21 @@ public:
 private:
     struct Chunk {
         VkBuffer buffer = VK_NULL_HANDLE; Allocation memory; VkDeviceSize size = 0, used = 0;
+        uint64_t generation = 0;
+        bool recyclable = false;
         uint64_t idle_since = 0;   /* completed serial when the chunk became idle */
         std::atomic<uint64_t> serial{0};
         std::atomic<int32_t> refs{0};
     };
     int32_t make(VkDeviceSize size);
+    VkDeviceSize missed_capacity_ = 0;  /* size that had no reusable idle chunk this submission */
     std::mutex mutex_;
     VkBufferUsageFlags usage_ = 0;
     VkDeviceSize chunk_ = 0, alignment_ = 16;
     std::deque<Chunk> chunks_;
     int32_t active_ = -1;
     std::vector<int32_t> retired_, idle_, empty_;   /* empty_: slots whose chunk was freed */
-    uint64_t bytes_ = 0;
+    uint64_t bytes_ = 0, rejected_pins_ = 0;
 };
 
 struct Features {
@@ -162,7 +164,8 @@ public:
      * into one command pool (the PowerVR driver corrupted its heap when loader threads recorded
      * the upload buffer while the render thread recorded the frame from the same pool). */
     void upload(std::function<void(VkCommandBuffer)> record);
-    void upload_copy(VkBuffer src, VkBuffer dst, const VkBufferCopy& region);
+    void upload_copy(VkBuffer src, VkBuffer dst, const VkBufferCopy& region, uint64_t prior_use);
+    static void before_buffer_copy(VkCommandBuffer cmd);
     std::unique_lock<std::mutex> upload_lock() { return std::unique_lock<std::mutex>(upload_mutex_); }
     /* vkWaitForFences without a timeout; retries waits a signal interrupted (Mali). */
     void wait_fence(VkFence fence, const char* what);
@@ -175,6 +178,11 @@ public:
     VkResult wait_serial_for(uint64_t serial, uint64_t timeout_ns);
     uint64_t serial() const { return serial_; }             /* serial of the commands being recorded */
     uint64_t completed() const { return completed_.load(std::memory_order_acquire); }
+    bool statecache = true, descskip = true;
+    bool fix_pin = true, fix_copy = true, fix_compact = true, fix_update = true, fix_retire = true;
+    uint64_t proven() const { return fence_done_.load(std::memory_order_acquire); }
+    bool can_retire(uint64_t serial, bool pressure);
+    bool staged_write_ready(uint64_t serial, bool blocking);
     void defer(std::function<void()> destroy);              /* runs after the current serial completed */
     void poll();
     /* debug.prey.rdvk_fencegate=1: every 600 presented frames, RDVK_FENCEGATE marker_ahead_max / waits /
@@ -207,6 +215,8 @@ public:
         uint64_t map_waits = 0, map_wait_ns = 0;         /* Map of a staging resource the GPU still used */
         uint64_t map_busy = 0;                           /* Map(DO_NOT_WAIT) answered WAS_STILL_DRAWING */
         uint64_t present_ns = 0;                         /* vkQueuePresentKHR */
+        uint64_t stage_skip = 0, dynamic_keep = 0, busy_update = 0, replay = 0, compact_open = 0;
+        uint64_t copy_dep = 0, upload_dep = 0, retire_checks = 0, retire_ready = 0;
         uint64_t acquire_ns = 0;                         /* vkAcquireNextImageKHR */
     } sync;
 
@@ -237,6 +247,7 @@ private:
         VkBuffer src = VK_NULL_HANDLE, dst = VK_NULL_HANDLE;
         VkBufferCopy region{};
         std::function<void(VkCommandBuffer)> record;   /* or a buffer copy */
+        uint64_t prior_use = 0;
     };
     std::vector<UploadJob> uploads_;                   /* under upload_mutex_ */
     struct Submission {
@@ -261,6 +272,7 @@ private:
     /* debug.prey.rdvk_fencegate, read once in init. When on, marker updates of completed_ cannot pass
      * fence_done_ (the newest serial a vkGetFenceStatus / vkWaitForFences success has proven). Turnip's
      * completion marker can become host-visible before the submit fence is signaled. Default off. */
+    uint64_t retirement_probe_frame_ = 0;
     bool fencegate_ = false;
     uint32_t inflight_limit_ = 0, presentlag_limit_ = 0;
     bool presentlag_dxgi_ = false;

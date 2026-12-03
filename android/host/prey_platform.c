@@ -757,6 +757,27 @@ int prey_platform_import(CPU *c, const char *dll, const char *name) {
     return 0;
 }
 
+#include <pthread.h>
+static pthread_mutex_t diag_level_lock = PTHREAD_MUTEX_INITIALIZER;
+static char diag_level_name[256];
+void prey_diag_level_name(char* out, size_t cap) {
+    pthread_mutex_lock(&diag_level_lock);
+    snprintf(out, cap, "%s", diag_level_name);
+    pthread_mutex_unlock(&diag_level_lock);
+}
+/* A mounted level.pak identifies the loaded map even when play crossed a door
+ * without reading a save. Menu enumeration of save.meta is not a transition. */
+void prey_diag_level_pak(const char* path) {
+    const char prefix[] = "gamesdk/levels/";
+    const char* tail = strrchr(path, '/');
+    if (!tail || strcasecmp(tail,"/level.pak") || strncasecmp(path,prefix,sizeof(prefix)-1)) return;
+    const char* start = path + sizeof(prefix)-1;
+    if (tail <= start || (size_t)(tail-start) >= sizeof diag_level_name) return;
+    pthread_mutex_lock(&diag_level_lock);
+    snprintf(diag_level_name, sizeof diag_level_name, "%.*s", (int)(tail-start), start);
+    pthread_mutex_unlock(&diag_level_lock);
+}
+
 void prey_note_opened_file(int fd, const char *relative) {
     char buf[8192];
     char level[256];

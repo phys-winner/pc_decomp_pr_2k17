@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/system_properties.h>
 
 enum { HUD_WEAPONS, HUD_AMMO, HUD_RETICLE, HUD_ABILITIES, HUD_POWER,
        HUD_SPIRAL, HUD_LIGHT, HUD_SCOPE, HUD_CONSUMABLES, HUD_SHORTCUTS, HUD_SOURCES };
@@ -42,7 +43,7 @@ void prey_port_weapon_cycle(int direction) {
 static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_int capabilities = -1, wheel_open, hud_epoch, ui_percent = 100;
 static atomic_int tilt_xy, russian;
-enum { APPLY_SETTINGS = 1, PROBE_PLAYER = 2, RUN_CHEATS = 4, FINISH_FOCUS = 8, QA_CHEATS = 16, APPLY_SHADOWS = 32 };
+enum { APPLY_SETTINGS = 1, PROBE_PLAYER = 2, RUN_CHEATS = 4, FINISH_FOCUS = 8, QA_CHEATS = 16, APPLY_SHADOWS = 32, SAMPLE_GRAPHICS = 64, APPLY_SSDO = 128 };
 static atomic_int ready, world_frame, pending, cheat_choices;
 static int centered, shadow_mode, cheats_enabled;
 enum { FLIGHT, AMMO, MEDKIT, HYPO, NEUROMODS, SUIT_KIT, UNLIMITED_MODS, SLOW_MOTION,
@@ -54,6 +55,7 @@ void prey_port_enter_game_thread(void) { game_thread = 1; }
 void prey_port_first_frame(void) { atomic_store(&ready, 1); atomic_fetch_or(&pending, APPLY_SETTINGS | APPLY_SHADOWS); }
 void prey_port_world_frame(void) {
     atomic_store(&world_frame, 1);
+    atomic_fetch_or(&pending, APPLY_SSDO);
     if (prey_qa_cheats_waiting()) atomic_fetch_or(&pending, QA_CHEATS);
 }
 
@@ -601,10 +603,42 @@ static int apply_settings(CPU *cpu, uint64_t console, int center, int cheats) {
     return complete;
 }
 
+static char render_cvars[1024];
+void prey_diag_graphics(char* dst, size_t cap) {
+    pthread_mutex_lock(&state_lock);
+    snprintf(dst, cap, "%s", render_cvars);
+    pthread_mutex_unlock(&state_lock);
+    atomic_fetch_or(&pending, SAMPLE_GRAPHICS);
+}
+
+static void sample_graphics(CPU* cpu, uint64_t console) {
+    static PortCvar fields[] = {
+        {"sys_spec"}, {"sys_spec_water"}, {"sys_spec_volumetriceffects"}, {"sys_spec_postprocessing"},
+        {"sys_spec_physics"}, {"sys_spec_light"}, {"sys_spec_gameeffects"}, {"sys_spec_particles"},
+        {"sys_spec_shading"}, {"sys_spec_texture"}, {"sys_spec_shadows"}, {"sys_spec_objectdetail"},
+        {"r_AntialiasingMode"}, {"r_MotionBlur"}, {"r_TexMaxAnisotropy"}, {"r_arkssr"}, {"r_arkssdo"},
+        {"r_VSync"}, {"r_Width"}, {"r_Height"}, {"sys_MaxFPS"}, {"e_Shadows"}, {"q_ShaderShadow"},
+        {"cl_hfov", 1}, {"r_DeferredShadingTiled"}, {"r_ssdo"}, {"r_ssdoHalfRes"}
+    };
+    char row[sizeof render_cvars] = "live";
+    size_t used = strlen(row);
+    for (unsigned i=0; i<sizeof fields/sizeof *fields; ++i) {
+        uint64_t var = lookup_cvar(cpu, console, &fields[i]);
+        if (!var) continue;
+        int n = snprintf(row+used, sizeof row-used, " %s=%g", fields[i].name,
+            (double)read_number(cpu,var,fields[i].floating));
+        if (n < 0 || (size_t)n >= sizeof row-used) break;
+        used += n;
+    }
+    pthread_mutex_lock(&state_lock);
+    snprintf(render_cvars, sizeof render_cvars, "%s", row);
+    pthread_mutex_unlock(&state_lock);
+}
+
 void prey_port_pump(CPU *cpu) {
     if (!game_thread || pumping || !atomic_load(&ready) || !atomic_load(&pending)) return;
     int player_work = prey_ui_mode() == 1 && atomic_load(&capabilities) >= 0 && atomic_exchange(&world_frame, 0);
-    if (!player_work && !(atomic_load(&pending) & APPLY_SHADOWS)) return;
+    if (!player_work && !(atomic_load(&pending) & (APPLY_SHADOWS | SAMPLE_GRAPHICS))) return;
     uint64_t console = rd64(UINT64_C(0x18224DA40));
     if (!virtual_method(console, 0xb8) || !virtual_method(console, 0x120)) return;
     pumping = 1;
@@ -616,13 +650,15 @@ void prey_port_pump(CPU *cpu) {
         pthread_mutex_unlock(&state_lock);
         if (!apply_shadows(cpu, console, mode)) atomic_fetch_or(&pending, APPLY_SHADOWS);
     }
+    if ((atomic_load(&pending) & SAMPLE_GRAPHICS) && (atomic_fetch_and(&pending, ~SAMPLE_GRAPHICS) & SAMPLE_GRAPHICS))
+        sample_graphics(cpu,console);
     if (!player_work) goto done;
     /* The reticle CVar callback at 0x181726F20 passes ArkPlayer::GetInstance()
      * straight to 0x181583A30. A live IConsole alone also exists on the title. */
     uint64_t player = local_player(cpu);
     if (!player) goto done;
     pthread_mutex_lock(&state_lock);
-    int work = atomic_fetch_and(&pending, APPLY_SHADOWS) & ~APPLY_SHADOWS;
+    int work = atomic_fetch_and(&pending, APPLY_SHADOWS | SAMPLE_GRAPHICS) & ~(APPLY_SHADOWS | SAMPLE_GRAPHICS);
     unsigned release = work & FINISH_FOCUS ? atomic_exchange(&focus_action, 0) : 0;
     int cycle = cycle_selection, slot = tapped_spiral_slot;
     int center = centered, cheats = cheats_enabled;
@@ -631,6 +667,25 @@ void prey_port_pump(CPU *cpu) {
     if ((work & APPLY_SETTINGS) && !apply_settings(cpu, console, center, cheats))
         atomic_fetch_or(&pending, APPLY_SETTINGS);
     if (work & PROBE_PLAYER) update_scope(player);
+    if (work & APPLY_SSDO) {
+        static int half = -1, last_preset = -1, last_mode = -1, last_enabled = -1;
+        if (half < 0) {
+            char value[PROP_VALUE_MAX] = {0};
+            __system_property_get("debug.prey.ssdo_half", value);
+            half = strcmp(value, "0") != 0; // W128 three-scene gate passed; 0 restores stock High mode 2
+        }
+        int preset = (int)rd32(UINT64_C(0x182B1C7BC));
+        int mode = (int)rd32(UINT64_C(0x182B1C79C));
+        int enabled = (int)rd32(UINT64_C(0x182B1C798));
+        if (preset == 1 && enabled == 1 && (mode == 2 || mode == 3)) {
+            mode = half ? 3 : 2;
+            wr32(UINT64_C(0x182B1C79C), mode);
+        }
+        if (preset != last_preset || mode != last_mode || enabled != last_enabled) {
+            fprintf(stderr, "PREY_SSDO preset=%d enabled=%d halfres=%d requested=%d\n",preset,enabled,mode,half);
+            last_preset = preset; last_mode = mode; last_enabled = enabled;
+        }
+    }
     while (work & RUN_CHEATS) {
         pthread_mutex_lock(&state_lock);
         if (!count || !cheats_enabled || atomic_load(&capabilities) < 0) {

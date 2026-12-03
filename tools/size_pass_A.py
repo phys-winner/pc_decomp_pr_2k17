@@ -44,7 +44,8 @@ LOOSE_RE = re.compile(
 )
 INCLUDE = '#include "size_A.h"'
 LOCALFLAGS = '#include "localflags64.h"'
-HAND_PATCHED = frozenset({"0250", "0291", "0292"})
+# W124 resolution minima are replayed by prey_resolution_patch.py before localflags.
+HAND_PATCHED = frozenset({"0250", "0282", "0285", "0291", "0292"})
 ROOT = Path(__file__).resolve().parents[1]
 CACHE_PATH = ROOT / "build" / "prof-l-counts.txt"
 

@@ -1,16 +1,7 @@
-/* Mobile geometry on the native Vulkan device.
- *
- * The same module as android/dxvk/mobile_geometry.inc (the D3D11/DXVK path): static index and
- * vertex buffers keep a CPU copy of their initial data; a triangle-list range drawn from a static
- * index buffer in a world pass (G-buffer or depth-only) becomes an "atom" that a worker thread
- * simplifies with meshoptimizer; the simplified indices are written into the same range (rest
- * degenerate) and later draws of exactly that range record the shorter count.  The safety rules,
- * thresholds, error bound and the FP_GEOMETRY log line are those of the DXVK module, so both
- * backends draw the same meshes.  Objects are the device's own (Buffer*, InputLayout*); the
- * input-assembler state is read from the context at the draw.
- */
+/* Reduced index buffers are private to exact world draws. Game resources keep their original bytes. */
 #include "geometry.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
@@ -18,7 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
+#include <tuple>
 #include <vector>
 #include <pthread.h>
 #include <strings.h>
@@ -35,9 +26,9 @@ std::atomic<bool> drawing{false};
 
 namespace {
 constexpr unsigned MIN_INDICES = 600;               /* 200 triangles: smaller ranges are not worth a job */
-constexpr size_t MAX_COPY_BYTES = size_t(48) << 20;  /* one buffer */
-constexpr size_t COPY_BUDGET = size_t(640) << 20;    /* all retained copies of static buffers */
-constexpr float DEFAULT_ERROR_PIXELS = 100.0f;
+constexpr uint32_t PAGE_BYTES = 4096;
+constexpr uint32_t MAX_JOB_BYTES = 8u << 20;
+constexpr unsigned MAX_PENDING = 6;
 constexpr uint32_t APPEND_ALIGNED = 0xFFFFFFFFu, TOPOLOGY_TRIANGLELIST = 4;
 
 /* DXGI formats of vertex attributes. */
@@ -53,58 +44,170 @@ enum : uint32_t {
 };
 
 struct Element { bool present = false; unsigned slot = 0, offset = 0; uint32_t format = 0; };
-struct Layout { Element position, normal, uv, bones; };
-struct Copy { std::vector<uint8_t> bytes; };
-struct Source {
-    const Buffer* buffer = nullptr; const InputLayout* layout = nullptr; unsigned offset = 0, stride = 0; int base = 0;
-    bool operator==(const Source& o) const {
-        return buffer == o.buffer && layout == o.layout && offset == o.offset && stride == o.stride && base == o.base;
+enum class Eligibility { Static, Unsupported, Skinned, Instanced };
+struct Layout { Element position, normal, uv; uint64_t id; Eligibility eligibility; };
+std::atomic<size_t> shadow_bytes{0};
+size_t budget;
+std::atomic<uint64_t> missed_pages{0};
+std::atomic<bool> page_pressure{false};
+std::atomic<uint64_t> ib_page_demand{0}, vb_page_demand{0};
+std::atomic<uint64_t> ib_page_misses{0}, vb_page_misses{0};
+
+bool reserve_shadow(size_t bytes, bool pool = false) {
+    // Leave room for at least one pair of job snapshots when a large level fills the pool budget.
+    const size_t limit = pool ? budget - std::min(budget / 4, size_t(2 * MAX_JOB_BYTES)) : budget;
+    size_t used = shadow_bytes.load(std::memory_order_relaxed);
+    do {
+        if (used + bytes > limit) return false;
+    } while (!shadow_bytes.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
+    return true;
+}
+
+struct Work {
+    std::vector<uint8_t> vertices;
+    std::vector<uint32_t> indices;
+    Layout layout;
+    uint32_t low, stride;
+    float error;
+};
+struct Output {
+    std::vector<uint32_t> indices;
+    size_t reserved = 0;
+    ~Output() { shadow_bytes -= reserved; }
+    std::atomic<bool> done{false};
+};
+struct Job { Work work; std::shared_ptr<Output> output; };
+struct Key {
+    uint32_t begin, count, width;
+    uint64_t vertices, layout;
+    uint32_t offset, stride;
+    int32_t base;
+    auto fields() const { return std::tie(begin, count, width, vertices, layout, offset, stride, base); }
+    bool operator<(const Key& other) const { return fields() < other.fields(); }
+};
+struct Shadow;
+struct Atom;
+using Dependencies = std::multimap<uint32_t, Atom*>;
+struct Atom {
+    const Key* key;
+    Shadow *ib, *vb;
+    Dependencies::iterator vertex_link;
+    uint32_t vertex_end;
+    std::shared_ptr<Output> output;
+    Buffer* reduced = nullptr;
+    uint32_t count = 0;
+    unsigned uses = 0;
+    bool missing_vertices = false;
+    ~Atom();
+};
+struct Shadow {
+    uint64_t id;
+    bool source, pool;
+    bool index = false;
+    bool mapping = false, gpu_written = false;
+    std::map<uint32_t, std::unique_ptr<uint8_t[]>> pages;
+
+    void read(uint32_t offset, uint32_t size, void* dst) const {
+        auto* out = static_cast<uint8_t*>(dst);
+        auto page = pages.find(offset / PAGE_BYTES);
+        while (size) {
+            uint32_t within = offset % PAGE_BYTES;
+            uint32_t n = std::min(size, PAGE_BYTES - within);
+            memcpy(out, page->second.get() + within, n);
+            out += n; size -= n; offset += n; ++page;
+        }
+    }
+
+    void store(uint32_t offset, uint32_t size, const uint8_t* src) {
+        while (size) {
+            uint32_t within = offset % PAGE_BYTES;
+            uint32_t n = std::min(size, PAGE_BYTES - within);
+            auto it = pages.lower_bound(offset / PAGE_BYTES);
+            if (it == pages.end() || it->first != offset / PAGE_BYTES) {
+                ++(index ? ib_page_demand : vb_page_demand);
+                if (!reserve_shadow(PAGE_BYTES, true)) {
+                    ++missed_pages;
+                    ++(index ? ib_page_misses : vb_page_misses);
+                    // Latch pressure: later stable reduced draws can reclaim VB pages even
+                    // when the pool is just below its ceiling or pressure arrived after use 8.
+                    page_pressure.store(true, std::memory_order_relaxed);
+                    offset += n; size -= n; src += n;
+                    continue;
+                }
+                it = pages.emplace_hint(it, offset / PAGE_BYTES, std::unique_ptr<uint8_t[]>(new uint8_t[PAGE_BYTES]));
+            }
+            memcpy(it->second.get() + within, src, n);
+            mark(offset, offset + n, true);
+            offset += n; size -= n; src += n;
+        }
+    }
+
+    // Only retire whole pages inside a completed range under pressure. Dependencies survive:
+    // subsequent GPU/CPU writes still invalidate every private IB built from these bytes.
+    void retire(uint32_t begin, uint32_t end) {
+        auto it = pages.lower_bound((uint64_t(begin) + PAGE_BYTES - 1) / PAGE_BYTES);
+        while (it != pages.end() && it->first < end / PAGE_BYTES) {
+            uint32_t start = it->first * PAGE_BYTES;
+            mark(start, start + PAGE_BYTES, false);
+            it = pages.erase(it);
+            shadow_bytes -= PAGE_BYTES;
+        }
+    }
+    std::map<Key, Atom> atoms;
+    Dependencies dependents;
+    // Disjoint, merged half-open intervals of known bytes. A new zero-filled pool starts empty.
+    std::map<uint32_t, uint32_t> spans;
+
+    bool known(uint32_t begin, uint32_t end) const {
+        auto after = spans.upper_bound(begin);
+        return after != spans.begin() && std::prev(after)->second >= end;
+    }
+    void mark(uint32_t begin, uint32_t end, bool valid) {
+        auto it = spans.lower_bound(begin);
+        if (it != spans.begin() && std::prev(it)->second >= begin) --it;
+        while (it != spans.end() && it->first <= end) {
+            auto [left, right] = *it;
+            it = spans.erase(it);
+            if (valid) {
+                begin = std::min(begin, left);
+                end = std::max(end, right);
+            } else {
+                if (left < begin) spans.emplace(left, begin);
+                if (right > end) spans.emplace(end, right);
+            }
+        }
+        if (valid) spans.emplace(begin, end);
+    }
+    void invalidate(uint32_t begin, uint32_t end) {
+        // Job inputs are capped, so even overlapping draws only require a bounded lookback.
+        uint32_t earliest = begin > MAX_JOB_BYTES ? begin - MAX_JOB_BYTES : 0;
+        for (auto it = atoms.lower_bound(Key{earliest}); it != atoms.end();) {
+            const Key& k = it->first;
+            if (k.begin >= end) break;
+            if (k.begin + k.count * k.width > begin) it = atoms.erase(it);
+            else ++it;
+        }
+        auto it = dependents.lower_bound(earliest);
+        while (it != dependents.end() && it->first < end) {
+            Atom* a = (it++)->second;
+            if (a->vertex_end > begin) a->ib->atoms.erase(*a->key);
+        }
     }
 };
-struct Atom {
-    enum State { Pending, Ready, Skip } state = Skip;
-    uint32_t first = 0, count = 0, reduced = 0;
-    uint64_t ticket = 0;
-    Source source;
-    std::vector<uint8_t> original;               /* index bytes of the range before the rewrite */
-};
-struct IndexBuffer {
-    std::shared_ptr<Copy> copy;
-    std::map<uint32_t, Atom> atoms;              /* by first index */
-    bool frozen = false;                         /* read by a draw whose range is unknown: never rewritten again */
-};
-struct Job {
-    uint64_t ticket = 0; Buffer* buffer = nullptr; uint32_t first = 0, count = 0;
-    std::vector<uint32_t> indices; std::shared_ptr<Copy> vertices; Source source; Layout layout; float error = 0;
-};
-struct Result { uint64_t ticket = 0; Buffer* buffer = nullptr; uint32_t first = 0; std::vector<uint32_t> indices; };
-
-/* Registries (loader threads insert, any thread erases).  Elements of an unordered_map keep their
- * address on rehash, so the objects point at their own entry (Buffer::geometry,
- * InputLayout::geometry) and a draw reads it without the lock: atoms are touched by the render
- * thread only, and an object is not destroyed while the context draws with it. */
-std::mutex lock;                                 /* never held across a context call */
-std::unordered_map<const Object*, std::shared_ptr<Copy>> vertex_copies;
-std::unordered_map<const Object*, IndexBuffer> index_buffers;
-std::unordered_map<const Object*, Layout> layouts;
-size_t copy_bytes = 0;
-uint64_t next_ticket = 1;
-/* Worker. */
+Atom::~Atom() {
+    vb->dependents.erase(vertex_link);
+    if (reduced) release(reduced);
+}
+Shadow* shadow(const Buffer* b) { return b ? static_cast<Shadow*>(b->geometry) : nullptr; }
+std::atomic<uint64_t> next_id{1};
+std::atomic<unsigned> pools{0};
+float pixels;
 std::mutex queue_lock;
 std::condition_variable queue_signal;
 std::deque<Job> jobs;
-std::deque<Result> results;
-std::atomic<unsigned> results_ready{0};
-std::atomic<unsigned> tracked_index_buffers{0}, tracked_vertex_buffers{0};
-bool worker_started = false;
-/* Writes of the module itself are not the game's writes. */
-thread_local bool own_write = false;
-/* Counters for the log line. */
-std::atomic<uint64_t> stat_jobs{0}, stat_ready{0}, stat_skipped{0}, stat_restored{0}, stat_before{0}, stat_after{0}, stat_micros{0};
-uint64_t stat_frame = 0, frame_before = 0, frame_after = 0;
-float applied_pixels = 0;
-bool primed = false;
-
+std::atomic<unsigned> pending{0};
+std::atomic<uint64_t> worker_us{0};
+uint64_t stat_jobs, stat_ready, stat_skipped, stat_before, stat_after, frame_before, frame_after, frame;
 float property_pixels() {
     static const float value = [] {
         std::string text = property("debug.fp.geometry");
@@ -122,7 +225,7 @@ float error_pixels() {
     static const float table[] = {0.0f, 0.0f, 25.0f, 100.0f, 250.0f, 500.0f};
     return level >= 0 && level <= 5 ? table[level] : 0.0f;
 }
-bool capturing() { return error_pixels() > 0; }
+
 float bound_of(float pixels) {
     uint32_t width = 0, height = 0, refresh = 0;
     if (!host->display_mode || !host->display_mode(&width, &height, &refresh) || !height) height = 720;
@@ -183,41 +286,52 @@ bool decode_uv(const uint8_t* p, uint32_t format, float out[2]) {
 }
 
 /* ---- worker ---- */
-std::vector<uint32_t> simplify(const Job& job) {
+std::vector<uint32_t> simplify(Work& job) {
     const Layout& layout = job.layout;
-    const std::vector<uint8_t>& bytes = job.vertices->bytes;
-    uint32_t low = UINT32_MAX, high = 0;
-    for (uint32_t index : job.indices) { low = index < low ? index : low; high = index > high ? index : high; }
-    int64_t base = int64_t(job.source.offset) + int64_t(job.source.base) * int64_t(job.source.stride);
-    int64_t first_byte = base + int64_t(low) * job.source.stride, last_byte = base + int64_t(high) * job.source.stride + job.source.stride;
-    if (first_byte < 0 || last_byte > int64_t(bytes.size()) || high - low >= (1u << 22)) return {};
-    size_t vertices = size_t(high - low) + 1;
-    std::vector<float> positions(vertices * 3), attributes(vertices * 6, 0.0f);
+    size_t vertices = job.vertices.size() / job.stride;
     bool normals = layout.normal.present && layout.normal.slot == layout.position.slot;
     bool uvs = layout.uv.present && layout.uv.slot == layout.position.slot;
-    bool bones = layout.bones.present && layout.bones.slot == layout.position.slot && format_bytes(layout.bones.format) >= 4;
+    std::vector<float> positions(vertices * 3), attributes((normals || uvs) ? vertices * 5 : 0);
     for (size_t v = 0; v < vertices; ++v) {
-        const uint8_t* vertex = bytes.data() + first_byte + int64_t(v) * job.source.stride;
-        memcpy(&positions[v * 3], vertex + layout.position.offset, 12);
-        if (!std::isfinite(positions[v * 3]) || !std::isfinite(positions[v * 3 + 1]) || !std::isfinite(positions[v * 3 + 2])) return {};
-        float* a = &attributes[v * 6];
+        const uint8_t* vertex = job.vertices.data() + v * job.stride;
+        const uint8_t* src = vertex + layout.position.offset;
+        float* xyz = positions.data() + v * 3;
+        if (layout.position.format == F_RGBA16_FLOAT || layout.position.format == F_RGBA16_UNORM ||
+            layout.position.format == F_RGBA16_SNORM) {
+            uint16_t packed[3];
+            memcpy(packed, src, sizeof(packed));
+            for (unsigned i = 0; i < 3; ++i) {
+                if (layout.position.format == F_RGBA16_FLOAT) xyz[i] = half_float(packed[i]);
+                else if (layout.position.format == F_RGBA16_UNORM) xyz[i] = packed[i] / 65535.f;
+                else xyz[i] = std::max(-1.f, int16_t(packed[i]) / 32767.f);
+            }
+        } else if (layout.position.format == F_RGB10A2_UNORM) {
+            uint32_t packed;
+            memcpy(&packed, src, sizeof(packed));
+            for (unsigned i = 0; i < 3; ++i) xyz[i] = ((packed >> (10*i)) & 1023u) / 1023.f;
+        } else memcpy(xyz, src, 12);
+        if (!(fabsf(xyz[0]) <= 1e6f && fabsf(xyz[1]) <= 1e6f && fabsf(xyz[2]) <= 1e6f)) {
+            diag(Diag::Position, "vertex=%zu stride=%u dxgi=%u xyz=%g,%g,%g", v+job.low, job.stride, layout.position.format, xyz[0],xyz[1],xyz[2]);
+            if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2])) return {};
+        }
+        if (!normals && !uvs) continue;
+        float* a = &attributes[v * 5];
         if (normals && !decode_normal(vertex + layout.normal.offset, layout.normal.format, a)) normals = false;
         if (uvs && !decode_uv(vertex + layout.uv.offset, layout.uv.format, a + 3)) uvs = false;
-        /* The first bone a vertex follows: vertices of different bones never merge. */
-        if (bones) { uint32_t packed; memcpy(&packed, vertex + layout.bones.offset, 4); a[5] = float(packed & 0xffffu); }
     }
-    if (!normals) for (size_t v = 0; v < vertices; ++v) { attributes[v * 6] = attributes[v * 6 + 1] = attributes[v * 6 + 2] = 0; }
-    if (!uvs) for (size_t v = 0; v < vertices; ++v) { attributes[v * 6 + 3] = attributes[v * 6 + 4] = 0; }
-    std::vector<uint32_t> local(job.indices.size()), result(job.indices.size());
-    for (size_t i = 0; i < local.size(); ++i) local[i] = job.indices[i] - low;
+    if (uvs && !normals) for (size_t v = 0; v < vertices; ++v) { attributes[v * 5] = attributes[v * 5 + 1] = attributes[v * 5 + 2] = 0; }
+    if (normals && !uvs) for (size_t v = 0; v < vertices; ++v) { attributes[v * 5 + 3] = attributes[v * 5 + 4] = 0; }
+    auto& local = job.indices;
+    for (uint32_t& index : local) index -= job.low;
+    std::vector<uint32_t> result(local.size());
     /* Shading and texture seams cost error; the weights are relative to the size of the mesh. */
-    const float weights[6] = {0.25f, 0.25f, 0.25f, 0.5f, 0.5f, 8.0f};
+    const float weights[5] = {0.25f, 0.25f, 0.25f, 0.5f, 0.5f};
     float reached = 0;
     size_t kept = meshopt_simplifyWithAttributes(result.data(), local.data(), local.size(), positions.data(), vertices, 12,
-        attributes.data(), 24, weights, 6, nullptr, 0, job.error,
-        meshopt_SimplifyErrorAbsolute | meshopt_SimplifyPrune | meshopt_SimplifyPermissive | meshopt_SimplifySparse, &reached);
+        (normals || uvs) ? attributes.data() : nullptr, 20, weights, (normals || uvs) ? 5 : 0, nullptr, (local.size() / 6) * 3, job.error,
+        meshopt_SimplifyErrorAbsolute | meshopt_SimplifyLockBorder | meshopt_SimplifySparse, &reached);
     result.resize(kept);
-    for (uint32_t& index : result) index += low;
+    for (uint32_t& index : result) index += job.low;
     return result;
 }
 void worker_main() {
@@ -226,339 +340,368 @@ void worker_main() {
     for (;;) {
         Job job;
         { std::unique_lock<std::mutex> guard(queue_lock); queue_signal.wait(guard, [] { return !jobs.empty(); }); job = std::move(jobs.front()); jobs.pop_front(); }
-        struct timespec begin, end; clock_gettime(CLOCK_MONOTONIC, &begin);
-        Result result; result.ticket = job.ticket; result.buffer = job.buffer; result.first = job.first; result.indices = simplify(job);
-        clock_gettime(CLOCK_MONOTONIC, &end);
-        stat_micros.fetch_add(uint64_t((end.tv_sec - begin.tv_sec) * 1000000LL + (end.tv_nsec - begin.tv_nsec) / 1000), std::memory_order_relaxed);
-        { std::lock_guard<std::mutex> guard(queue_lock); results.push_back(std::move(result)); }
-        results_ready.fetch_add(1, std::memory_order_release);
-    }
-}
-void submit(Job&& job) {
-    std::lock_guard<std::mutex> guard(queue_lock);
-    if (!worker_started) { worker_started = true; std::thread(worker_main).detach(); }
-    jobs.push_back(std::move(job)); queue_signal.notify_one();
-}
-
-void write_range(Buffer* buffer, uint32_t first_byte, const std::vector<uint8_t>& bytes) {
-    d3d::BOX box{first_byte, 0, 0, first_byte + uint32_t(bytes.size()), 1, 1};
-    own_write = true;
-    g_ctx.update_subresource(buffer, 0, &box, bytes.data(), 0, 0);
-    own_write = false;
-}
-/* Results of the worker: at most a few ranges per frame are written. */
-void apply_results() {
-    for (unsigned budget = 6; budget && results_ready.load(std::memory_order_acquire); --budget) {
-        Result result;
-        { std::lock_guard<std::mutex> guard(queue_lock); if (results.empty()) break; result = std::move(results.front()); results.pop_front(); }
-        results_ready.fetch_sub(1, std::memory_order_release);
-        std::vector<uint8_t> bytes; uint32_t first_byte = 0;
-        {
-            std::lock_guard<std::mutex> guard(lock);
-            auto found = index_buffers.find(result.buffer);
-            if (found == index_buffers.end()) continue;
-            auto atom = found->second.atoms.find(result.first);
-            if (atom == found->second.atoms.end() || atom->second.ticket != result.ticket || atom->second.state != Atom::Pending) continue;
-            Atom& a = atom->second;
-            /* Not worth a rewrite unless a tenth of the range goes away. */
-            if (result.indices.empty() || result.indices.size() % 3 || result.indices.size() * 10 > size_t(a.count) * 9) {
-                a.state = Atom::Skip; stat_skipped.fetch_add(1, std::memory_order_relaxed); continue;
-            }
-            unsigned width = unsigned(a.original.size() / a.count);
-            bytes = a.original;
-            uint32_t filler = 0; memcpy(&filler, a.original.data(), width);
-            for (uint32_t i = 0; i < a.count; ++i) {
-                uint32_t index = i < result.indices.size() ? result.indices[i] : filler;
-                memcpy(bytes.data() + size_t(i) * width, &index, width);
-            }
-            first_byte = a.first * width;
-            memcpy(found->second.copy->bytes.data() + first_byte, bytes.data(), bytes.size());
-            a.reduced = uint32_t(result.indices.size()); a.state = Atom::Ready;
-            stat_ready.fetch_add(1, std::memory_order_relaxed); stat_before.fetch_add(a.count, std::memory_order_relaxed);
-            stat_after.fetch_add(a.reduced, std::memory_order_relaxed);
+        if (job.output.use_count() > 1) {
+            auto start = std::chrono::steady_clock::now();
+            job.output->indices = simplify(job.work);
+            worker_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+            job.output->done.store(true, std::memory_order_release);
         }
-        write_range(result.buffer, first_byte, bytes);
+        size_t copied = job.work.vertices.size() + job.work.indices.size() * sizeof(uint32_t);
+        job.work = Work{};
+        shadow_bytes -= copied;
+        job.output.reset();
+        pending.fetch_sub(1, std::memory_order_relaxed);
     }
 }
-struct Restore { Buffer* buffer; uint32_t first_byte; std::vector<uint8_t> bytes; };
-void restore_atom(IndexBuffer& buffer, const Object* key, const Atom& atom, std::vector<Restore>& out) {
-    uint32_t first_byte = atom.first * uint32_t(atom.original.size() / atom.count);
-    memcpy(buffer.copy->bytes.data() + first_byte, atom.original.data(), atom.original.size());
-    out.push_back({const_cast<Buffer*>(static_cast<const Buffer*>(key)), first_byte, atom.original});
-    stat_restored.fetch_add(1, std::memory_order_relaxed);
-}
-/* Put every remembered range back on `want` pixels. */
-void retarget(float want) {
-    std::vector<Restore> restores;
-    std::vector<Job> queued;
-    float bound = want > 0 ? bound_of(want) : 0;
-    { std::lock_guard<std::mutex> guard(queue_lock); jobs.clear(); }
-    {
-        std::lock_guard<std::mutex> guard(lock);
-        for (auto& entry : index_buffers) {
-            IndexBuffer& buffer = entry.second;
-            for (auto& atom_entry : buffer.atoms) {
-                Atom& atom = atom_entry.second;
-                if (atom.original.empty() || !atom.count || atom.original.size() % atom.count) continue;
-                unsigned width = unsigned(atom.original.size() / atom.count);
-                if (atom.state == Atom::Ready && atom.reduced && atom.reduced < atom.count && buffer.copy &&
-                    size_t(atom.first) * width + atom.original.size() <= buffer.copy->bytes.size()) {
-                    restore_atom(buffer, entry.first, atom, restores);
-                    stat_restored.fetch_sub(1, std::memory_order_relaxed);   /* a retarget, not a conflict */
-                }
-                atom.ticket = next_ticket++;
-                if (!(want > 0)) { atom.state = Atom::Ready; atom.reduced = atom.count; continue; }
-                const Layout* layout = nullptr;
-                auto known = layouts.find(atom.source.layout);
-                if (known != layouts.end() && known->second.position.present) layout = &known->second;
-                auto vertices = vertex_copies.find(atom.source.buffer);
-                if (!layout || vertices == vertex_copies.end() || width < 2 || width > 4 || atom.count % 3) {
-                    atom.state = Atom::Ready; atom.reduced = atom.count; continue;
-                }
-                Job job; job.ticket = atom.ticket; job.buffer = const_cast<Buffer*>(static_cast<const Buffer*>(entry.first));
-                job.first = atom.first; job.count = atom.count;
-                job.vertices = vertices->second; job.source = atom.source; job.layout = *layout; job.error = bound;
-                job.indices.resize(atom.count);
-                for (uint32_t i = 0; i < atom.count; ++i) { uint32_t index = 0; memcpy(&index, atom.original.data() + size_t(i) * width, width); job.indices[i] = index; }
-                atom.state = Atom::Pending;
-                queued.push_back(std::move(job));
-            }
-        }
-    }
-    for (Restore& r : restores) write_range(r.buffer, r.first_byte, r.bytes);
-    for (Job& job : queued) { stat_jobs.fetch_add(1, std::memory_order_relaxed); submit(std::move(job)); }
-    log("FP_GEOMETRY_RETARGET pixels=%.1f restores=%zu jobs=%zu", double(want), restores.size(), queued.size());
-}
-}  // namespace
+} // namespace
 
 void init() {
-    float want = error_pixels();
-    applied_pixels = want;
-    primed = true;
-    drawing.store(want > 0, std::memory_order_relaxed);
-    log("RDVK_GEOMETRY error_pixels=%.1f", double(want));
+    pixels = error_pixels();
+    budget = size_t(64) << 20;
+    auto override_mb = property("debug.fp.geometry_shadow_mb");
+    if (!override_mb.empty()) {
+        char* end;
+        long mb = strtol(override_mb.c_str(), &end, 10);
+        if (!*end && mb >= 0 && mb <= 1024) budget = size_t(mb) << 20;
+    }
+    drawing.store(pixels > 0, std::memory_order_relaxed);
+    log("RDVK_GEOMETRY error_pixels=%.1f shadow_cap=%zu", double(pixels), budget);
 }
 
-void buffer_created(Buffer* buffer, const d3d::BUFFER_DESC& desc, const void* data) {
-    if (!data || !capturing()) return;
-    bool index = desc.BindFlags == d3d::BIND_INDEX_BUFFER, vertex = desc.BindFlags == d3d::BIND_VERTEX_BUFFER;
-    if ((!index && !vertex) || desc.Usage == d3d::USAGE_DYNAMIC || desc.Usage == d3d::USAGE_STAGING || desc.CPUAccessFlags ||
-        desc.MiscFlags || desc.ByteWidth < MIN_INDICES * 2 || desc.ByteWidth > MAX_COPY_BYTES)
-        return;
-    {
-        std::lock_guard<std::mutex> guard(lock);
-        if (copy_bytes + desc.ByteWidth > COPY_BUDGET) return;
-        copy_bytes += desc.ByteWidth;   /* reserved; the copy is made without the lock (loader threads) */
-    }
-    const uint8_t* bytes = static_cast<const uint8_t*>(data);
-    auto copy = std::make_shared<Copy>();
-    copy->bytes.assign(bytes, bytes + desc.ByteWidth);
-    std::lock_guard<std::mutex> guard(lock);
-    if (index) {
-        IndexBuffer& entry = index_buffers[buffer];
-        if (entry.copy) copy_bytes -= entry.copy->bytes.size();
-        entry = IndexBuffer();
-        entry.copy = std::move(copy);
-        buffer->geometry = &entry;
-        tracked_index_buffers.store(unsigned(index_buffers.size()), std::memory_order_relaxed);
+void buffer_created(Buffer* b, const d3d::BUFFER_DESC& d, const void* data) {
+    if (!drawing.load(std::memory_order_relaxed)) return;
+    unsigned bind = d.BindFlags;
+    unsigned role = bind & (d3d::BIND_VERTEX_BUFFER | d3d::BIND_INDEX_BUFFER);
+    if (bind & ~(d3d::BIND_VERTEX_BUFFER | d3d::BIND_INDEX_BUFFER | d3d::BIND_SHADER_RESOURCE)) return;
+    bool source = b->dynamic || b->staging;
+    if (source) {
+        if (!(d.CPUAccessFlags & d3d::CPU_ACCESS_WRITE) || (b->dynamic ? !role : bind != 0)) return;
     } else {
-        auto& slot = vertex_copies[buffer];
-        if (slot) copy_bytes -= slot->bytes.size();
-        slot = std::move(copy);
-        tracked_vertex_buffers.store(unsigned(vertex_copies.size()), std::memory_order_relaxed);
+        if ((role != d3d::BIND_VERTEX_BUFFER && role != d3d::BIND_INDEX_BUFFER) || d.CPUAccessFlags ||
+            (d.MiscFlags & ~d3d::MISC_BUFFER_ALLOW_RAW_VIEWS) || d.ByteWidth < MIN_INDICES * 2 ||
+            (!data && d.Usage != d3d::USAGE_DEFAULT)) return;
+
     }
+    auto* s = new Shadow;
+    s->id = next_id++;
+    s->source = source;
+    s->pool = !source && !data;
+    s->index = (role & d3d::BIND_INDEX_BUFFER) != 0;
+    if (s->pool) ++pools;
+    if (data) {
+        if (source) s->mark(0, d.ByteWidth, true);
+        else s->store(0, d.ByteWidth, static_cast<const uint8_t*>(data));
+    }
+    b->geometry = s;
 }
 
 void layout_created(InputLayout* object, const d3d::INPUT_ELEMENT_DESC* descs, uint32_t count) {
-    if (!capturing()) return;
-    Layout layout; unsigned next[16] = {0}; bool known[16]; for (bool& k : known) k = true;
+    if (!drawing.load(std::memory_order_relaxed)) return;
+    Layout layout{};
+    uint32_t next[16]{};
+    bool supported = true, skinned = false, instanced = false;
     for (uint32_t i = 0; i < count; ++i) {
-        const d3d::INPUT_ELEMENT_DESC& d = descs[i];
-        if (d.InputSlot >= 16) continue;
-        unsigned size = format_bytes(d.Format);
-        unsigned offset = d.AlignedByteOffset == APPEND_ALIGNED ? (next[d.InputSlot] + 3u) & ~3u : d.AlignedByteOffset;
-        bool located = d.AlignedByteOffset != APPEND_ALIGNED || known[d.InputSlot];
-        if (size) next[d.InputSlot] = offset + size; else known[d.InputSlot] = false;
-        if (!located || d.InputSlotClass != 0 || d.SemanticIndex || !d.SemanticName) continue;
+        const auto& d = descs[i];
         const char* name = reinterpret_cast<const char*>(d.SemanticName);
-        Element element; element.present = true; element.slot = d.InputSlot; element.offset = offset; element.format = d.Format;
-        if (!strcasecmp(name, "POSITION")) layout.position = element;
-        else if (!strcasecmp(name, "NORMAL")) layout.normal = element;
-        else if (!strcasecmp(name, "TEXCOORD")) layout.uv = element;
-        else if (!strcasecmp(name, "BLENDINDICES")) layout.bones = element;
+        instanced |= d.InputSlotClass != 0;
+        if (!name || d.InputSlot >= 16) { supported = false; continue; }
+        uint32_t offset = d.AlignedByteOffset == APPEND_ALIGNED ? (next[d.InputSlot] + 3u) & ~3u : d.AlignedByteOffset;
+        if (offset > 2048 || !format_bytes(d.Format)) supported = false;
+        next[d.InputSlot] = offset + format_bytes(d.Format);
+        Element e{true, d.InputSlot, offset, d.Format};
+        if (!strcasecmp(name, "POSITION")) {
+            if (d.SemanticIndex || layout.position.present) supported = false;
+            else layout.position = e;
+            if (d.Format != F_RGB32_FLOAT && d.Format != F_RGBA32_FLOAT && d.Format != F_RGBA16_FLOAT &&
+                d.Format != F_RGBA16_SNORM && d.Format != F_RGBA16_UNORM && d.Format != F_RGB10A2_UNORM) supported = false;
+        } else if (!strcasecmp(name, "NORMAL")) { if (!d.SemanticIndex) layout.normal = e; }
+        else if (!strcasecmp(name, "TEXCOORD")) { if (!d.SemanticIndex) layout.uv = e; }
+        else if (!strncasecmp(name, "BLEND", 5)) skinned = true;
+        else if (strcasecmp(name, "COLOR") && strcasecmp(name, "TANGENT") && strcasecmp(name, "BINORMAL")) supported = false;
     }
-    std::lock_guard<std::mutex> guard(lock);
-    Layout& slot = layouts[object];
-    slot = layout;
-    object->geometry = &slot;
+    // The shader signature can omit descriptors. Only accept a position consumed by this layout.
+    const auto& position = layout.position;
+    supported = supported && position.present && std::any_of(object->attributes.begin(), object->attributes.end(), [&](const auto& a) {
+            return a.binding == position.slot && a.offset == position.offset && a.format_dxgi == position.format;
+        });
+    layout.eligibility = skinned ? Eligibility::Skinned : instanced ? Eligibility::Instanced :
+        supported ? Eligibility::Static : Eligibility::Unsupported;
+    layout.id = next_id++;
+    object->geometry = new Layout(layout);
 }
 
-void forget(const Object* object) {
-    std::lock_guard<std::mutex> guard(lock);
-    auto vertex = vertex_copies.find(object);
-    if (vertex != vertex_copies.end()) {
-        copy_bytes -= vertex->second->bytes.size(); vertex_copies.erase(vertex);
-        tracked_vertex_buffers.store(unsigned(vertex_copies.size()), std::memory_order_relaxed);
+void forget(const Object* obj) {
+    if (obj->kind == Kind::InputLayout) delete static_cast<Layout*>(static_cast<const InputLayout*>(obj)->geometry);
+    else if (auto* s = shadow(static_cast<const Buffer*>(obj))) {
+        s->invalidate(0, static_cast<const Buffer*>(obj)->desc.ByteWidth);
+        shadow_bytes -= s->pages.size() * PAGE_BYTES;
+        if (s->pool) --pools;
+        delete s;
     }
-    auto index = index_buffers.find(object);
-    if (index != index_buffers.end()) {
-        if (index->second.copy) copy_bytes -= index->second.copy->bytes.size();
-        if (object->kind == Kind::Buffer) static_cast<Buffer*>(const_cast<Object*>(object))->geometry = nullptr;
-        index_buffers.erase(index);
-        tracked_index_buffers.store(unsigned(index_buffers.size()), std::memory_order_relaxed);
-    }
-    if (layouts.erase(object) && object->kind == Kind::InputLayout) static_cast<InputLayout*>(const_cast<Object*>(object))->geometry = nullptr;
 }
 
-uint32_t draw(uint32_t count, uint32_t start, int32_t base) {
-    if (results_ready.load(std::memory_order_acquire)) apply_results();
-    Buffer* index_buffer = g_ctx.index_buffer();
-    auto* tracked = index_buffer ? static_cast<IndexBuffer*>(index_buffer->geometry) : nullptr;
-    if (!tracked) return count;
-    uint32_t index_bytes = g_ctx.index_format() == 57 ? 2 : g_ctx.index_format() == 42 ? 4 : 0;
-    uint32_t index_offset = g_ctx.index_offset();
-    InputLayout* input_layout = g_ctx.input_layout();
-    uint32_t topology = g_ctx.topology();
-    std::vector<Restore> restore;
-    Job job; bool submit_job = false;
-    {
-        if (!index_bytes || index_offset % index_bytes || !count) return count;
-        uint32_t first = start + index_offset / index_bytes;
-        IndexBuffer& buffer = *tracked;
-        if (buffer.atoms.empty() && (count < MIN_INDICES || buffer.frozen)) return count;
-        const Layout* layout = input_layout ? static_cast<const Layout*>(input_layout->geometry) : nullptr;
-        if (layout && !(layout->position.present && layout->position.slot < 8)) layout = nullptr;
-        Source source;
-        if (layout) {
-            Buffer* vb = nullptr; uint32_t offset = 0, stride = 0;
-            g_ctx.vertex_binding(layout->position.slot, &vb, &offset, &stride);
-            source.buffer = vb; source.offset = offset; source.stride = stride; source.base = base; source.layout = input_layout;
+// Buffer creation publishes state with its object. After publication only the immediate context
+// (including deferred command list replay) accesses it. Jobs own independent range snapshots.
+void mapped(Buffer* b, uint32_t type) {
+    auto* s = shadow(b);
+    if (!s || type == d3d::MAP_READ) return;
+    s->mapping = true;
+    if (b->dynamic && type == d3d::MAP_WRITE_DISCARD) s->gpu_written = false;
+}
+void unmapped(Buffer* b) {
+    auto* s = shadow(b);
+    if (!s || !s->mapping) return;
+    s->mapping = false;
+    // D3D supplies no dirty range. Only trust host memory with exclusively CPU provenance.
+    if (!s->gpu_written) s->mark(0, b->desc.ByteWidth, true);
+}
+void buffer_write(Buffer* b, uint32_t offset, uint32_t size, const void* data) {
+    auto* s = shadow(b);
+    if (!s || !size || uint64_t(offset) + size > b->desc.ByteWidth) return;
+    if (s->source && !data) s->gpu_written = true;
+    s->invalidate(offset, offset + size);
+    if (!s->source && data) s->store(offset, size, static_cast<const uint8_t*>(data));
+    else s->mark(offset, offset + size, data && !s->gpu_written);
+}
+
+const void* copied(Buffer* dst, uint32_t to, Buffer* src, uint32_t from, uint32_t size) {
+    auto* d = shadow(dst);
+    if (!d || !size) return nullptr;
+    auto* s = shadow(src);
+    if (size <= (48u << 20) && !d->source && s && s->source && !s->mapping && !s->gpu_written && (!src->last_write || src->last_write <= gpu.proven()) && src->mapped && s->known(from, from + size)) {
+        const uint8_t* bytes = src->mapped + from;
+        buffer_write(dst, to, size, bytes);
+        // Context immediately snapshots these same bytes into its GPU upload slice.
+        auto page = d->pages.lower_bound(to / PAGE_BYTES);
+        return page != d->pages.end() && page->first <= (to + size - 1) / PAGE_BYTES ? bytes : nullptr;
+    }
+    buffer_write(dst, to, size, nullptr);
+    if (!s || s == d || s->source || d->source) return nullptr;
+    auto it = s->spans.upper_bound(from);
+    if (it != s->spans.begin()) --it;
+    for (; it != s->spans.end() && it->first < from + size; ++it) {
+        uint32_t begin = std::max(from, it->first), end = std::min(from + size, it->second);
+        while (begin < end) {
+            uint32_t within = begin % PAGE_BYTES;
+            uint32_t n = std::min(end - begin, PAGE_BYTES - within);
+            d->store(to + (begin - from), n, s->pages.at(begin / PAGE_BYTES).get() + within);
+            begin += n;
         }
-        auto exact = buffer.atoms.find(first);
-        if (exact != buffer.atoms.end() && exact->second.count == count) {
-            Atom& atom = exact->second;
-            if (atom.state == Atom::Skip) return count;
-            if (atom.source == source && topology == TOPOLOGY_TRIANGLELIST) {
-                if (atom.state == Atom::Ready) { frame_before += count; frame_after += atom.reduced; return atom.reduced; }
-                return count;
-            }
-            /* The same indices with other vertices or another topology: the rewrite is not valid for them. */
-            if (atom.state == Atom::Ready) restore_atom(buffer, index_buffer, atom, restore);
-            atom.state = Atom::Skip; atom.ticket = 0; atom.original.clear();
-        } else {
-            /* Atoms that this range touches without being one of them. */
-            bool contains_only = true, touches = false;
-            auto it = buffer.atoms.lower_bound(first);
-            if (it != buffer.atoms.begin()) { auto before = std::prev(it); if (before->second.first + before->second.count > first) it = before; }
-            std::vector<uint32_t> cut;
-            for (; it != buffer.atoms.end() && it->second.first < first + count; ++it) {
-                const Atom& atom = it->second; touches = true;
-                if (atom.first < first || atom.first + atom.count > first + count) { contains_only = false; cut.push_back(atom.first); }
-            }
-            for (uint32_t key : cut) {
-                Atom& atom = buffer.atoms[key];
-                if (atom.state == Atom::Ready) restore_atom(buffer, index_buffer, atom, restore);
-                buffer.atoms.erase(key);
-            }
-            if (touches && contains_only) return count;      /* a range around whole atoms: its indices are valid as they are */
-            bool contains = false;
-            if (touches) {
-                auto again = buffer.atoms.lower_bound(first);
-                contains = again != buffer.atoms.end() && again->second.first < first + count;
-            }
-            /* Small ranges are only checked against the atoms; they never become one. */
-            if (!contains && count >= MIN_INDICES && !buffer.frozen) {
-                Atom atom; atom.first = first; atom.count = count; atom.source = source;
-                uint64_t end_byte = (uint64_t(first) + count) * index_bytes;
-                bool eligible = g_ctx.world_pass() && layout && count % 3 == 0 && topology == TOPOLOGY_TRIANGLELIST && source.buffer &&
-                                source.stride && buffer.copy && end_byte <= buffer.copy->bytes.size() &&
-                                (layout->position.format == F_RGB32_FLOAT || layout->position.format == F_RGBA32_FLOAT) &&
-                                layout->position.offset + 12 <= source.stride;
-                std::shared_ptr<Copy> vertices;
-                if (eligible) {
-                    std::lock_guard<std::mutex> guard(lock);
-                    auto known_vertices = vertex_copies.find(source.buffer);
-                    if (known_vertices != vertex_copies.end()) vertices = known_vertices->second;
+    }
+    return nullptr;
+}
+
+namespace {
+enum Reason { World, Topology, Small, LayoutUnsupported, Skinned, Instanced, NoShadow, CoverageIB,
+    CoverageVB, Range, Big, Budget, Busy, Waiting, AlreadyReduced, NoGain, ReasonCount };
+constexpr const char* reason_names[] = {"not_world", "not_triangle_list", "small", "layout_unsupported",
+    "skinned", "instanced", "no_shadow", "ib_coverage", "vb_coverage", "range", "too_big",
+    "budget", "queue_full", "pending", "already_reduced", "no_reduction"};
+uint64_t reasons[ReasonCount]{};
+using FormatStride = std::pair<uint32_t, uint32_t>;
+std::map<FormatStride, uint64_t> layouts_seen;
+Buffer* skip(Reason reason) { if (++reasons[reason] <= 3) log("RDVK_DIAG mesh_skip reason=%s n=%llu", reason_names[reason], (unsigned long long)reasons[reason]); return nullptr; }
+}
+
+Buffer* draw(uint32_t& count, uint32_t start, int32_t base, bool instanced) {
+    if (!g_ctx.world_pass()) return skip(World);
+    if (g_ctx.topology() != TOPOLOGY_TRIANGLELIST || count % 3) return skip(Topology);
+    if (instanced) return skip(Instanced);
+    if (count < MIN_INDICES) return skip(Small);
+    auto* il = g_ctx.input_layout();
+    auto* layout = il ? static_cast<const Layout*>(il->geometry) : nullptr;
+    if (!layout) return skip(LayoutUnsupported);
+    Buffer* vb; uint32_t offset, stride;
+    g_ctx.vertex_binding(layout->position.slot, &vb, &offset, &stride);
+    ++layouts_seen[{layout->position.format, stride}];
+    static uint32_t shadow_draws = 0;
+    if ((shadow_draws++ & 4095) == 0 && vb && layout->position.present && stride &&
+        (layout->position.format == F_RGB32_FLOAT || layout->position.format == F_RGBA32_FLOAT ||
+         layout->position.format == F_RGBA16_FLOAT)) {
+        auto* ib = g_ctx.index_buffer();
+        auto* indices = shadow(ib);
+        auto* vertices = shadow(vb);
+        unsigned width = g_ctx.index_format() == 57 ? 2 : g_ctx.index_format() == 42 ? 4 : 0;
+        uint64_t addr = g_ctx.index_offset() + (uint64_t(start) + count/2)*width;
+        if (width && indices && vertices && !indices->source && !vertices->source &&
+            addr+width <= ib->desc.ByteWidth && indices->known(addr, addr+width)) {
+            uint32_t index = 0;
+            indices->read(addr,width,&index);
+            int64_t v = int64_t(index)+base;
+            unsigned bytes = layout->position.format == F_RGBA16_FLOAT ? 6 : 12;
+            uint64_t origin = uint64_t(offset)+layout->position.offset;
+            if (v < 0 || origin+bytes > vb->desc.ByteWidth ||
+                uint64_t(v) > (vb->desc.ByteWidth-origin-bytes)/stride) {
+                diag(Diag::IndexRange,"shadow index=%u base=%d vb_bytes=%u stride=%u",index,base,vb->desc.ByteWidth,stride);
+            } else {
+                uint32_t pos = uint32_t(origin+uint64_t(v)*stride);
+                if (vertices->known(pos,pos+bytes)) {
+                    float xyz[3];
+                    if (bytes==12) vertices->read(pos,12,xyz);
+                    else {
+                        uint16_t half[3];
+                        vertices->read(pos,6,half);
+                        for (unsigned j=0;j<3;++j) xyz[j]=half_float(half[j]);
+                    }
+                    if (!(fabsf(xyz[0])<=1e6f && fabsf(xyz[1])<=1e6f && fabsf(xyz[2])<=1e6f))
+                        diag(Diag::Position,"sample index=%u dxgi=%u xyz=%g,%g,%g",index,layout->position.format,xyz[0],xyz[1],xyz[2]);
                 }
-                if (vertices) {
-                    const uint8_t* data = buffer.copy->bytes.data() + size_t(first) * index_bytes;
-                    atom.original.assign(data, data + size_t(count) * index_bytes);
-                    atom.state = Atom::Pending; atom.ticket = next_ticket++;
-                    job.ticket = atom.ticket; job.buffer = index_buffer; job.first = first; job.count = count; job.vertices = std::move(vertices);
-                    job.source = source; job.layout = *layout; job.error = bound_of(error_pixels());
-                    job.indices.resize(count);
-                    for (uint32_t i = 0; i < count; ++i) { uint32_t index = 0; memcpy(&index, data + size_t(i) * index_bytes, index_bytes); job.indices[i] = index; }
-                    submit_job = true; stat_jobs.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (layout->eligibility == Eligibility::Skinned) return skip(Skinned);
+    if (layout->eligibility == Eligibility::Instanced) return skip(Instanced);
+    if (layout->eligibility != Eligibility::Static || !stride || stride > 2048) return skip(LayoutUnsupported);
+    auto* ib = g_ctx.index_buffer();
+    auto* indices = shadow(ib);
+    auto* vertices = shadow(vb);
+    if (!indices || indices->source || !vertices || vertices->source ||
+        !(ib->desc.BindFlags & d3d::BIND_INDEX_BUFFER) || !(vb->desc.BindFlags & d3d::BIND_VERTEX_BUFFER)) return skip(NoShadow);
+    unsigned width = g_ctx.index_format() == 57 ? 2 : g_ctx.index_format() == 42 ? 4 : 0;
+    uint64_t begin64 = uint64_t(start) * width + g_ctx.index_offset();
+    uint64_t end64 = begin64 + uint64_t(count) * width;
+    if (!width || begin64 % width || end64 > ib->desc.ByteWidth) return skip(Range);
+    if (count > MAX_JOB_BYTES / 4) return skip(Big);
+    uint32_t begin = uint32_t(begin64), end = uint32_t(end64);
+    for (const Element* e : {&layout->position, &layout->normal, &layout->uv})
+        if (e->present && e->slot == layout->position.slot && e->offset + format_bytes(e->format) > stride) return skip(LayoutUnsupported);
+    Key key{begin, count, width, vertices->id, layout->id, offset, stride, base};
+    auto it = indices->atoms.find(key);
+    if (it != indices->atoms.end()) {
+        Atom& a = it->second;
+        if (a.output && a.output->done.load(std::memory_order_acquire)) {
+            auto& result = a.output->indices;
+            if (!result.empty() && result.size() % 3 == 0 && result.size() * 10 <= size_t(count) * 9) {
+                // Private immutable 32-bit IB. Only this exact draw binds it.
+                d3d::BUFFER_DESC d{uint32_t(result.size() * 4), d3d::USAGE_IMMUTABLE, d3d::BIND_INDEX_BUFFER, 0, 0, 0};
+                d3d::SUBRESOURCE_DATA data{reinterpret_cast<uint64_t>(result.data()), 0, 0};
+                if (create_buffer(d, &data, &a.reduced, false) == d3d::HR_S_OK) {
+                    a.count = uint32_t(result.size());
+                    ++stat_ready; stat_before += count; stat_after += a.count;
                 }
-                buffer.atoms[first] = std::move(atom);
+            } else ++stat_skipped;
+            a.output.reset();
+        }
+        if (a.missing_vertices) return skip(CoverageVB);
+        if (!a.reduced) return skip(a.output ? Waiting : NoGain);
+        // Allow other passes/layouts time to take their snapshots before retiring shared bytes.
+        if (a.uses < 8) ++a.uses;
+        // Prefer interior VB pages of reduced, stable meshes. Keep IB coverage for new
+        // draws, and retain dependencies so subsequent writes still invalidate reductions.
+        if (a.uses >= 8 && (page_pressure.load(std::memory_order_relaxed) ||
+                shadow_bytes.load(std::memory_order_relaxed) >= budget - budget / 4))
+            vertices->retire(a.vertex_link->first, a.vertex_end);
+        if (++reasons[AlreadyReduced] <= 3) log("RDVK_DIAG reduced_ib before=%u after=%u stride=%u", count, a.count, stride);
+        frame_before += count; count = a.count; frame_after += count;
+        return a.reduced;
+    }
+    if (!indices->known(begin, end)) return skip(CoverageIB);
+    if (vertices->spans.empty()) return skip(CoverageVB);
+    // Keep two slots available for larger draws even if small meshes flood the queue.
+    if (pending.load(std::memory_order_relaxed) >= (count >= 6000 ? MAX_PENDING : MAX_PENDING - 2)) return skip(Busy);
+    Work work{};
+    const size_t index_bytes = size_t(count) * 4;
+    if (!reserve_shadow(index_bytes * 2)) return skip(Budget);
+    work.indices.resize(count);
+    uint32_t low = UINT32_MAX, high = 0;
+    // Scan contiguous page runs. Both supported widths divide the page size.
+    for (uint32_t i = 0; i < count;) {
+        uint32_t cursor = begin + i * width;
+        uint32_t within = cursor % PAGE_BYTES;
+        uint32_t n = std::min(count - i, (PAGE_BYTES - within) / width);
+        const uint8_t* src = indices->pages.at(cursor / PAGE_BYTES).get() + within;
+        for (uint32_t j = 0; j < n; ++j, ++i, src += width) {
+            memcpy(&work.indices[i], src, width);
+            low = std::min(low, work.indices[i]); high = std::max(high, work.indices[i]);
+        }
+    }
+    int64_t first = offset + (int64_t(base) + low) * stride;
+    int64_t last = offset + (int64_t(base) + high + 1) * stride;
+    Reason reason = Budget;
+    if (int64_t(base) + low < 0 || last > vb->desc.ByteWidth) { diag(Diag::IndexRange, "min=%u max=%u base=%d stride=%u vb_offset=%u vb_bytes=%u", low, high, base, stride, offset, vb->desc.ByteWidth); reason = Range; }
+    else if (last - first > MAX_JOB_BYTES) reason = Big;
+    else {
+        const uint32_t begin_vertex = uint32_t(first);
+        const uint32_t span = uint32_t(last - first);
+        const bool contiguous = vertices->known(begin_vertex, uint32_t(last));
+        auto address = [&](uint32_t index) { return begin_vertex + (index - low) * stride; };
+        // Batches can reference islands within a pool. Require all bytes of each referenced
+        // vertex. Leave unused slots zeroed so the worker never sees bytes from a coverage hole.
+        if (!contiguous && !std::all_of(work.indices.begin(), work.indices.end(), [&](uint32_t index) {
+                uint32_t pos = address(index);
+                return vertices->known(pos, pos + stride);
+            })) reason = CoverageVB;
+        else if (reserve_shadow(span)) {
+            work.vertices.resize(span);
+            if (contiguous) vertices->read(begin_vertex, span, work.vertices.data());
+            else for (uint32_t index : work.indices) {
+                uint32_t pos = address(index);
+                vertices->read(pos, stride, work.vertices.data() + (pos - begin_vertex));
             }
         }
     }
-    for (Restore& r : restore) write_range(r.buffer, r.first_byte, r.bytes);
-    if (submit_job) submit(std::move(job));
-    return count;
+    if (work.vertices.empty()) {
+        shadow_bytes -= index_bytes * 2;
+        // Avoid rescanning the same large IB on every frame while a vertex upload is missing.
+        if (reason != CoverageVB || indices->atoms.size() >= 512) return skip(reason);
+    }
+    auto entry = indices->atoms.try_emplace(key).first;
+    Atom& a = entry->second;
+    a.key = &entry->first;
+    a.ib = indices;
+    a.vb = vertices;
+    a.vertex_end = uint32_t(last);
+    a.vertex_link = vertices->dependents.emplace(uint32_t(first), &a);
+    if (work.vertices.empty()) {
+        a.missing_vertices = true;
+        return skip(CoverageVB);
+    }
+    work.low = low; work.stride = stride; work.layout = *layout; work.error = bound_of(pixels);
+    a.output = std::make_shared<Output>();
+    a.output->reserved = index_bytes; // result vector can retain the original input capacity
+    ++stat_jobs; ++pending;
+    static const bool started = [] { std::thread(worker_main).detach(); return true; }();
+    {
+        std::lock_guard<std::mutex> guard(queue_lock);
+        auto place = std::find_if(jobs.begin(), jobs.end(), [count](const Job& j) { return j.work.indices.size() < count; });
+        jobs.insert(place, {std::move(work), a.output});
+    }
+    queue_signal.notify_one();
+    return nullptr;
 }
 
-void draw_unknown_range() {
-    std::vector<Restore> restore;
-    Buffer* index_buffer = g_ctx.index_buffer();
-    auto* tracked = index_buffer ? static_cast<IndexBuffer*>(index_buffer->geometry) : nullptr;
-    {
-        if (!tracked || tracked->frozen) return;
-        IndexBuffer& buffer = *tracked;
-        buffer.frozen = true;
-        for (auto& entry : buffer.atoms)
-            if (entry.second.state == Atom::Ready) restore_atom(buffer, index_buffer, entry.second, restore);
-        buffer.atoms.clear();
-    }
-    for (Restore& r : restore) write_range(r.buffer, r.first_byte, r.bytes);
-}
-
-void written(const Buffer* identity) {
-    if (own_write || !(tracked_index_buffers.load(std::memory_order_relaxed) | tracked_vertex_buffers.load(std::memory_order_relaxed))) return;
-    std::vector<Restore> restore;
-    {
-        std::lock_guard<std::mutex> guard(lock);
-        auto vertex = vertex_copies.find(identity);
-        bool index = index_buffers.count(identity) != 0;
-        if (vertex == vertex_copies.end() && !index) return;
-        for (auto& entry : index_buffers) {
-            IndexBuffer& buffer = entry.second;
-            bool whole = entry.first == identity;
-            for (auto it = buffer.atoms.begin(); it != buffer.atoms.end();) {
-                Atom& atom = it->second;
-                if (!whole && atom.source.buffer != identity) { ++it; continue; }
-                if (atom.state == Atom::Ready) restore_atom(buffer, entry.first, atom, restore);
-                if (whole) it = buffer.atoms.erase(it);
-                else { atom.state = Atom::Skip; atom.ticket = 0; atom.original.clear(); ++it; }
-            }
-            if (whole) buffer.frozen = true;
-        }
-        if (vertex != vertex_copies.end()) {
-            copy_bytes -= vertex->second->bytes.size(); vertex_copies.erase(vertex);
-            tracked_vertex_buffers.store(unsigned(vertex_copies.size()), std::memory_order_relaxed);
-        }
-    }
-    for (Restore& r : restore) write_range(r.buffer, r.first_byte, r.bytes);
+void draw_totals(uint64_t& skips, uint64_t& reduced) {
+    skips = 0; reduced = reasons[AlreadyReduced];
+    for (unsigned i=0; i<ReasonCount; ++i) if (i!=AlreadyReduced) skips += reasons[i];
 }
 
 void present() {
-    float want = error_pixels();
-    if (!primed) init();
-    else if (want != applied_pixels) {
-        retarget(want);
-        applied_pixels = want;
-        drawing.store(want > 0, std::memory_order_relaxed);
+    if (!drawing.load(std::memory_order_relaxed)) return;
+    if (++frame % 600 == 300) {
+        std::string totals;
+        for (unsigned i = 0; i < ReasonCount; ++i)
+            totals += " " + std::string(reason_names[i]) + "=" + std::to_string(reasons[i]);
+        log("FP_GEOMETRY skips%s page_budget_misses=%llu ib_page_demand=%llu vb_page_demand=%llu "
+            "ib_page_misses=%llu vb_page_misses=%llu", totals.c_str(), (unsigned long long)missed_pages.load(),
+            (unsigned long long)ib_page_demand.load(), (unsigned long long)vb_page_demand.load(),
+            (unsigned long long)ib_page_misses.load(), (unsigned long long)vb_page_misses.load());
+        std::vector<std::pair<uint64_t, FormatStride>> top;
+        for (const auto& pair : layouts_seen) top.emplace_back(pair.second, pair.first);
+        std::sort(top.rbegin(), top.rend());
+        std::string rows;
+        for (size_t i = 0; i < std::min<size_t>(5, top.size()); ++i) {
+            auto [fmt, stride] = top[i].second;
+            rows += " " + std::to_string(fmt) + "/" + std::to_string(stride) + "=" + std::to_string(top[i].first);
+        }
+        log("FP_GEOMETRY position_dxgi/stride=draws%s", rows.c_str());
+        log("FP_GEOMETRY frame=%llu jobs=%llu ready=%llu skipped=%llu indices_before=%llu indices_after=%llu "
+            "frame_indices_before=%llu frame_indices_after=%llu worker_ms=%llu shadow_bytes=%zu pools=%u",
+            (unsigned long long)frame, (unsigned long long)stat_jobs, (unsigned long long)stat_ready,
+            (unsigned long long)stat_skipped, (unsigned long long)stat_before, (unsigned long long)stat_after,
+            (unsigned long long)frame_before, (unsigned long long)frame_after,
+            (unsigned long long)(worker_us.load() / 1000), shadow_bytes.load(), pools.load());
     }
-    if (!(want > 0)) return;
-    if (++stat_frame % 600 == 300)
-        log("FP_GEOMETRY frame=%llu error=%.3f jobs=%llu ready=%llu skipped=%llu restored=%llu indices_before=%llu indices_after=%llu "
-            "frame_indices_before=%llu frame_indices_after=%llu worker_ms=%llu copies_mb=%zu foreign_context=0",
-            (unsigned long long)stat_frame, double(bound_of(want)), (unsigned long long)stat_jobs.load(), (unsigned long long)stat_ready.load(),
-            (unsigned long long)stat_skipped.load(), (unsigned long long)stat_restored.load(), (unsigned long long)stat_before.load(),
-            (unsigned long long)stat_after.load(), (unsigned long long)frame_before, (unsigned long long)frame_after,
-            (unsigned long long)(stat_micros.load() / 1000), copy_bytes >> 20);
     frame_before = frame_after = 0;
 }
-}  // namespace geometry
-}  // namespace rdvk
+} // namespace geometry
+} // namespace rdvk

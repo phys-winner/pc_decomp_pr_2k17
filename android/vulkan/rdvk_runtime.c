@@ -28,6 +28,7 @@ void frostpunk_render_present_result(int32_t result);
 void prey_present_ok(const struct VkPresentInfoKHR *info);
 _Noreturn void prey_renderer_failed(const char *reason, int device_lost);   /* android/host/prey_platform.c */
 void prey_texture_cache_limits(uint32_t classes, uint32_t skip_mips);        /* android/host/prey_texture_limit.c */
+uint64_t prey_sched_warm_little(int pin);
 static const rdvk_library *library;
 static rdvk_host host;
 static PFN_vkGetInstanceProcAddr gipa;
@@ -134,7 +135,14 @@ int prey_rdvk_configure(PFN_vkGetInstanceProcAddr get, uint32_t width, uint32_t 
     host.present_serial = prey_present_serial;
     host.gpu_time = prey_pt_gpu_time;
     host.playtest_work = prey_pt_work;
+    extern void prey_diag_level_name(char*, size_t);
+    extern int prey_render_percent(void);
+    host.level_name = prey_diag_level_name;
+    extern void prey_diag_graphics(char*, size_t);
+    host.graphics_snapshot = prey_diag_graphics;
+    host.render_percent = prey_render_percent;
     host.in_gameplay = prey_pt_in_gameplay;
+    host.warm_little = prey_sched_warm_little;
     if (!candidate->init(&host)) {
         fprintf(stderr, "RDVK_DECLINED library=%s\n", where);
         return 0;

@@ -71,13 +71,15 @@ struct Buffer : Resource {
     VkDeviceSize offset = 0;            /* offset of the current contents inside `buffer` */
     uint8_t* mapped = nullptr;          /* host pointer of the current contents (dynamic/staging) */
     int32_t chunk = -1;                 /* dynamic: stream chunk retained for the current contents */
-    bool dynamic = false, staging = false;
+    bool dynamic = false, staging = false, map_open = false;
+    uint64_t queued_write = 0;  /* upload command buffer, before the primary for this serial */
     std::vector<uint8_t> shadow;        /* staging buffers: contents for CPU reads */
-    void* geometry = nullptr;           /* mobile geometry: static index buffer state (geometry.cpp) */
+    void* geometry = nullptr;           /* mobile geometry: pool shadow or CPU upload source (geometry.cpp) */
     /* Dynamic contents that outlived their stream chunk move to an allocation of their own until
      * the next DISCARD (Context::compact_stream). */
     VkBuffer home = VK_NULL_HANDLE;
     Allocation home_memory;
+    uint64_t backing_generation = 0;       /* changes on DISCARD or compaction */
     uint32_t discards = 0;              /* diagnostics: DISCARDs since the last RDVK_DYNAMIC line */
 };
 
@@ -276,7 +278,7 @@ extern OutputObject* g_output;
 void objects_init();
 
 /* Creation (D3D11 semantics; used by the COM layer and by native hooks). */
-uint32_t create_buffer(const d3d::BUFFER_DESC& desc, const d3d::SUBRESOURCE_DATA* data, Buffer** out);
+uint32_t create_buffer(const d3d::BUFFER_DESC& desc, const d3d::SUBRESOURCE_DATA* data, Buffer** out, bool capture_geometry = true);
 uint32_t create_texture(uint32_t dimension, const void* desc, const d3d::SUBRESOURCE_DATA* data, Texture** out);
 uint32_t create_srv(Resource* resource, const d3d::SRV_DESC* desc, View** out);
 uint32_t create_rtv(Resource* resource, const d3d::RTV_DESC* desc, View** out);

@@ -20,6 +20,7 @@
 #include "dual_source.h"
 #include "rdvk.h"
 #include "stability.h"
+#include "ssdo_specialize.h"
 
 namespace rdvk {
 namespace {
@@ -239,12 +240,18 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const PipelineLayout* layou
         return VK_NULL_HANDLE;
     }
     VkPipelineShaderStageCreateInfo stages[5];
+    const uint32_t ssdo_ratio[] = {key.ssdo_scale[0] ? key.ssdo_scale[0] : 0x3f800000u,
+                                   key.ssdo_scale[1] ? key.ssdo_scale[1] : 0x3f800000u,
+                                   uint32_t(key.ssdo_scale[0] || key.ssdo_scale[1])};
+    const VkSpecializationMapEntry ssdo_entries[] = {{4000, 0, 4}, {4001, 4, 4}, {4002, 8, 4}};
+    const VkSpecializationInfo ssdo_spec{3, ssdo_entries, sizeof(ssdo_ratio), ssdo_ratio};
     uint32_t stage_count = 0;
     for (const Shader* s : key.shader) {
         if (!s) continue;
         VkPipelineShaderStageCreateInfo& st = stages[stage_count++];
         st = VkPipelineShaderStageCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         st.stage = s->stage; st.module = s->module; st.pName = "main";
+        if (s->stage == VK_SHADER_STAGE_FRAGMENT_BIT && ssdo::shader(s->hash)) st.pSpecializationInfo = &ssdo_spec;
     }
     VkVertexInputBindingDescription vb[16];
     VkVertexInputAttributeDescription va[32];
@@ -332,11 +339,11 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const PipelineLayout* layou
                 vk_check(vk.vkCreateShaderModule(gpu.device, &ci, nullptr, &dual_module), "vkCreateShaderModule(dual source)");
                 for (uint32_t i = 0; i < stage_count; ++i)
                     if (stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT) stages[i].module = dual_module;
-                if (first_time("dual_source_variant")) log("RDVK_DUAL_SOURCE shader output o1 remapped to location=0 index=1");
+                diag(Diag::Src1, "shader=%s o1_location=0 index=1", ps->name);
             }
         }
         if (!dual_module) {
-            if (first_time("dual_source_incompatible")) log("RDVK_FALLBACK dual-source incompatible outputs: using source 0");
+            diag(Diag::Src1, "shader=%s incompatible outputs: using source 0", ps ? ps->name : "-");
             for (uint32_t i = 0; i < key.color_count; ++i) {
                 auto& a = attachments[i];
                 a.srcColorBlendFactor = single_source(a.srcColorBlendFactor);
@@ -396,12 +403,21 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const PipelineLayout* layou
     VkResult r = vk.vkCreateGraphicsPipelines(gpu.device, cache, 1, &info, nullptr, &pipeline);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     pipeline_stat((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6, feedback);
+    {   /* Diagnostics (W141): debug.prey.rdvk_pipelog=1 logs every real pipeline create with its stages. */
+        static const bool pipelog = property("debug.prey.rdvk_pipelog") == "1";
+        if (pipelog)
+            log("RDVK_PIPELOG r=%d warm=%d async=%d vs=%s hs=%s ds=%s gs=%s ps=%s colors=%u depth=%d inputs=%zu",
+                int(r), int(warming), int(async_build), key.shader[0] ? key.shader[0]->name : "-",
+                key.shader[1] ? key.shader[1]->name : "-", key.shader[2] ? key.shader[2]->name : "-",
+                key.shader[3] ? key.shader[3]->name : "-", key.shader[4] ? key.shader[4]->name : "-",
+                key.color_count, int(key.depth), input ? input->attributes.size() : size_t(0));
+    }
     if (warming) warm_end_create();
     if (dual_module) vk.vkDestroyShaderModule(gpu.device, dual_module, nullptr);
     /* Mali can return VK_INCOMPLETE with a valid pipeline (external-theories T05 b): accepted. */
     if (r > VK_SUCCESS && pipeline && first_time("pipeline_result")) log("RDVK_PIPELINE_RESULT %s with a valid pipeline: accepted", vk_result(r));
     if (r < VK_SUCCESS || !pipeline) {
-        log("RDVK_PIPELINE_FAILED %s vs=%s ps=%s colors=%u depth=%d", vk_result(r), key.shader[0] ? key.shader[0]->name : "-",
+        diag(Diag::Pipeline, "RDVK_PIPELINE_FAILED %s vs=%s ps=%s colors=%u depth=%d", vk_result(r), key.shader[0] ? key.shader[0]->name : "-",
             key.shader[4] ? key.shader[4]->name : "-", key.color_count, int(key.depth));
         pipeline = VK_NULL_HANDLE;
     }
@@ -435,7 +451,7 @@ VkPipeline compute_pipeline(const Shader* cs, const PipelineLayout* layout) {
     info.layout = layout->layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkResult r = vk.vkCreateComputePipelines(gpu.device, cache, 1, &info, nullptr, &pipeline);
-    if (r < VK_SUCCESS || !pipeline) { log("RDVK_COMPUTE_PIPELINE_FAILED %s %s", vk_result(r), cs->name); pipeline = VK_NULL_HANDLE; }
+    if (r < VK_SUCCESS || !pipeline) { diag(Diag::Pipeline, "RDVK_COMPUTE_PIPELINE_FAILED %s %s", vk_result(r), cs->name); pipeline = VK_NULL_HANDLE; }
     std::lock_guard lock(mutex);
     computes.emplace(cs, pipeline);
     return pipeline;
@@ -519,14 +535,16 @@ std::vector<uint8_t> warm_serialize(const WarmRecord& r) {
     put(r.attachments, sizeof(r.attachments));
     bool variants = false;
     for (const auto& slots : r.slots) variants |= !slots.empty();
-    if (variants) {
-        u32(1);  /* optional variant extension, legacy base records remain byte-identical */
+    bool ssdo = r.key.ssdo_scale[0] || r.key.ssdo_scale[1];
+    if (variants || ssdo) {
+        u32(ssdo ? 2 : 1);  /* v2 adds SSDO extent ratios after the texel slots */
         for (const auto& slots : r.slots) {
             u32(uint32_t(slots.size()));
             for (const auto& slot : slots) {
                 u32(slot.binding); u32(slot.format); u32(slot.bias); u32(slot.count); u32(slot.page_elements);
             }
         }
+        if (ssdo) { u32(r.key.ssdo_scale[0]); u32(r.key.ssdo_scale[1]); }
     }
     return out;
 }
@@ -555,7 +573,8 @@ bool warm_parse(const uint8_t* p, size_t n, WarmRecord& r) {
     r.has_blend = v != 0;
     if (!get(r.attachments, sizeof(r.attachments))) return false;
     if (p == end) return true;
-    if (!u32(v) || v != 1) return false;
+    if (!u32(v) || (v != 1 && v != 2)) return false;
+    uint32_t extension = v;
     for (int i = 0; i < 5; ++i) {
         if (!u32(count) || count > MAX_SRV + MAX_UAV || (count && !r.shader[i])) return false;
         r.slots[i].resize(count);
@@ -564,6 +583,7 @@ bool warm_parse(const uint8_t* p, size_t n, WarmRecord& r) {
                 !u32(slot.page_elements) || !slot.count) return false;
         }
     }
+    if (extension == 2 && (!u32(r.key.ssdo_scale[0]) || !u32(r.key.ssdo_scale[1]) || !ssdo::shader(r.shader[4]))) return false;
     return p == end;
 }
 
@@ -720,7 +740,11 @@ bool async_defer(const GraphicsKey& key, const PipelineLayout* layout, const Inp
     if (it != a.pending.end()) {
         uint64_t age = frame - it->second.frame;
         if (age > a.max_pending_frames) a.max_pending_frames = age;
-        if (age >= kAsyncPendingFrames) { ++a.fallbacks; return false; }
+        if (age >= kAsyncPendingFrames) {
+            ++a.fallbacks;
+            diag(Diag::PipelineFallback, "reason=pending frames=%llu vs=%s", (unsigned long long)age, key.shader[0] ? key.shader[0]->name : "-");
+            return false;
+        }
         ++a.skipped;
         return true;
     }
@@ -738,6 +762,7 @@ bool async_defer(const GraphicsKey& key, const PipelineLayout* layout, const Inp
         Shader* h = async_hold(key.shader[i]);
         if (!h) {
             for (Shader* held : job.hold) if (held) release(held);
+            diag(Diag::PipelineFallback, "reason=variant_owner stage=%d", i);
             ++a.fallbacks;
             return false;
         }
@@ -819,8 +844,7 @@ bool trace_recipes() {
     return enabled;
 }
 
-void warm_thread() {
-    setpriority(PRIO_PROCESS, 0, 0);
+void warm_jobs(bool policy, bool play) {
     warming = true;
     Warm& w = warm();
     using Clock = std::chrono::steady_clock;
@@ -841,6 +865,7 @@ void warm_thread() {
                 else w.wake.wait(lock);
                 continue;
             }
+            if (policy && bool(host->in_gameplay()) != play) return;
             index = w.queue.front();
             w.queue.pop_front();
             auto& rec = w.records[index];
@@ -889,6 +914,24 @@ void warm_thread() {
         }
         /* Final release may call warm_shader_destroyed; never hold w.m here. */
         for (Shader* base : bases) if (base) release(base);
+    }
+}
+
+void warm_thread() {
+    static const bool policy = property("debug.prey.rdvk_warmplay") == "1";
+    constexpr int play_nice = 10;
+    setpriority(PRIO_PROCESS, 0, 0);
+    log("RDVK_WARM play_policy=%s cpus=0x%llx nice=%d", policy ? "on" : "off",
+        (unsigned long long)(policy ? host->warm_little(0) : 0), policy ? play_nice : 0);
+    for (;;) {
+        warm_jobs(policy, false);
+        /* An app may lack permission to raise its priority again. Keep the
+         * normal worker asleep while its lower-priority child handles play. */
+        std::thread([] {
+            if (setpriority(PRIO_PROCESS, 0, play_nice) != 0) log("RDVK_WARM setpriority failed");
+            host->warm_little(1);
+            warm_jobs(true, true);
+        }).join();
     }
 }
 

@@ -15,6 +15,7 @@ import struct
 import sys
 import time
 from pathlib import Path
+from prey_resolution_patch import patch_body
 
 ROOT = Path(__file__).resolve().parents[1]
 PCRECOMP = ROOT / "third_party" / "pcrecomp" / "tools" / "lift"
@@ -594,6 +595,8 @@ def lift(dll: Path, outdir: Path, split: int) -> None:
         if size <= 0:
             continue
         body = bodies.get(va) or lift_one(va)
+        # W124: reproduce the canonical resolution hand patch before localflags.
+        body = patch_body(body)
         if va == 0x1814C7480:
             # Port compatibility: this audio lookup can return NULL on save restore.
             # Keep the original epilogue (including the saved nonvolatile rdi).

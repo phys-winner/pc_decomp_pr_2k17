@@ -727,7 +727,7 @@ static void bink_fft_test(CPU *c) {
                 bink_test_out[0], bink_test_out[1], bink_test_out[2], bink_test_out[3], bink_test_out[4], bink_test_out[5],
                 bink_test_out[6], bink_test_out[7]);
         char path[512];
-        const char *files = getenv("PREY_FILES_DIR");
+        const char *files = getenv("PREY_PORT_DIR");
         snprintf(path, sizeof path, "%s/binkfft-%x-%u.bin", files ? files : ".", tables[t], n);
         FILE *f = fopen(path, "wb");
         if (f) { fwrite(bink_test_out, 4, n, f); fclose(f); }

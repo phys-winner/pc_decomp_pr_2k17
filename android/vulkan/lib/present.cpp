@@ -156,7 +156,7 @@ bool create_swapchain(SwapChainObject* s) {
         VkAndroidSurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
         info.window = static_cast<ANativeWindow*>(s->window);
         VkResult r = vk.vkCreateAndroidSurfaceKHR(gpu.instance, &info, nullptr, &s->surface);
-        if (r != VK_SUCCESS) { log("RDVK_SURFACE_FAILED %s", vk_result(r)); return false; }
+        if (r != VK_SUCCESS) { diag_failure(Diag::VkError,"vkCreateAndroidSurfaceKHR",int(r)); log("RDVK_SURFACE_FAILED %s", vk_result(r)); return false; }
         VkBool32 supported = VK_FALSE;
         vk.vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, s->surface, &supported);
         if (!supported) { log("RDVK_SURFACE_UNSUPPORTED"); return false; }
@@ -210,7 +210,7 @@ bool create_swapchain(SwapChainObject* s) {
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkResult r = vk.vkCreateSwapchainKHR(gpu.device, &info, nullptr, &swapchain);
     if (s->swapchain) { vk.vkDestroySwapchainKHR(gpu.device, s->swapchain, nullptr); s->swapchain = VK_NULL_HANDLE; }
-    if (r != VK_SUCCESS) { log("RDVK_SWAPCHAIN_FAILED %s %ux%u", vk_result(r), s->out_width, s->out_height); return false; }
+    if (r != VK_SUCCESS) { diag_failure(Diag::VkError,"vkCreateSwapchainKHR",int(r)); log("RDVK_SWAPCHAIN_FAILED %s %ux%u", vk_result(r), s->out_width, s->out_height); return false; }
     if (mode != s->active_mode) {
         log("RDVK_PRESENT_MODE interval=%u mode=%s (%d)", s->sync_interval,
             mode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX" : mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE" : "FIFO", int(mode));
@@ -347,6 +347,7 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
     if (s) s->sync_interval = interval;
     frame_limit();
     geometry::present();
+    if (frames % 120 == 0) { diag_poll(); diag_level(frames % 600 == 0); }
     com_census_frame();
     if (host->frame_pace) host->frame_pace();
     end_pass(PE_PRESENT);
@@ -376,6 +377,7 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
         uint32_t index = 0;
         uint64_t acquire_start = now_ns();
         VkResult result = vk.vkAcquireNextImageKHR(gpu.device, s->swapchain, 2000000000ull, acquire, VK_NULL_HANDLE, &index);
+        if (result < VK_SUCCESS) diag_failure(Diag::VkError, "vkAcquireNextImageKHR", int(result));
         gpu.sync.acquire_ns += now_ns() - acquire_start;
         /* A lost surface is rebuilt with a new VkSurfaceKHR on the next frame (T04 a/b). */
         if (result == VK_ERROR_SURFACE_LOST_KHR || result == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -477,6 +479,7 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
                 pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &rendered;
                 pi.swapchainCount = 1; pi.pSwapchains = &swapchain; pi.pImageIndices = &index;
                 VkResult result = vk.vkQueuePresentKHR(gpu.queue, &pi);
+                if (result < VK_SUCCESS) diag_failure(Diag::VkError, "vkQueuePresentKHR", int(result));
                 if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR) s->recreate = true;
                 if (result == VK_ERROR_DEVICE_LOST) renderer_failure(true, "vkQueuePresentKHR: VK_ERROR_DEVICE_LOST (%d)", int(result));
                 if (frostpunk_frame_profile_present && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR))
@@ -530,6 +533,9 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
                            double(held_settled_) / 600.0);
         held_folded_ = held_settled_ = 0;
         log("%s", line);
+        log("RDVK_DRAW_STATS draws=%llu key_rebuilt=%llu descriptor_writes_skipped=%llu",
+            (unsigned long long)prepared_draws_, (unsigned long long)keys_rebuilt_, (unsigned long long)descriptor_writes_skipped_);
+        prepared_draws_ = keys_rebuilt_ = descriptor_writes_skipped_ = 0;
         if (gpu.caps.dyncb) log_dyncb();
         {
             gpu.timing_report(600);
@@ -537,11 +543,16 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
             Gpu::SyncStats& y = gpu.sync;
             const double f = 600.0 * 1e6;
             log("RDVK_SYNC marker=%d submits=%.1f submit_ms=%.2f present_ms=%.2f acquire_ms=%.2f slot_waits=%.2f slot_ms=%.2f "
-                "fence_waits=%.2f fence_ms=%.2f status=%.1f status_ms=%.2f map_waits=%.2f map_ms=%.2f map_busy=%.2f",
+                "fence_waits=%.2f fence_ms=%.2f status=%.1f status_ms=%.2f map_waits=%.2f map_ms=%.2f map_busy=%.2f "
+                "stage_skip=%llu dynamic_keep=%llu busy_update=%llu replay=%llu compact_open=%llu copy_dep=%llu "
+                "upload_dep=%llu retire_checks=%llu retire_ready=%llu",
                 gpu.has_marker() ? 1 : 0, double(y.submits) / 600.0, double(y.submit_ns) / f, double(y.present_ns) / f,
                 double(y.acquire_ns) / f, double(y.slot_waits) / 600.0, double(y.slot_wait_ns) / f, double(y.fence_waits) / 600.0,
                 double(y.fence_wait_ns) / f, double(y.status_calls) / 600.0, double(y.status_ns) / f, double(y.map_waits) / 600.0,
-                double(y.map_wait_ns) / f, double(y.map_busy) / 600.0);
+                double(y.map_wait_ns) / f, double(y.map_busy) / 600.0,
+                (unsigned long long)y.stage_skip, (unsigned long long)y.dynamic_keep, (unsigned long long)y.busy_update,
+                (unsigned long long)y.replay, (unsigned long long)y.compact_open, (unsigned long long)y.copy_dep,
+                (unsigned long long)y.upload_dep, (unsigned long long)y.retire_checks, (unsigned long long)y.retire_ready);
             y = Gpu::SyncStats{};
         }
         if (query_stats[0] || query_stats[2])

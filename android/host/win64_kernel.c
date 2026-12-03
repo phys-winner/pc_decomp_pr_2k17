@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include "prey_playtest.h"
 #include "win64_kernel.h"
+void prey_diag_level_pak(const char *path);
 void prey_note_opened_file(int fd, const char *relative);
 void prey_note_file_bytes(const char *relative, const void *data, size_t bytes);
 #include "zip_files.h"
@@ -80,6 +81,7 @@ static pthread_mutex_t kernel_mutex=PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t kernel_once=PTHREAD_ONCE_INIT;
 static pthread_condattr_t wait_clock;
 static const char *game_root="/sdcard/Frostpunk/game";
+static const char *diagnostics_root;
 static const char *profile_root="/sdcard/Frostpunk/profile";
 extern int frostpunk_switch_ui(void) __attribute__((weak));
 static int kernel_started,roots_configured;
@@ -320,6 +322,7 @@ static object *new_object(int type,const char *name) {
     if(type==OBJ_FILE && name){
         const char *ext=strrchr(name,'.');
         o->u.file.pak=ext && !strcasecmp(ext,".pak");
+        if (o->u.file.pak) prey_diag_level_pak(name);
     }
     if(name && !(o->name=strdup(name))) {free(o);return NULL;}
     o->type=type; o->next=objects; objects=o; return o;
@@ -616,7 +619,7 @@ uint64_t win64_kernel_thread_duplicate(void *token,uint32_t access,int inherit) 
 
 /* All host paths are relative to one of these opened directories. The final
  * component and every parent are opened without following symlinks. */
-typedef struct {int profile;char relative[PATH_MAX];} path_info;
+typedef struct {int profile,diagnostic;char relative[PATH_MAX];} path_info;
 static int prefix(const char *text,const char *start,int insensitive) {
     size_t n=strlen(start);return (insensitive?!strncasecmp(text,start,n):!strncmp(text,start,n)) && (!text[n]||text[n]=='/');
 }
@@ -631,7 +634,7 @@ int win64_kernel_configure_roots(const char *game,const char *profile) {
     }
     pthread_mutex_lock(&kernel_mutex);
     int accepted=!kernel_started&&!roots_configured;
-    if(accepted){game_root=game_path;profile_root=profile_path;roots_configured=1;}
+    if(accepted){game_root=game_path;profile_root=profile_path;diagnostics_root=getenv("PREY_PORT_DIR");roots_configured=1;}
     pthread_mutex_unlock(&kernel_mutex);
     if(!accepted){free(game_path);free(profile_path);}return accepted;
 }
@@ -641,6 +644,7 @@ static int translate_path(const char *input,path_info *out,int writing) {
     char normalized[PATH_MAX];for(size_t i=0;i<=length;++i)normalized[i]=input[i]=='\\'?'/':input[i];
     const char *p=normalized;if(!strncmp(p,"//?/",4))p+=4;
     out->profile=0;
+    out->diagnostic=0;
     /* Exact C: names this guest's fixed C-drive current directory. Other
      * drive-relative names and the drive root remain outside this namespace. */
     if(length==2&&(p[0]=='C'||p[0]=='c')&&p[1]==':')p+=2;
@@ -674,6 +678,15 @@ static int translate_path(const char *input,path_info *out,int writing) {
     out->relative[used]=0;
     if(!out->profile && (prefix(out->relative,"user",1)||!strcasecmp(out->relative,"Game.log"))
        && fp_data_root_matches(game_root))out->profile=1;
+    if (diagnostics_root) {
+        const char *rel = out->relative;
+        if (!strcasecmp(rel, "Saved Games/Arkane Studios/Prey/Game.log")) {
+            strcpy(out->relative, "profile-Game.log");
+            out->diagnostic = 1;
+        } else if (!strcasecmp(rel, "Game.log") || prefix(rel, "LogBackups", 1) ||
+                   !strcasecmp(rel, "prey-append.log")) out->diagnostic = 1;
+        if (out->diagnostic) out->profile = 1;
+    }
     if(writing && !out->profile){win64_set_error(ERROR_ACCESS_DENIED);return 0;}
     if(!out->profile&&frostpunk_switch_ui&&frostpunk_switch_ui()&&!strcasecmp(out->relative,"templates.idx"))
         strcpy(out->relative,"templates-switch.idx");
@@ -735,7 +748,7 @@ static int resolve_component(int directory,const char *wanted,char actual[NAME_M
     return found;
 }
 static int path_parent(const path_info *path,char basename[NAME_MAX+1]) {
-    int fd=open(path->profile?profile_root:game_root,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    int fd=open(path->diagnostic ? diagnostics_root : path->profile ? profile_root : game_root,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
     if(fd<0){win64_set_error(errno==ENOENT?ERROR_PATH_NOT_FOUND:posix_error(errno));return -1;}
     char relative[PATH_MAX];strcpy(relative,path->relative);char *part=relative;
     if(!*part){strcpy(basename,".");return fd;}

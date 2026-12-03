@@ -45,7 +45,7 @@ final class SystemInfo {
         this.height = height;
         this.renderPercent = renderPercent;
         this.refresh = refresh;
-        this.probe = FpsCounter.properties(read(new File(context.getFilesDir(), "launcher/probe.txt")));
+        this.probe = FpsCounter.properties(read(com.prey.staticrecomp.launcher.PreyStorage.probe(context)));
         String model = Build.VERSION.SDK_INT >= 31 ? (Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL).trim() : Build.HARDWARE;
         this.soc = model + " · " + cpuCount() + " cores";
     }

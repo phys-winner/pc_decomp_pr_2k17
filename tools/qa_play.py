@@ -68,6 +68,8 @@ Tablet QA on the Lenovo TB373FU, Campaign0/manual1:
 The neuromod options grant currency or request unlimited currency. They do
 not unlock every ability. The retail help for p_fly_mode takes 0 or 1.
 """
+from port_storage import port_command, read_port_file
+
 import argparse
 import base64
 import io
@@ -153,7 +155,7 @@ def private_read(path):
 
 
 def native_log():
-    return private_read('files/native-qa.log').decode(errors='replace')
+    return read_port_file(adb, PACKAGE, 'native-qa.log').decode(errors='replace')
 
 
 def screen():
@@ -217,7 +219,7 @@ def start(props=()):
     shell('setprop debug.prey.fslog 1')
     for k, v in props:
         shell(f'setprop {k} {shlex.quote(v)}')
-    adb('shell', f'run-as {PACKAGE} rm -f files/rdvk-guard.txt')
+    port_command(adb, PACKAGE, ['rm', '-f'], 'rdvk-guard.txt')
     adb('logcat', '-c')
     shell('input keyevent KEYCODE_WAKEUP')
     shell(f'am start -n {ACTIVITY}')

@@ -14,6 +14,7 @@
 #include "pipeline.h"
 #include "rdvk.h"
 #include "stability.h"
+#include "ssdo_specialize.h"
 
 namespace rdvk {
 namespace {
@@ -145,17 +146,17 @@ static uint32_t build_shader(Kind kind, const uint8_t* bytecode, size_t size, ui
                 compiled.bindings.push_back(Compiled::Binding{uint32_t(b.descriptorType), b.resourceBinding, uint32_t(b.viewType)});
             if (ci.uniformSize) compiled.uniform.assign(ci.uniformData, ci.uniformData + ci.uniformSize);
         } catch (const dxvk::DxvkError& e) {
-            log("RDVK_SHADER_FAILED %s %s", s->name, e.message().c_str());
+            diag(Diag::Shader, "RDVK_SHADER_FAILED %s %s", s->name, e.message().c_str());
             delete s;
             return d3d::HR_E_INVALIDARG;
         }
         s->translation = std::move(mod);
 #else
-        log("RDVK_SHADER_MISSING key=%016llx stage=%s size=%zu", (unsigned long long)s->hash, kind_name(kind), size);
+        diag(Diag::Shader, "RDVK_SHADER_MISSING key=%016llx stage=%s size=%zu", (unsigned long long)s->hash, kind_name(kind), size);
         char path[512];
-        snprintf(path, sizeof(path), "%s/rdvk-missing", host->files_dir);
+        snprintf(path, sizeof(path), "%s/rdvk-missing", diagnostics_dir());
         mkdir(path, 0700);
-        snprintf(path, sizeof(path), "%s/rdvk-missing/%016llx.dxbc", host->files_dir, (unsigned long long)s->hash);
+        snprintf(path, sizeof(path), "%s/rdvk-missing/%016llx.dxbc", diagnostics_dir(), (unsigned long long)s->hash);
         if (FILE* f = fopen(path, "wb")) { fwrite(bytecode, 1, size, f); fclose(f); }
         delete s;
         return d3d::HR_E_INVALIDARG;
@@ -173,6 +174,11 @@ static void init_module(Shader* s) {
     s->output_mask = compiled.output_mask;
     s->patch_vertices = compiled.patch_vertices;
     s->uniform_data = compiled.uniform;
+    if (ssdo::shader(s->hash)) {
+        if (!ssdo::specialize(compiled.spirv, s->override_words))
+            stop("RDVK_SSDO_SPECIALIZE_FAILED shader=%s", s->name);
+        log("RDVK_SSDO_SPECIALIZE shader=%s spec_ids=4000,4001,4002", s->name);
+    }
     if (s->stage == VK_SHADER_STAGE_COMPUTE_BIT && s->hash == 0x2288b5fdd3cc0304ull) {
         const bool enabled = property("debug.prey.tilefix") != "0";
         const bool applied = enabled && fix_tile_light_count(compiled.spirv, s->override_words);
@@ -201,11 +207,11 @@ static void init_module(Shader* s) {
             static const bool dump = property("debug.prey.rdvk_dumpall") == "1";
             if (dump && !s->bytecode.empty()) {
                 char path[512];
-                snprintf(path, sizeof(path), "%s/rdvk-shaders", host->files_dir);
+                snprintf(path, sizeof(path), "%s/rdvk-shaders", diagnostics_dir());
                 mkdir(path, 0700);
-                snprintf(path, sizeof(path), "%s/rdvk-shaders/%s.spv", host->files_dir, s->name);
+                snprintf(path, sizeof(path), "%s/rdvk-shaders/%s.spv", diagnostics_dir(), s->name);
                 if (FILE* f = fopen(path, "wb")) { fwrite(s->spirv().data(), 4, s->spirv().size(), f); fclose(f); }
-                snprintf(path, sizeof(path), "%s/rdvk-shaders/%s.dxbc", host->files_dir, s->name);
+                snprintf(path, sizeof(path), "%s/rdvk-shaders/%s.dxbc", diagnostics_dir(), s->name);
                 if (FILE* f = fopen(path, "wb")) { fwrite(s->bytecode.data(), 1, s->bytecode.size(), f); fclose(f); }
             }
         }

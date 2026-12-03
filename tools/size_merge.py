@@ -33,7 +33,7 @@ def select(names):
     for name in names:
         tree = ROOT.parent / ("prey_size_" + name)
         for unit in (tree / "SET.txt").read_text().splitlines():
-            if not re.fullmatch(r"[0-9]{4}", unit) or unit in {"0250", "0291", "0292", "0295"}:
+            if not re.fullmatch(r"[0-9]{4}", unit) or unit in {"0250", "0282", "0285", "0291", "0292", "0295"}:
                 raise ValueError(f"invalid or protected unit {unit!r}")
             stem = "recomp_funcs_" + unit
             if stem in selected:

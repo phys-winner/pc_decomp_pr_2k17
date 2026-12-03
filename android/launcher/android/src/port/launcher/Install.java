@@ -164,7 +164,8 @@ final class Install {
         File target = spec.resolve(context, dualLayout && !Storage.allFiles(context) ? part.fallbackFolder : part.folder);
         if (part.fixed || !target.exists() || present(part, target)) return target;
         String[] contents = dualLayout ? target.list() : null;
-        if (contents != null && contents.length == 0) return target;
+        if (contents != null && (contents.length == 0 ||
+                (contents.length == 1 && contents[0].equals("userdata") && managedUserdata(target)))) return target;
         return target(target.getParentFile(), target.getName());
     }
 
@@ -174,7 +175,7 @@ final class Install {
     }
 
     static File archiveIndex(Context context, Spec.Distribution d, Spec.Part p) {
-        return new File(State.folder(context), "mount-" + d.id + "-" + p.id + ".zmi");
+        return new File(State.privateFolder(context), "mount-" + d.id + "-" + p.id + ".zmi");
     }
 
     static android.os.ParcelFileDescriptor openArchive(Context context, String source) throws IOException {
@@ -515,9 +516,27 @@ final class Install {
         return target;
     }
 
+    private static boolean managedUserdata(File root) {
+        return new File(root, "userdata/.storage-v1").isFile();
+    }
+
+    /** The replacement must carry the player's port settings even if an import is interrupted. */
+    private static void stageUserdata(File source, File destination) throws IOException {
+        if (isLink(source) || isLink(destination)) throw new IOException("Unexpected link in userdata: " + source);
+        if (source.isDirectory()) {
+            if (!destination.isDirectory() && !destination.mkdirs()) throw new IOException("Cannot create " + destination);
+            File[] files = source.listFiles();
+            if (files == null) throw new IOException("Cannot list " + source);
+            for (File file : files) stageUserdata(file, new File(destination, file.getName()));
+        } else {
+            java.nio.file.Files.copy(source.toPath(), destination.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
     /** Swaps a finished "<target>.part" in: the old target moves aside first and goes last. */
     static void commit(File staged, File target) throws IOException {
         File old = new File(target.getPath() + OLD);
+        if (managedUserdata(target)) stageUserdata(new File(target, "userdata"), new File(staged, "userdata"));
         if (old.exists()) delete(old);
         boolean had = target.exists();
         if (had && !target.renameTo(old)) throw new Failure(Failure.READ_ONLY, target.getPath());

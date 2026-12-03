@@ -884,18 +884,18 @@ static int pad_event(AInputEvent *native) {
 }
 
 /* Render scale (launcher option render_scale -> PORT_OPTION_RENDER_SCALE, or debug.prey.renderscale;
- * percent, 25..100).  The game is told that the window and the display are that fraction of the
+ * percent, 20..100).  The game is told that the window and the display are that fraction of the
  * screen (prey_render_scaled() in every host query of the window size), so it creates a smaller
  * back buffer and smaller render targets; DXVK scales the back buffer onto the screen-sized swap
  * chain at present.  The window's own buffer geometry cannot carry the scale: the Vulkan WSI sizes
  * the buffers from the swap chain extent, and ANativeWindow_getWidth keeps the screen size (c1-160).
- * Touch and mouse coordinates arrive in screen pixels and are converted to the scaled window here
- * (the app thread both applies the scale and reads the input). */
+ * Absolute input stays in screen pixels; win64_window maps it to the actual GetClientRect size. */
 static int render_scale_percent = -1, resolution_height;
 int prey_resolution_height(void) { return resolution_height; }
-static float render_scale_x = 1.0f, render_scale_y = 1.0f;
 static int default_render_percent(int64_t panel_pixels) {
-    (void)panel_pixels; /* Auto is 50% on Adreno, Mali, PowerVR and every panel size. */
+    (void)panel_pixels; /* Auto is 50% on every device, or 20% with potato graphics. */
+    const char *potato = getenv("PORT_OPTION_POTATO_GRAPHICS");
+    if (potato && !strcmp(potato, "1")) return 20;
     return PREY_DEFAULT_RENDER_SCALE;
 }
 JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeDefaultGraphicsSpec(JNIEnv *env, jclass cls) {
@@ -919,9 +919,9 @@ int prey_render_percent(void) {
     const char *option = getenv("PORT_OPTION_RENDER_SCALE");
     int percent = option ? atoi(option) : 0;
     char value[PROP_VALUE_MAX] = {0};
-    if (__system_property_get("debug.prey.renderscale", value) > 0 && atoi(value) >= 25 && atoi(value) <= 100)
+    if (__system_property_get("debug.prey.renderscale", value) > 0 && atoi(value) >= 20 && atoi(value) <= 100)
         percent = atoi(value);
-    if (percent < 25 || percent > 100) {
+    if (percent < 20 || percent > 100) {
         int w, h;
         prey_screen_size(&w, &h);
         percent = default_render_percent((int64_t)w * h);
@@ -944,15 +944,23 @@ int prey_screen_size(int *width, int *height) {
     if (height) *height = h;
     return w > 0 && h > 0;
 }
-static int render_scaled(int value) {
+static int render_scaled_requested(int value) {
     int percent = prey_render_percent();
     int physical = __atomic_load_n(&physical_height, __ATOMIC_ACQUIRE);
     int target = resolution_height;
     if (physical > 0 && target && value > 0) {
         int64_t denominator = (int64_t)physical * 100;
-        return (int)(((int64_t)value * target * percent + denominator / 2) / denominator) & ~1;
+        int scaled = (int)(((int64_t)value * target * percent + denominator / 2) / denominator) & ~1;
+        return scaled < 2 ? 2 : scaled;
     }
-    return percent >= 100 || value <= 0 ? value : ((value * percent + 50) / 100) & ~1;
+    if (percent >= 100 || value <= 0) return value;
+    int scaled = (int)(((int64_t)value * percent + 50) / 100) & ~1;
+    return scaled < 2 ? 2 : scaled;
+}
+static int render_scaled(int value) {
+    /* Engine render/client minima are patched to 128x72. Preserve requested
+     * even-aligned scaling (at least two pixels) and physical touch mapping. */
+    return render_scaled_requested(value);
 }
 int prey_render_scaled(int value) { return render_scaled(value); }
 void prey_render_scale_apply(ANativeWindow *window) {
@@ -966,11 +974,8 @@ void prey_render_scale_apply(ANativeWindow *window) {
     set_display_height(width < height ? width : height);
     int scaled_w = render_scaled(width), scaled_h = render_scaled(height);
     if (width <= 0 || height <= 0 || (scaled_w == width && scaled_h == height)) {
-        render_scale_x = render_scale_y = 1.0f;
         return;
     }
-    render_scale_x = (float)scaled_w / (float)width;
-    render_scale_y = (float)scaled_h / (float)height;
     static int logged;
     if (logged < 8) {
         ++logged;
@@ -1129,8 +1134,10 @@ static int32_t input(struct android_app *app, AInputEvent *native) {
                 .scroll_x = kind == AMOTION_EVENT_ACTION_SCROLL ? AMotionEvent_getAxisValue(native, AMOTION_EVENT_AXIS_HSCROLL, i) : 0,
                 .time_ns = (uint64_t)AMotionEvent_getEventTime(native),
                 .pointer_id = AMotionEvent_getPointerId(native, i),
-                .x = AMotionEvent_getX(native, i) * render_scale_x,
-                .y = AMotionEvent_getY(native, i) * render_scale_y
+                .width = __atomic_load_n(&screen_width, __ATOMIC_ACQUIRE),
+                .height = __atomic_load_n(&screen_height, __ATOMIC_ACQUIRE),
+                .x = AMotionEvent_getX(native, i),
+                .y = AMotionEvent_getY(native, i)
             });
         }
         return 1;
@@ -1215,7 +1222,8 @@ void android_main(struct android_app *app) {
     pthread_cond_init(&c->changed, &attr);
     pthread_condattr_destroy(&attr);
     snprintf(c->private_path, sizeof c->private_path, "%s", app->activity->internalDataPath ? app->activity->internalDataPath : "/data/local/tmp");
-    /* The native Vulkan library keeps its pipeline cache and crash guard there. */
+    /* Keep caches private. PreyStorage publishes the diagnostics path before native startup. */
+    if (!getenv("PREY_PORT_DIR")) setenv("PREY_PORT_DIR", c->private_path, 1);
     setenv("PREY_FILES_DIR", c->private_path, 1);
     {
         /* Turnip's (Mesa's) on-disk shader cache: without HOME/XDG_CACHE_HOME it is off in an app,
@@ -1289,7 +1297,7 @@ void android_main(struct android_app *app) {
     rumble_app = app;
     prepare_dirs(c);
     enable_force_feedback(c);
-    snprintf(log, sizeof log, "%s/%s", c->private_path, qa_profile ? "native-qa.log" : "native.log");
+    snprintf(log, sizeof log, "%s/%s", getenv("PREY_PORT_DIR"), qa_profile ? "native-qa.log" : "native.log");
     /* A relaunch after a native stop must not discard the only fault record. */
     char previous[sizeof log + sizeof ".previous"];
     snprintf(previous, sizeof previous, "%s.previous", log);
@@ -1303,6 +1311,7 @@ void android_main(struct android_app *app) {
         setvbuf(stderr, NULL, _IOLBF, 0);
         setvbuf(stdout, NULL, _IOLBF, 0);
     }
+    fprintf(stderr, "PREY_PORT_DIR %s\n", getenv("PREY_PORT_DIR"));
     fprintf(stderr, "PREY_GAME_ROOT %s\n", c->game);
     c->api = (FrostpunkAndroidHost){
         .abi_version = 1,
