@@ -1275,7 +1275,14 @@ void android_main(struct android_app *app) {
     int qa_profile = use_qa_profile();
     /* qa_saves.py compares the original English menu and tutorial screenshots. */
     if (qa_profile) setenv("PORT_OPTION_GAME_LANGUAGE", "english", 1);
-    snprintf(c->profile, sizeof c->profile, "%s/%s", c->private_path, qa_profile ? "profile-qa" : "profile");
+    /* Java resolves migration/fallback and QA before NativeActivity starts. All consumers
+     * (host roots, bindings and attributes.xml) share this exact profile path. */
+    const char *profile = getenv("PREY_PROFILE_DIR");
+    if (!profile || profile[0] != '/' || strlen(profile) >= sizeof c->profile) {
+        __android_log_print(ANDROID_LOG_ERROR, "PreyPort", "Missing or invalid PREY_PROFILE_DIR");
+        return;
+    }
+    snprintf(c->profile, sizeof c->profile, "%s", profile);
     {
         /* The launcher's game folder (port.json part "game"), else the folder the port always used. */
         const char *part = getenv("PORT_PART_GAME");
@@ -1312,6 +1319,8 @@ void android_main(struct android_app *app) {
         setvbuf(stdout, NULL, _IOLBF, 0);
     }
     fprintf(stderr, "PREY_PORT_DIR %s\n", getenv("PREY_PORT_DIR"));
+    const char *storage_status = getenv("PREY_STORAGE_STATUS");
+    if (storage_status) fprintf(stderr, "%s\n", storage_status);
     fprintf(stderr, "PREY_GAME_ROOT %s\n", c->game);
     c->api = (FrostpunkAndroidHost){
         .abi_version = 1,

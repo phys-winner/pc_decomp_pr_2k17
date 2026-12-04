@@ -15,6 +15,7 @@
     "logTag": "PreyPort",
     "storage": "Prey_2017",
     "allFilesAccess": true,
+    "allFilesAccessRequired": true,
     "autoLaunch": false,
     "languages": [
       "en",

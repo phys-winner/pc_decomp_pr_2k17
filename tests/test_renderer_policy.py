@@ -22,7 +22,8 @@ def check_java(work):
         "Storage.java": f"package {package}; class Storage {{ static boolean allFiles(android.content.Context c){{return true;}} static void requestAllFiles(android.app.Activity a,int code){{}} }}",
         "State.java": f'package {package}; class State {{ static final String CHOICES="choices"; static String get(android.content.Context c,String file,String key,String fallback){{return fallback;}} static void put(android.content.Context c,String file,String key,String value){{}} }}',
 
-        "PortHooks.java": f"package {package}; interface PortHooks {{ void addLauncherActions(android.app.Activity activity, android.widget.LinearLayout parent); String rendererProblem(android.content.Context c,String mode,String gpu,String driver); }}",
+        "PortHooks.java": f"package {package}; interface PortHooks {{ void migrate(android.content.Context c); void addLauncherActions(android.app.Activity activity, android.widget.LinearLayout parent); String rendererProblem(android.content.Context c,String mode,String gpu,String driver); }}",
+        "PreyStorage.java": f"package {package}; class PreyStorage {{ static void migrateWithProgress(android.content.Context c){{}} }}",
         "Launch.java": f'package {package}; class Launch {{ static String language(android.content.Context c) {{return "en";}} }}',
         "Probe.java": f'package {package}; class Probe {{ static java.util.Map<String,String> report(android.content.Context c) {{return java.util.Collections.singletonMap("stock.device","Adreno 735");}} }}',
         "PolicyCheck.java": f'''package {package};

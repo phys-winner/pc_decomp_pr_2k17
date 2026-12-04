@@ -37,7 +37,7 @@ final class TouchInput {
     /** Every looking contact turns the camera by its own movement: a held button never blocks another finger. */
     private final boolean[] looks = new boolean[10];
     private int movement = -1;
-    private int latched;
+    private int latched, pulsed;
     private float anchorX, anchorY, moveX, moveY;
     private float radius = 60, gain = 1, altGain = 1, density = 1, padDead = 1;
     private boolean invertY, acceleration = true, pad, stickSprint, autoSprinting;
@@ -192,19 +192,20 @@ final class TouchInput {
         }
     }
 
-    /** A press and release of an action no contact holds. */
-    void pulse(int action) {
-        int base = held();
-        if ((base & action) != 0) return;
-        sink.submit(moveX, moveY, 0, 0, base | action);
+    /** Begin a pulsed action; the view releases it after enough game frames have sampled it. */
+    boolean pulse(int action) {
+        if ((held() & action) != 0) return false;
+        pulsed |= action;
         send(0, 0);
+        return true;
     }
+    void releasePulse(int action) { pulsed &= ~action; send(0, 0); }
 
     void toggle(int action) { latched ^= action; send(0, 0); }
     boolean latched(int action) { return (latched & action) != 0; }
 
     int held() {
-        int mask = latched | (autoSprinting ? SPRINT : 0);
+        int mask = latched | pulsed | (autoSprinting ? SPRINT : 0);
         for (int i = 0; i < ids.length; ++i) if (ids[i] >= 0) mask |= actions[i];
         return mask;
     }
@@ -230,7 +231,7 @@ final class TouchInput {
     private void clear() {
         for (int i = 0; i < ids.length; ++i) { ids[i] = -1; actions[i] = roles[i] = 0; looks[i] = false; }
         endMovement();
-        latched = 0;
+        latched = pulsed = 0;
     }
     void cancel() { clear(); sink.reset(); }
 }

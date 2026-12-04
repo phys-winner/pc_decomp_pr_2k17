@@ -626,9 +626,13 @@ static int prefix(const char *text,const char *start,int insensitive) {
 int win64_kernel_configure_roots(const char *game,const char *profile) {
     if(!game||!profile||game[0]!='/'||profile[0]!='/')return 0;
     char *game_path=realpath(game,NULL),*profile_path=realpath(profile,NULL);
+    /* Public userdata/profile intentionally sits beneath a shared-root installation.
+     * Only the profile explicitly selected by Java may use this nested layout. */
+    const char *selected_profile=getenv("PREY_PROFILE_DIR");
+    int selected=selected_profile&&!strcmp(profile,selected_profile);
     struct stat gs,ps;
     if(!game_path||!profile_path||strlen(game_path)<=1||strlen(profile_path)<=1||
-       prefix(game_path,profile_path,0)||prefix(profile_path,game_path,0)||
+       prefix(game_path,profile_path,0)||(prefix(profile_path,game_path,0)&&!selected)||
        stat(game_path,&gs)||stat(profile_path,&ps)||!S_ISDIR(gs.st_mode)||!S_ISDIR(ps.st_mode)) {
         free(game_path);free(profile_path);return 0;
     }
@@ -657,8 +661,8 @@ static int translate_path(const char *input,path_info *out,int writing) {
     else if(prefix(p,guest_profile,1)){p+=strlen(guest_profile);out->profile=1;}
     else if(prefix(p,guest_profile_root,1)){p+=strlen(guest_profile_root);out->profile=1;}
     else if(prefix(p,guest_documents,1)){p+=strlen(guest_documents);out->profile=1;}
-    else if(prefix(p,game_root,0))p+=strlen(game_root);
     else if(prefix(p,profile_root,0)){p+=strlen(profile_root);out->profile=1;}
+    else if(prefix(p,game_root,0))p+=strlen(game_root);
     else if(*p=='/' || strchr(p,':')){win64_set_error(ERROR_PATH_NOT_FOUND);return 0;}
     while(*p=='/')++p;
     size_t used=0,depth=0,starts[PATH_MAX/2];
@@ -814,6 +818,51 @@ static int skip_intro_video(const char *relative) {
     }
     return 0;
 }
+/* Protected by kernel_mutex, like the file and find handle tables. Paths are
+ * resolved through anchored descriptors, so guest aliases share one entry. */
+typedef struct readonly_entry {char path[PATH_MAX];struct readonly_entry *next;} readonly_entry;
+static readonly_entry *readonly_overlay;
+static int readonly_logged;
+static int host_path_at(int fd,const char *name,char out[PATH_MAX]) {
+    char link[64];snprintf(link,sizeof(link),"/proc/self/fd/%d",fd);
+    ssize_t n=readlink(link,out,PATH_MAX-1);if(n<0)return 0;out[n]=0;
+    if(name && strcmp(name,".")) {
+        size_t len=strlen(name);if((size_t)n+1+len>=PATH_MAX)return 0;
+        out[n++]='/';memcpy(out+n,name,len+1);
+    }
+    return 1;
+}
+static int readonly_at(int fd,const char *name) {
+    if(!readonly_overlay)return 0;
+    char path[PATH_MAX];if(!host_path_at(fd,name,path))return 0;
+    for(readonly_entry *e=readonly_overlay;e;e=e->next)if(!strcmp(e->path,path))return 1;
+    return 0;
+}
+static int readonly_set(int fd,const char *name,int enabled) {
+    char path[PATH_MAX];if(!host_path_at(fd,name,path))return 0;
+    readonly_entry **slot=&readonly_overlay;
+    while(*slot&&strcmp((*slot)->path,path))slot=&(*slot)->next;
+    if(!enabled){if(*slot){readonly_entry *e=*slot;*slot=e->next;free(e);}return 1;}
+    if(*slot)return 1;
+    readonly_entry *e=malloc(sizeof(*e));if(!e)return 0;
+    strcpy(e->path,path);e->next=readonly_overlay;readonly_overlay=e;
+    if(!readonly_logged){char *slash=strrchr(path,'/');if(slash)*slash=0;
+        fprintf(stderr,"PREY_ATTR_OVERLAY enabled path=%s\n",path);readonly_logged=1;}
+    return 1;
+}
+static int readonly_path(const path_info *path) {
+    if(!readonly_overlay)return 0;
+    char name[NAME_MAX+1];int fd=path_parent(path,name);if(fd<0)return 0;
+    int found=readonly_at(fd,name);close(fd);return found;
+}
+static void readonly_move(const char *from,const char *to) {
+    size_t n=strlen(from);
+    for(readonly_entry *e=readonly_overlay;e;e=e->next)
+        if(!strncmp(e->path,from,n)&&(e->path[n]==0||e->path[n]=='/')) {
+            char path[PATH_MAX];int size=snprintf(path,sizeof(path),"%s%s",to,e->path+n);
+            if(size>=0&&size<PATH_MAX)strcpy(e->path,path);
+        }
+}
 static uint64_t create_file(CPU *c,int wide,int regular_only) {
     uint32_t desired=(uint32_t)c->rdx,share=(uint32_t)c->r8,disposition=(uint32_t)win64_argument(c,4),flags=(uint32_t)win64_argument(c,5);
     int inherit;if(!security(c->r9,&inherit))return INVALID_HANDLE;
@@ -858,6 +907,7 @@ static uint64_t create_file(CPU *c,int wide,int regular_only) {
     if(disposition==4 && !path.profile && !existed){close(dir);return error_value(ERROR_ACCESS_DENIED,INVALID_HANDLE);}
     if(existed && S_ISLNK(old.st_mode)){close(dir);return error_value(ERROR_ACCESS_DENIED,INVALID_HANDLE);}
     if(regular_only&&existed&&!S_ISREG(old.st_mode)){close(dir);return error_value(ERROR_ACCESS_DENIED,INVALID_HANDLE);}
+    if(existed && writable && readonly_at(dir,name)){close(dir);return error_value(ERROR_ACCESS_DENIED,INVALID_HANDLE);}
     if(existed)for(object *o=objects;o;o=o->next)if(o->type==OBJ_FILE && o->u.file.dev==old.st_dev && o->u.file.ino==old.st_ino) {
         if((readable&&!(o->u.file.share&1))||(writable&&!(o->u.file.share&2))||(delete_access&&!(o->u.file.share&4))||
            (o->u.file.readable&&!(share&1))||(o->u.file.writable&&!(share&2))||(o->u.file.delete_access&&!(share&4))) {
@@ -973,8 +1023,8 @@ int win64_kernel_stream_open(uint64_t path,int wide,int writing,int append,int s
 void win64_kernel_stream_close(void *token) {
     if(!token)return;pthread_mutex_lock(&kernel_mutex);release_object(token);pthread_mutex_unlock(&kernel_mutex);
 }
-static uint32_t file_attributes(const struct stat *st) {
-    uint32_t a=S_ISDIR(st->st_mode)?0x10u:0;if(!(st->st_mode&S_IWUSR))a|=1;return a?a:0x80u;
+static uint32_t file_attributes(const struct stat *st,int overlay) {
+    uint32_t a=S_ISDIR(st->st_mode)?0x10u:0;if(overlay||!(st->st_mode&S_IWUSR))a|=1;return a?a:0x80u;
 }
 static uint64_t file_time(struct timespec t) {return UINT64_C(116444736000000000)+(uint64_t)t.tv_sec*10000000u+(uint64_t)t.tv_nsec/100;}
 static void put32(unsigned char *p,size_t off,uint32_t value){memcpy(p+off,&value,4);}
@@ -1005,10 +1055,10 @@ static int encode_find_name(unsigned char *out,const char *name,int wide) {
     }
     uint16_t zero=0;memcpy(out+used,&zero,2);return 1;
 }
-static int write_crt_find(uint64_t output,const char *name,const struct stat *st,int wide) {
+static int write_crt_find(uint64_t output,const char *name,const struct stat *st,int wide,int overlay) {
     /* __finddata64_t is 300 bytes; __wfinddata64_t is 560 (wchar_t name[260]). */
     unsigned char data[560];memset(data,0,sizeof(data));
-    uint32_t attrib=file_attributes(st);
+    uint32_t attrib=file_attributes(st,overlay);
     int64_t accessed=(int64_t)st->st_atime,written=(int64_t)st->st_mtime;
     int64_t bytes=S_ISDIR(st->st_mode)?0:(int64_t)st->st_size;
     memcpy(data+0,&attrib,4);memcpy(data+8,&written,8);memcpy(data+16,&accessed,8);memcpy(data+24,&written,8);memcpy(data+32,&bytes,8);
@@ -1063,8 +1113,9 @@ static int find_next(object *o,uint64_t output,int wide,int first,int crt) {
         }
         if(S_ISLNK(st.st_mode)){win64_set_error(ERROR_NOT_SUPPORTED);return 0;}
         if(o->u.find.directories&&!S_ISDIR(st.st_mode))continue;
-        if(crt){if(!write_crt_find(output,name,&st,wide))return 0;return 1;}
-        unsigned char data[592]={0};put32(data,0,file_attributes(&st));stat_times(data,4,&st);
+        int overlay=!archived&&readonly_at(dirfd(o->u.find.directory),name);
+        if(crt){if(!write_crt_find(output,name,&st,wide,overlay))return 0;return 1;}
+        unsigned char data[592]={0};put32(data,0,file_attributes(&st,overlay));stat_times(data,4,&st);
         uint64_t bytes=S_ISDIR(st.st_mode)?0:(uint64_t)st.st_size;
         put32(data,28,(uint32_t)(bytes>>32));put32(data,32,(uint32_t)bytes);
         if(!encode_find_name(data+44,name,wide))return 0;
@@ -1160,8 +1211,10 @@ static uint64_t move_file(uint64_t source,uint64_t destination,int wide) {
         if(!case_rename){close(old_parent);close(new_parent);return error_value(S_ISLNK(target.st_mode)?ERROR_ACCESS_DENIED:ERROR_ALREADY_EXISTS,0);}
         strcpy(new_name,literal);
     }
+    char old_host[PATH_MAX],new_host[PATH_MAX];
+    int overlay_paths=host_path_at(old_parent,old_name,old_host)&&host_path_at(new_parent,new_name,new_host);
     status=(int)syscall(SYS_renameat2,old_parent,old_name,new_parent,new_name,1u);saved=errno;
-    if (!status) ++directory_generation;
+    if (!status){++directory_generation;if(overlay_paths)readonly_move(old_host,new_host);}
     close(old_parent);close(new_parent);
     if(status)return error_value(saved==EEXIST?ERROR_ALREADY_EXISTS:saved==EXDEV||saved==ENOSYS?ERROR_NOT_SUPPORTED:posix_error(saved),0);return 1;
 }
@@ -1929,7 +1982,7 @@ int win64_kernel_call(CPU *c,const char *name) {
     if(!strcmp(name,"GetFileType")){object *o=file_object(c->rcx);if(!o)RETURN(0);struct stat st;if(file_stat(o,&st))RETURN(error_value(posix_error(errno),0));RETURN(S_ISREG(st.st_mode)||S_ISDIR(st.st_mode)?1:0);}
     if(!strcmp(name,"GetFileInformationByHandle")) {
         object *o=file_object(c->rcx);if(!o)RETURN(0);struct stat st;if(file_stat(o,&st))RETURN(error_value(posix_error(errno),0));
-        unsigned char *out=win64_pointer(c->rdx,52,1);memset(out,0,52);put32(out,0,file_attributes(&st));stat_times(out,4,&st);
+        unsigned char *out=win64_pointer(c->rdx,52,1);memset(out,0,52);put32(out,0,file_attributes(&st,!o->u.file.zipped&&readonly_at(o->u.file.fd,NULL)));stat_times(out,4,&st);
         put32(out,28,(uint32_t)st.st_dev);put32(out,32,(uint32_t)((uint64_t)st.st_size>>32));put32(out,36,(uint32_t)st.st_size);
         put32(out,40,(uint32_t)st.st_nlink);put32(out,44,(uint32_t)((uint64_t)st.st_ino>>32));put32(out,48,(uint32_t)st.st_ino);RETURN(1);
     }
@@ -1949,8 +2002,8 @@ int win64_kernel_call(CPU *c,const char *name) {
     if(!strcmp(name,"GetFileAttributesA")||!strcmp(name,"GetFileAttributesW")||!strcmp(name,"GetFileAttributesExA")||!strcmp(name,"GetFileAttributesExW")) {
         int extended=strstr(name,"Ex")!=NULL;path_info path;if(!guest_path(c->rcx,wide,0,&path))RETURN(extended?0:UINT32_MAX);
         struct stat st;if(!stat_path(&path,&st))RETURN(extended?0:UINT32_MAX);
-        if(!extended)RETURN(file_attributes(&st));if(c->rdx)RETURN(error_value(ERROR_INVALID_PARAMETER,0));
-        unsigned char *out=win64_pointer(c->r8,36,1);memset(out,0,36);put32(out,0,file_attributes(&st));stat_times(out,4,&st);
+        if(!extended)RETURN(file_attributes(&st,readonly_path(&path)));if(c->rdx)RETURN(error_value(ERROR_INVALID_PARAMETER,0));
+        unsigned char *out=win64_pointer(c->r8,36,1);memset(out,0,36);put32(out,0,file_attributes(&st,readonly_path(&path)));stat_times(out,4,&st);
         put32(out,28,(uint32_t)((uint64_t)st.st_size>>32));put32(out,32,(uint32_t)st.st_size);RETURN(1);
     }
     if(!strcmp(name,"SetFileAttributesA")||!strcmp(name,"SetFileAttributesW")) {
@@ -1971,7 +2024,12 @@ int win64_kernel_call(CPU *c,const char *name) {
         mode_t mode=(mode_t)(st.st_mode&0777);
         if(attr&1u)mode&=(mode_t)~(S_IWUSR|S_IWGRP|S_IWOTH);else mode|=(mode_t)S_IWUSR;
         if(S_ISDIR(st.st_mode))mode|=(mode_t)S_IXUSR;
-        int status=fchmodat(parent,basename,mode,0),saved=errno;close(parent);
+        int status=fchmodat(parent,basename,mode,0),saved=errno;
+        if(!status){status=fstatat(parent,basename,&st,AT_SYMLINK_NOFOLLOW);saved=errno;}
+        if(!status && !readonly_set(parent,basename,(attr&1u)&&!!(st.st_mode&S_IWUSR))) {
+            close(parent);RETURN(error_value(ERROR_NOT_ENOUGH_MEMORY,0));
+        }
+        close(parent);
         if(status)RETURN(error_value(posix_error(saved),0));
         static unsigned logged;if(logged<4){fprintf(stderr,"PREY_SET_ATTR wide=%d attr=0x%x\n",wide,attr);++logged;}
         win64_set_error(0);RETURN(1);
@@ -1995,12 +2053,14 @@ int win64_kernel_call(CPU *c,const char *name) {
         char basename[NAME_MAX+1];int parent=path_parent(&path,basename);if(parent<0)RETURN(0);
         struct stat st;int exists=!fstatat(parent,basename,&st,AT_SYMLINK_NOFOLLOW);
         if(exists&&S_ISLNK(st.st_mode)){close(parent);RETURN(error_value(ERROR_ACCESS_DENIED,0));}
+        if(exists&&!creating&&!strncmp(name,"DeleteFile",10)&&
+           (!(st.st_mode&S_IWUSR)||readonly_at(parent,basename))){close(parent);RETURN(error_value(ERROR_ACCESS_DENIED,0));}
         if(exists&&!creating)for(object *o=objects;o;o=o->next)
             if(o->type==OBJ_FILE&&o->u.file.dev==st.st_dev&&o->u.file.ino==st.st_ino&&!(o->u.file.share&4)) {
                 close(parent);RETURN(error_value(ERROR_SHARING_VIOLATION,0));
             }
         int status=creating?mkdirat(parent,basename,0700):unlinkat(parent,basename,!strncmp(name,"RemoveDirectory",15)?AT_REMOVEDIR:0),saved=errno;
-        if (!status) ++directory_generation;
+        if (!status){++directory_generation;if(!creating)readonly_set(parent,basename,0);}
         close(parent);RETURN(status?error_value(creating&&saved==EEXIST?ERROR_ALREADY_EXISTS:posix_error(saved),0):1);
     }
     pthread_mutex_unlock(&kernel_mutex);return 0;

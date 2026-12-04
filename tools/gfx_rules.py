@@ -137,7 +137,11 @@ PROMPT_NEW = '''
    {
       code.HUD.Common.PromptFormat.portHoldStop();
       var _best = code.HUD.Common.PromptFormat.portTarget();
-      if(_best == undefined || !code.HUD.Common.PromptFormat.portRepeatable(_best)) { return; }
+      if(_best == undefined) { return; }
+      var _drop = code.HUD.Common.PromptFormat.portDrop(_best);
+      if(!_drop && !code.HUD.Common.PromptFormat.portRepeatable(_best)) { return; }
+      _root.portHoldDrop = _drop;
+      _root.portHoldBlocked = _drop && getTimer() < _root.portDropUntil;
       _root.portHoldClip = _best;
       _root.portHoldKey = _best.portKey;
       _root.portHoldAt = getTimer();
@@ -153,6 +157,19 @@ PROMPT_NEW = '''
          return;
       }
       var _t = getTimer() - _root.portHoldAt;
+      if(_root.portHoldDrop)
+      {
+         // A blocked press never becomes armed just by waiting out the cooldown.
+         if(!_root.portHoldBlocked && _t >= 450 && _root.portHoldSent == 0 &&
+            getTimer() >= _root.portDropUntil &&
+            code.HUD.Common.PromptFormat.portTarget() == _c)
+         {
+            fscommand("portTouchLog","PROMPT_DROP held=" + _t);
+            fscommand("portKey",_root.portHoldKey);
+            _root.portHoldSent = 1;
+         }
+         return;
+      }
       var _due = 0;
       if(_t >= 2600) { _due = 61 + Math.floor((_t - 2600) * 0.2); }
       else if(_t >= 1300) { _due = 9 + Math.floor((_t - 1300) * 0.04); }
@@ -169,25 +186,40 @@ PROMPT_NEW = '''
    {
       if(_root.portHoldTimer != undefined) { clearInterval(_root.portHoldTimer); }
       var _sent = _root.portHoldSent;
+      var _drop = _root.portHoldDrop;
+      _root.portHoldDrop = false;
       _root.portHoldTimer = undefined;
       _root.portHoldClip = undefined;
       _root.portHoldSent = 0;
       if(_sent > 0) { fscommand("portTouchLog","PROMPT_HOLD sent=" + _sent); }
-      return _sent > 0;
+      return _drop || _sent > 0;
+   }
+   static function portDrop(MC)
+   {
+      var _l = String(MC.portLabel).toLowerCase();
+      return String(MC.portKey).toLowerCase() == "x" ||
+             _l.indexOf("выбросить") >= 0 || _l.indexOf("drop") >= 0 ||
+             _l.indexOf("wegwerfen") >= 0 || _l.indexOf("upuść") >= 0;
    }
    static function portClick()
    {
       if(_root.portSuppressRelease != undefined && _root.portSuppressRelease()) { return; }
       var _best = code.HUD.Common.PromptFormat.portTarget();
-      if(_best != undefined && !(_root.portPromptAction != undefined && _root.portPromptAction(_best)))
+      if(_best != undefined && !code.HUD.Common.PromptFormat.portDrop(_best) &&
+         !(_root.portPromptAction != undefined && _root.portPromptAction(_best)))
       {
          fscommand("portKey",_best.portKey);
       }
    }
    function formatPromptLine(MC, isVis, Icon, IsHold, HoldValue, Text, isEnabled)
    {
+      var _oldKey = MC.portKey;
       MC.portKey = isVis && isEnabled ? Icon : "";
       MC.portLabel = Text;
+      if(MC.portKey != "" && MC.portKey != _oldKey && code.HUD.Common.PromptFormat.portDrop(MC))
+      {
+         _root.portDropUntil = getTimer() + 1000;
+      }
       if(MC.portTap != true)
       {
          MC.portTap = true;
@@ -723,7 +755,14 @@ RULES['danielle_PDA.gfx'] += [
    {
       this.portTapSerial = touch ? Key.getAscii(0,0,20564) : undefined;'''),
     after('Component/Inventory/MouseController', 'function releaseDrag()\n   {',
+          '      if(this.m_bDragging) { _root.portDropUntil = getTimer() + 1000; }\n'
           '      this.portTapSerial = undefined;'),
+    (_mouse, '            fscommand("inventoryPlaceItem",this.m_itemId);',
+     '            _root.portDropUntil = getTimer() + 1000;\n'
+     '            fscommand("inventoryPlaceItem",this.m_itemId);'),
+    (_mouse, '\n      fscommand("inventoryPlaceItem",this.m_itemId);',
+     '\n      _root.portDropUntil = getTimer() + 1000;\n'
+     '      fscommand("inventoryPlaceItem",this.m_itemId);'),
     (_mouse, 'if(_loc5_ > DRAG_START_DISTANCE_SQ)\n         {',
      '''if(_loc5_ > (this.portTapSerial == undefined ? DRAG_START_DISTANCE_SQ : TOUCH_SLOP_SQ))
          {
@@ -849,14 +888,15 @@ function portInventoryAction(row)
     after('PDA/Inventory', 'function itemNav(Row, Col, W, H, Conflict)\n   {',
           '      if(Row != this.oldRow || Col != this.oldCol) { _root.portItemReady = false; }'),
     after('PDA/Common/InventoryPrompts', 'this.openTween.restart();',
+          '      _root.portDropUntil = getTimer() + 1000;\n'
           '      _root.portItemReady = true;\n      _root.portTryInventoryMenu();'),
     after('PDA/Common/ContextMenu', 'function contextMenuOpen(ID)\n   {',
-          '      _root.portMergeInventoryActions(this,ID);'),
+          '      this.portOpenedAt = getTimer();\n      _root.portMergeInventoryActions(this,ID);'),
     after('PDA/Inventory', 'function exitPage()\n   {',
           '      _root.portPendingItem = undefined;\n      _root.portItemReady = false;\n'
           '      _com.greensock.TweenMax.killDelayedCallsTo(_root.portOpenInventoryMenu);'),
     after('PDA/Common/ContextMenu', 'function contextSelect()\n   {',
-          '      if(_root.portInventoryAction(this.contextBtnArray[this.contextNav - 1])) { return; }')]
+          '      if(getTimer() - this.portOpenedAt < 400) { fscommand("portTouchLog","CONTEXT_GUARD"); return; }\n      if(_root.portInventoryAction(this.contextBtnArray[this.contextNav - 1])) { return; }')]
 
 # The split quantity screen has its own global footer (W/S, Enter, Backspace).
 # Retail removes the unavailable direction at each quantity bound.
@@ -915,6 +955,7 @@ function portReportSplit()
          var pos = new flash.geom.Point();
          this.getMouseGridPos(pos);
          fscommand("inventoryDragPos",[pos.x,pos.y]);
+         _root.portDropUntil = getTimer() + 1000;
          fscommand("inventoryPlaceItem",this.currentID);
          return;
       }'''),
@@ -1532,3 +1573,7 @@ for movie, cls, method, condition in [
     ('danielle_keypad.gfx','WorldUI/KeyPad','keypadInteractState(Value)','Value')]:
     RULES[movie].append(after(cls, 'function ' + method + '\n   {',
                               '      if(' + condition + ') { fscommand("portPointerMenu",""); }'))
+
+RULES['danielle_PDA.gfx'] += [
+    after('PDA/Common/ContextMenu', 'function onMouseDown(button, targetPath, mouseIdx, x, y, dblClick)\n   {',
+          '      if(getTimer() - this.portOpenedAt < 400) { fscommand("portTouchLog","CONTEXT_GUARD"); return; }')]

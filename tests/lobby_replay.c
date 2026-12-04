@@ -33,7 +33,7 @@ void L_0001819661D0(CPU *c) {
 void L_0001802FC410(CPU *c) { ++forwards; c->rsp += 8; }
 int prey_screen_size(int *width, int *height) { return 0; }
 int prey_android_display_option(int operation) { return 0; }
-void prey_attract_state(int open) { abort(); }
+void prey_any_key_prompt_state(unsigned prompt, int open) { (void)prompt; (void)open; }
 unsigned prey_movie_cursor_value(unsigned selector) { abort(); }
 
 static unsigned key(unsigned selector, int use_double) {

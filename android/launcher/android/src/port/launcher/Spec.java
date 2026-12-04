@@ -128,7 +128,7 @@ final class Spec {
     final boolean conversionRequired;
     final List<String> textureFormats = new ArrayList<>(), etc2Formats = new ArrayList<>(), astcFormats = new ArrayList<>();
     final Object title, subtitle, gameFilesHint, optionsHint, textureHint;
-    final boolean allFilesAccess, localNetwork, updates, autoLaunch, hyperosNotice;
+    final boolean allFilesAccess, allFilesAccessRequired, localNetwork, updates, autoLaunch, hyperosNotice;
     final List<String> languages = new ArrayList<>();
     final List<Distribution> distributions = new ArrayList<>();
     final List<Mode> modes = new ArrayList<>();
@@ -174,6 +174,7 @@ final class Spec {
         performanceHud = app.optBoolean("performanceHud", false);
         gogInstaller = app.optString("gogInstaller", "");
         allFilesAccess = app.optBoolean("allFilesAccess", true);
+        allFilesAccessRequired = app.optBoolean("allFilesAccessRequired", false);
         localNetwork = app.optBoolean("localNetwork", false);
         updates = app.optBoolean("updates", true) && !github.isEmpty();
         autoLaunch = app.optBoolean("autoLaunch", false);

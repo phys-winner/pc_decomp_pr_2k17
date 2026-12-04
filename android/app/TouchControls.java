@@ -53,7 +53,7 @@ final class TouchControls extends View implements SensorEventListener {
     private static final int MORE = -1, WEAPON = -2, SETTINGS = -3, EDITOR = -4, PREVIOUS = -5, NEXT = -6;
     private static final int PIE_ACTIONS = 0, PIE_SLOTS = 1;
     private static final int ACCENT = 0xFFFFAE42;
-    private static final long SPRINT_TAP_MS = 300, HINT_MS = 5500;
+    private static final long SPRINT_TAP_MS = 300, HINT_MS = 5500, ACTION_PULSE_MS = 100;
     private static final long EDIT_DWELL_MS = 900;
     private static final int CAP_FIRE = 1, CAP_PSI = 2, CAP_RELOAD = 4, CAP_WEAPON = 8,
         CAP_MEDKIT = 64, CAP_HYPO = 128, CAP_FOOD = 256, CAP_REPAIR = 512;
@@ -64,7 +64,7 @@ final class TouchControls extends View implements SensorEventListener {
     // The retail focus handler at 0x1813832CA dispatches the four use_* actions to the
     // inventory checks for medkits, psi hypos, food and suit patch kits.
     private static final String[] WHEEL_BINDINGS = {"mouse_select_item", "mouse_cancel_focusmode_type1",
-        "use_healing_item", "use_psi_item", "use_food_item", "use_armor_item", "flashlight"};
+        "use_healing_item", "use_psi_item", "use_food_item", "use_armor_item", "toggle_flashlight"};
     private static final int[] WHEEL_DEFAULTS = {-1, KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_E,
         KeyEvent.KEYCODE_Q, KeyEvent.KEYCODE_C, KeyEvent.KEYCODE_Z, KeyEvent.KEYCODE_V};
     private static final int[] WHEEL_KEYS = WHEEL_DEFAULTS.clone();
@@ -86,7 +86,8 @@ final class TouchControls extends View implements SensorEventListener {
     /** Prey's action names (actionmaps.xml) of the first touch actions, in ACTION_BITS order; the
      *  player's rebinds win over the PC defaults (an imported profile moved "sneak" to Left Ctrl). */
     private static int scopeBinding = KeyEvent.KEYCODE_Z;
-    private static final String[] ACTION_NAMES = {"jump", "sneak", "use", "reload", "sprint"};
+    private static final String[] ACTION_NAMES = {"jump", "sneak", "use", "reload", "sprint", null, null, null, null,
+        "toggle_flashlight", null, null, "togglemap"};
     /** Re-reads the player's bindings (cheap; done each time play starts). */
     static void refreshBindings() {
         scopeBinding = GameActivity.nativeWeaponBinding("toggle_scope", KeyEvent.KEYCODE_Z);
@@ -98,6 +99,7 @@ final class TouchControls extends View implements SensorEventListener {
         for (int i = 1; i < WEAPON_KEYS.length; ++i)
             WEAPON_KEYS[i] = GameActivity.nativeWeaponBinding(WEAPON_BINDINGS[i], WEAPON_DEFAULTS[i]);
         for (int i = 0; i < ACTION_NAMES.length; ++i) {
+            if (ACTION_NAMES[i] == null) continue;
             try { ACTION_KEYS[i] = GameActivity.nativeActionKey(ACTION_NAMES[i], DEFAULT_KEYS[i]); }
             catch (UnsatisfiedLinkError | RuntimeException error) { ACTION_KEYS[i] = DEFAULT_KEYS[i]; }
         }
@@ -110,7 +112,7 @@ final class TouchControls extends View implements SensorEventListener {
             {TouchInput.TAB, KeyEvent.KEYCODE_TAB}, {TouchInput.LEAN_LEFT, KeyEvent.KEYCODE_Q},
             {TouchInput.LEAN_RIGHT, KeyEvent.KEYCODE_E}, {TouchInput.FLASHLIGHT, KeyEvent.KEYCODE_V},
             {TouchInput.SCOPE, KeyEvent.KEYCODE_Z}, {TouchInput.INVENTORY, KeyEvent.KEYCODE_I},
-            {TouchInput.MAP, KeyEvent.KEYCODE_DPAD_UP}, {TouchInput.QUICKSAVE, KeyEvent.KEYCODE_F5},
+            {TouchInput.MAP, KeyEvent.KEYCODE_M}, {TouchInput.QUICKSAVE, KeyEvent.KEYCODE_F5},
             {TouchInput.QUICKLOAD, KeyEvent.KEYCODE_F9}};
         for (int i = 0; i < keys.length; ++i) { ACTION_BITS[i] = keys[i][0]; ACTION_KEYS[i] = keys[i][1]; DEFAULT_KEYS[i] = keys[i][1]; }
         for (int i = 0; i < TouchInput.SLOTS; ++i) {
@@ -230,10 +232,22 @@ final class TouchControls extends View implements SensorEventListener {
         return Math.max(minimum, Math.min(maximum, value));
     }
 
+    /** Keep pulsed keys down across game frames; menu transitions must wait for the key edge. */
+    private void pulseAction(int action, Runnable after) {
+        if (!input.pulse(action)) return;
+        postDelayed(() -> {
+            input.releasePulse(action);
+            if (after != null) after.run();
+        }, ACTION_PULSE_MS);
+    }
+
     // ---------------------------------------------------------------- output
     /** The stick as W/A/S/D, held actions as keys and mouse buttons, look as relative mouse counts. */
     private void publish(float moveX, float moveY, float lookX, float lookY, int held) {
         if (!output) return;
+        // The overlay follows cursor changes with a short debounce. Never let a
+        // stale contact or accessibility pulse send Use into a pointer menu.
+        if (GameActivity.nativeUiMode() != 1) held &= ~TouchInput.USE;
         boolean sprint = input.autoSprinting();
         if (sprint != reportedSprint) {
             reportedSprint = sprint;
@@ -944,7 +958,7 @@ final class TouchControls extends View implements SensorEventListener {
                 return;
             }
             if (a == MORE || a == WEAPON) { openPie(id, x, y, a == MORE ? PIE_ACTIONS : PIE_SLOTS, control); return; }
-            if (a == TouchInput.FLASHLIGHT) { input.pulse(a); return; }
+            if (a == TouchInput.FLASHLIGHT) { pulseAction(a, null); return; }
             if (a == TouchInput.PAUSE) { pauseDown(id, x, y, time); return; }
             if (a == TouchInput.SPRINT) { sprintDown(id, x, y, time); return; }
             if (a == TouchInput.WHEEL) {
@@ -1046,7 +1060,7 @@ final class TouchControls extends View implements SensorEventListener {
             centreId = -1;
             if (playing && !pieOpen && !wheelMode && time - centreTime < 250 && stationaryCentre(x,y)
                     && hit(x,y) < 0 && (GameActivity.nativeTouchContext() & 3) == centrePrompt) {
-                input.pulse(centrePrompt == 2 ? TouchInput.SCOPE : TouchInput.USE);
+                pulseAction(centrePrompt == 2 ? TouchInput.SCOPE : TouchInput.USE, null);
                 Log.i("PreyPort", "PREY_TOUCH_CENTRE prompt=" + centrePrompt);
             }
         }
@@ -1222,8 +1236,9 @@ final class TouchControls extends View implements SensorEventListener {
         if (item == TouchInput.SCOPE) {
             Log.i("PreyPort", "PREY_TOUCH_SCOPE toggle_scope key=" + scopeBinding);
             GameActivity.nativePulseBinding(scopeBinding, buttons, 0);
-        } else input.pulse(item);
-        if (item == TouchInput.INVENTORY || item == TouchInput.MAP) { release(); host.menu(); }
+        } else if (item == TouchInput.INVENTORY || item == TouchInput.MAP) {
+            pulseAction(item, () -> { release(); host.menu(); });
+        } else pulseAction(item, null);
     }
     private void drawPie(Canvas canvas) {
         int n = pieItems.length;
@@ -1407,7 +1422,7 @@ final class TouchControls extends View implements SensorEventListener {
             else if (a == TouchInput.WHEEL) switchWeapon(weaponTap);
             else if (a == PREVIOUS || a == NEXT) switchWeapon(a == PREVIOUS ? WeaponGesture.PREVIOUS : WeaponGesture.NEXT);
             else if (a == TouchInput.SPRINT) input.toggle(TouchInput.SPRINT);
-            else if (a > 0) input.pulse(a);
+            else if (a > 0) pulseAction(a, null);
         }
         invalidate();
     }

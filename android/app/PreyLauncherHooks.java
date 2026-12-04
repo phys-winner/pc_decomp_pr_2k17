@@ -11,14 +11,15 @@ import java.util.Map;
  *  (native_vulkan, dxvk, native_turnip, turnip, panvk) are aliases in port.json and stay accepted here,
  *  because the in-game panel and saved choices may still hold them. */
 public final class PreyLauncherHooks implements PortHooks {
+    @Override public void migrate(Context context) { PreyStorage.migrateWithProgress(context); }
+
     @Override public void addLauncherActions(Activity activity, LinearLayout parent) {
         if (Storage.allFiles(activity)) return;
-        // This launcher can still play its app-owned install if the player declines.
-        // Ask once on upgrade, including when that install is already marked ready.
+        // Ask once on upgrade; the launcher keeps Play blocked until access is granted.
         parent.post(() -> {
             if (activity.isFinishing() || activity.isDestroyed() || Storage.allFiles(activity)
-                    || "1".equals(State.get(activity, State.CHOICES, "asked.preySharedGame", ""))) return;
-            State.put(activity, State.CHOICES, "asked.preySharedGame", "1");
+                    || "1".equals(State.get(activity, State.CHOICES, "asked.preyRequiredStorage", ""))) return;
+            State.put(activity, State.CHOICES, "asked.preyRequiredStorage", "1");
             Storage.requestAllFiles(activity, 0); // Android 11+ opens Settings without a request code.
         });
     }

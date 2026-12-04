@@ -8,6 +8,7 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.hardware.input.InputManager;
 import android.view.Surface;
 import android.system.Os;
 import android.os.Build;
@@ -22,6 +23,7 @@ import android.app.Dialog;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -55,6 +57,16 @@ public final class GameActivity extends NativeActivity {
     private WindowManager.LayoutParams touchWindow;
     /** Dialogs of the port (settings, layout editor) keep the touch controls hidden while open. */
     private int portDialogs;
+    private boolean gameplayActive;
+    private boolean gamepadConnected;
+    private boolean gamepadPrompted;
+    private boolean gamepadListenerRegistered;
+    private AlertDialog gamepadDialog;
+    private final InputManager.InputDeviceListener gamepadListener = new InputManager.InputDeviceListener() {
+        @Override public void onInputDeviceAdded(int deviceId) { refreshGamepadState(); }
+        @Override public void onInputDeviceRemoved(int deviceId) { refreshGamepadState(); }
+        @Override public void onInputDeviceChanged(int deviceId) { refreshGamepadState(); }
+    };
     private int uiModeSeen = -2;
     private long uiModeSince;
     private final android.os.Handler uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -82,6 +94,7 @@ public final class GameActivity extends NativeActivity {
             showSplitControls(mode == 0 && splitAvailable());
             boolean want = !tutorial && (mode == 1 || wheel || (gameplay() && touch.wheelHeld())) && portDialogs == 0;
             if (want != gameplay() && (now - uiModeSince >= 120 || portDialogs > 0 || tutorial)) setGameplay(want);
+            maybePromptGamepad(mode, now);
             updateMenuSensor();
             if (++pointerChecks % 20 == 0) updatePointerCapture();
             uiHandler.postDelayed(this, 50);
@@ -283,6 +296,7 @@ public final class GameActivity extends NativeActivity {
         }
         russian = "ru".equals(Launch.language(this));
         launchRenderScale = launch != null ? launch.option("render_scale") : Os.getenv("PORT_OPTION_RENDER_SCALE");
+        profileDirectory = com.prey.staticrecomp.launcher.PreyStorage.configureProfile(this, nativeProfileName());
         publishBuildIdentity();
         prepareGraphicsPreset();
         // app.c turns the game's own force feedback option on in the profile when the phone vibrates.
@@ -451,17 +465,106 @@ public final class GameActivity extends NativeActivity {
     }
 
     private void setGameplay(boolean enabled) {
+        gameplayActive = enabled;
         if (touch == null) return;
-        if (enabled) touchWindow.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        boolean visible = enabled && portPrefs().getBoolean("touchControlsVisible", true);
+        if (visible) touchWindow.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         else touchWindow.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         getWindowManager().updateViewLayout(touch, touchWindow);
-        touch.setVisibility(enabled ? View.VISIBLE : View.GONE);
+        touch.setVisibility(visible ? View.VISIBLE : View.GONE);
+        Log.i("PreyPort", "PREY_TOUCH_CONTROLS shown=" + (enabled ? 1 : 0) + " visible=" + (visible ? 1 : 0));
         touch.setPlaying(enabled);
-        Log.i("PreyPort", "PREY_TOUCH_CONTROLS shown=" + (enabled ? 1 : 0));
         updatePointerCapture();
     }
 
-    private boolean gameplay() { return touch != null && touch.getVisibility() == View.VISIBLE; }
+    private boolean gameplay() { return gameplayActive; }
+
+    private void applyTouchControlsVisible(boolean visible) {
+        portPrefs().edit().putBoolean("touchControlsVisible", visible).apply();
+        if (touch != null) {
+            boolean show = gameplayActive && visible;
+            if (show) touchWindow.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            else touchWindow.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            getWindowManager().updateViewLayout(touch, touchWindow);
+            touch.setVisibility(show ? View.VISIBLE : View.GONE);
+        }
+        Log.i("PREY_PAD", "touch_visible=" + (visible ? 1 : 0));
+        updatePointerCapture();
+    }
+
+    private boolean connectedGamepad() {
+        try {  // debug.prey.fake_gamepad=1/0 forces the state for device tests without a pad
+            String fake = (String) Class.forName("android.os.SystemProperties").getMethod("get", String.class)
+                .invoke(null, "debug.prey.fake_gamepad");
+            if ("1".equals(fake)) return true;
+            if ("0".equals(fake)) return false;
+        } catch (Exception ignored) {}
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            android.view.InputDevice device = android.view.InputDevice.getDevice(id);
+            if (device == null || device.isVirtual()) continue;
+            String name = device.getName();
+            if (name != null && name.toLowerCase(java.util.Locale.ROOT).contains("fingerprint")) continue;
+            int sources = device.getSources();
+            if ((sources & android.view.InputDevice.SOURCE_GAMEPAD) == android.view.InputDevice.SOURCE_GAMEPAD ||
+                    (sources & android.view.InputDevice.SOURCE_JOYSTICK) == android.view.InputDevice.SOURCE_JOYSTICK) return true;
+        }
+        return false;
+    }
+
+    private void refreshGamepadState() {
+        boolean connected = connectedGamepad();
+        if (connected != gamepadConnected) {
+            gamepadConnected = connected;
+            gamepadPrompted = false;
+            if (gamepadDialog != null && gamepadDialog.isShowing()) gamepadDialog.dismiss();
+        }
+    }
+
+    private long gamepadScanAt;
+    private void maybePromptGamepad(int mode, long now) {
+        if (now - gamepadScanAt >= 1000) { gamepadScanAt = now; refreshGamepadState(); }  // also catches debug.prey.fake_gamepad
+        if (!resumed || !hasWindowFocus() || mode != 1 || now - uiModeSince < 120 ||
+                portDialogs != 0 || gamepadPrompted ||
+                portPrefs().getBoolean("touchControlsPromptDisabled", false)) return;
+        boolean visible = portPrefs().getBoolean("touchControlsVisible", true);
+        if (visible != gamepadConnected || (gamepadDialog != null && gamepadDialog.isShowing())) return;
+        gamepadPrompted = true;
+        final boolean attached = gamepadConnected;
+        String[] words = gamepadPromptWords(attached);
+        CheckBox dontAsk = new CheckBox(this);
+        dontAsk.setText(words[4]);
+        int pad = dp(20);
+        dontAsk.setPadding(pad, dp(4), pad, dp(8));
+        gamepadDialog = new AlertDialog.Builder(this)
+                .setTitle(words[0]).setMessage(words[1]).setView(dontAsk)
+                .setPositiveButton(words[2], (dialog, which) -> applyTouchControlsVisible(!attached))
+                .setNegativeButton(words[3], null).create();
+        gamepadDialog.setOnDismissListener(dialog -> {
+            if (dontAsk.isChecked()) portPrefs().edit().putBoolean("touchControlsPromptDisabled", true).apply();
+            gamepadDialog = null;
+        });
+        Log.i("PREY_PAD", "attached=" + (attached ? 1 : 0) + " prompt");
+        gamepadDialog.show();
+    }
+
+    private String[] gamepadPromptWords(boolean attached) {
+        String lang = Os.getenv("PORT_OPTION_GAME_LANGUAGE");
+        if (lang == null || lang.isEmpty() || lang.equals("auto")) lang = Launch.language(this);
+        switch (lang) {
+            case "ru": case "russian": return attached
+                    ? new String[]{"Геймпад подключён", "Скрыть экранное управление?", "Скрыть", "Отмена", "Больше не спрашивать"}
+                    : new String[]{"Геймпад отключён", "Показать экранное управление?", "Показать", "Отмена", "Больше не спрашивать"};
+            case "de": case "german": return attached
+                    ? new String[]{"Gamepad verbunden", "Bildschirmsteuerung ausblenden?", "Ausblenden", "Abbrechen", "Nicht erneut fragen"}
+                    : new String[]{"Gamepad getrennt", "Bildschirmsteuerung anzeigen?", "Anzeigen", "Abbrechen", "Nicht erneut fragen"};
+            case "pl": case "polish": return attached
+                    ? new String[]{"Podłączono gamepad", "Ukryć sterowanie ekranowe?", "Ukryj", "Anuluj", "Nie pytaj ponownie"}
+                    : new String[]{"Odłączono gamepad", "Pokazać sterowanie ekranowe?", "Pokaż", "Anuluj", "Nie pytaj ponownie"};
+            default: return attached
+                    ? new String[]{"Gamepad connected", "Hide the on-screen controls?", "Hide", "Cancel", "Don't ask again"}
+                    : new String[]{"Gamepad disconnected", "Show the on-screen controls?", "Show", "Cancel", "Don't ask again"};
+        }
+    }
 
     private static native boolean nativeSplitVisible();
     private LinearLayout splitPanel;
@@ -523,7 +626,7 @@ public final class GameActivity extends NativeActivity {
         addSplitButton("+", KeyEvent.KEYCODE_W, true);
         addSplitButton("−", KeyEvent.KEYCODE_S, true);
         addSplitButton(cancel, KeyEvent.KEYCODE_ESCAPE, false);
-        WindowManager.LayoutParams window = panel(-2, -2, Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        WindowManager.LayoutParams window = panel(-2, -2, Gravity.RIGHT | Gravity.CENTER_VERTICAL);
         window.x = dp(16);
         getWindowManager().addView(splitPanel, window);
     }
@@ -596,6 +699,7 @@ public final class GameActivity extends NativeActivity {
 
     // Retain the previous render/overlay scale preferences across APK updates.
     private PortPreferences graphics, touchLayout;
+    private java.io.File profileDirectory;
     private PortPreferences portPrefs() { return graphics; }
 
     /** Launcher option potato_graphics (port.json): in-game specs all Low, bilinear upscaling,
@@ -615,7 +719,7 @@ public final class GameActivity extends NativeActivity {
             setPortEnv("PORT_OPTION_MODEL_DETAIL", "5");
             String profile = nativeProfileName();
             try {
-                java.nio.file.Path cfg = getFilesDir().toPath().resolve(profile)
+                java.nio.file.Path cfg = profileDirectory.toPath()
                         .resolve("Saved Games/Arkane Studios/Prey/game.cfg");
                 Log.i("PreyPort", "PREY_POTATO profile=" + profile + " result=" + GraphicsPreset.forceLowest(cfg));
             } catch (java.io.IOException error) {
@@ -629,7 +733,7 @@ public final class GameActivity extends NativeActivity {
         String key = "graphicsDefaultV2." + profile;
         boolean migratePrevious = !portPrefs().getBoolean(key, false);
         try {
-            java.nio.file.Path cfg = getFilesDir().toPath().resolve(profile)
+            java.nio.file.Path cfg = profileDirectory.toPath()
                     .resolve("Saved Games/Arkane Studios/Prey/game.cfg");
             String result = GraphicsPreset.prepare(cfg, spec, migratePrevious);
             if (migratePrevious) portPrefs().edit().putBoolean(key, true).apply();
@@ -1127,6 +1231,12 @@ public final class GameActivity extends NativeActivity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        InputManager inputManager = getSystemService(InputManager.class);
+        if (inputManager != null && !gamepadListenerRegistered) {
+            inputManager.registerInputDeviceListener(gamepadListener, uiHandler);
+            gamepadListenerRegistered = true;
+        }
+        refreshGamepadState();
         updateMenuSensor();
         nativeAudioPaused(false);
         if (fps != null && fpsLevel > 0) fps.start();
@@ -1134,6 +1244,11 @@ public final class GameActivity extends NativeActivity {
 
     @Override protected void onPause() {
         resumed = false;
+        InputManager inputManager = getSystemService(InputManager.class);
+        if (inputManager != null && gamepadListenerRegistered) {
+            inputManager.unregisterInputDeviceListener(gamepadListener);
+            gamepadListenerRegistered = false;
+        }
         showSplitControls(false);
         updateMenuSensor();
         if (phoneVibrator != null) { phoneVibrator.cancel(); rumbleAmplitude = 0; }

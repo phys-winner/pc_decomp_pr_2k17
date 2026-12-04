@@ -804,6 +804,7 @@ public final class LauncherActivity extends Activity {
     private boolean needsAllFiles() { return needsAllFiles(selected); }
 
     private boolean needsAllFiles(Spec.Distribution distribution) {
+        if (spec.allFilesAccessRequired) return true;
         if (!spec.allFilesAccess) return false;
         for (Spec.Part p : distribution.parts) {
             String archive = Install.mount(this, distribution, p);

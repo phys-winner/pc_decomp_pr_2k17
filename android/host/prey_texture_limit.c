@@ -14,6 +14,7 @@
 #include "../vulkan/rdvk_memory.h"
 #include <stdatomic.h>
 #include <stdio.h>
+#include <strings.h>
 
 static _Atomic uint32_t limit_classes, limit_skip;
 static _Atomic uint32_t limited, seen;
@@ -30,6 +31,15 @@ void prey_texture_cache_limits(uint32_t classes, uint32_t skip_mips) {
  * +0x28, kept mips at +0x2C).  Prey's ETEX_Format 22..31 are BC1, BC2, BC3, BC4, BC4S, BC5, BC5S, BC6H UF16,
  * BC6H SF16, BC7 (0x18101BEA0), the classes 1..10 of texcache_format.h. */
 uint32_t prey_texture_skip_mips(CPU *c) {
+    /* CImageFile's filename CryString is at +0x98 (constructor 0x18101A60E).
+     * Projector cookies must retain their original dimensions/mips: the tiled
+     * spot atlas rejects images smaller than 512 or with fewer than eight mips.
+     * In particular, the constrained policy below turns ArkFlashlight's 512/8
+     * into 128/6. Exempt the light-cookie directory before either mip policy,
+     * including the game's skip; RDVK translates uncached top levels on demand
+     * through the same BC route used by the empty atlas array. */
+    const char *name = (const char *)(uintptr_t)rd64(c->r13 + 0x98);
+    if (name && !strncasecmp(name, "textures/lights/", 16)) return 0;
     const uint32_t game = rd32(GVA(0x182B1C4EC));
     uint32_t skip = atomic_load_explicit(&limit_skip, memory_order_relaxed);
     if (!skip && !prey_budget.constrained) return game;
