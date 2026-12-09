@@ -30,6 +30,11 @@ _Noreturn void prey_renderer_failed(const char *reason, int device_lost);   /* a
 void prey_texture_cache_limits(uint32_t classes, uint32_t skip_mips);        /* android/host/prey_texture_limit.c */
 uint64_t prey_sched_warm_little(int pin);
 static const rdvk_library *library;
+static int (*gpu_is_adreno8xx)(void);
+/* Optional additive export: the checked rdvk_library ABI is unchanged. */
+int rdvk_gpu_is_adreno8xx(void) {
+    return gpu_is_adreno8xx ? gpu_is_adreno8xx() : 0;
+}
 static rdvk_host host;
 static PFN_vkGetInstanceProcAddr gipa;
 static uint32_t display_width, display_height;
@@ -71,6 +76,8 @@ void prey_ui_frame_draws(uint32_t draws);   /* android/app/app.c */
 static const rdvk_library *entry_of(void *handle) {
     const rdvk_library *(*entry)(void) = handle ? (const rdvk_library *(*)(void))dlsym(handle, "prey_rdvk_library") : NULL;
     const rdvk_library *candidate = entry ? entry() : NULL;
+    if (candidate && candidate->abi == RDVK_ABI && candidate->size == sizeof(rdvk_library))
+        gpu_is_adreno8xx = (int (*)(void))dlsym(handle, "rdvk_gpu_is_adreno8xx");
     return candidate && candidate->abi == RDVK_ABI && candidate->size == sizeof(rdvk_library) ? candidate : NULL;
 }
 
@@ -142,6 +149,8 @@ int prey_rdvk_configure(PFN_vkGetInstanceProcAddr get, uint32_t width, uint32_t 
     host.graphics_snapshot = prey_diag_graphics;
     host.render_percent = prey_render_percent;
     host.in_gameplay = prey_pt_in_gameplay;
+    extern int prey_world_drawing(void);
+    host.world_drawing = prey_world_drawing;
     host.warm_little = prey_sched_warm_little;
     if (!candidate->init(&host)) {
         fprintf(stderr, "RDVK_DECLINED library=%s\n", where);

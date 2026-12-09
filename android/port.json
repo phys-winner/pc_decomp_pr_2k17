@@ -37,9 +37,27 @@
     "backend": "com.prey.staticrecomp.launcher.PreyTextures",
     "separateCache": true,
     "conversionRequired": true,
-    "formats": ["BC1_RGBA", "BC1_RGBA_SRGB", "BC2", "BC3", "BC3_SRGB", "BC4", "BC5", "BC5_SNORM", "BC6H_UFLOAT", "BC7", "BC7_SRGB"],
+    "formats": [
+      "BC1_RGBA",
+      "BC1_RGBA_SRGB",
+      "BC2",
+      "BC3",
+      "BC3_SRGB",
+      "BC4",
+      "BC5",
+      "BC5_SNORM",
+      "BC6H_UFLOAT",
+      "BC7",
+      "BC7_SRGB"
+    ],
     "etc2Formats": [],
-    "astcFormats": ["ASTC_6x6", "ASTC_6x6_SRGB", "EAC_R11", "EAC_RG11", "EAC_RG11_SNORM"],
+    "astcFormats": [
+      "ASTC_6x6",
+      "ASTC_6x6_SRGB",
+      "EAC_R11",
+      "EAC_RG11",
+      "EAC_RG11_SNORM"
+    ],
     "hint": {
       "en": "Prey's textures are BC1–BC7. A Vulkan driver without them (the system Mali driver, BC6H/BC7 on PowerVR) needs them converted once: colour to ASTC 6x6, normal maps and masks to EAC (same size, signed kept), HDR reflections to ASTC 4x4 HDR when the driver has it. The original files stay unchanged; the converted copy can be removed here. Without it, that driver encodes every texture while loading, which makes loads very long. Turnip and PanVK read the originals.",
       "ru": "Текстуры Prey — BC1–BC7. Драйверу Vulkan без них (системный драйвер Mali, BC6H/BC7 на PowerVR) их нужно один раз сконвертировать: цвет — в ASTC 6x6, карты нормалей и маски — в EAC (тот же размер, знак сохраняется), HDR-отражения — в ASTC 4x4 HDR, если драйвер его поддерживает. Исходные файлы не меняются, копию можно удалить здесь. Без неё такой драйвер кодирует каждую текстуру при загрузке, и загрузки становятся очень долгими. Turnip и PanVK читают оригиналы.",
@@ -52,7 +70,9 @@
       "id": "prey",
       "title": "Prey",
       "activity": "com.prey.staticrecomp.GameActivity",
-      "intro": {"default": true},
+      "intro": {
+        "default": true
+      },
       "renderers": [
         "vulkan-turnip",
         "vulkan-panvk",
@@ -101,7 +121,10 @@
     "modes": [
       {
         "id": "vulkan",
-        "aliases": ["native_vulkan", "dxvk"],
+        "aliases": [
+          "native_vulkan",
+          "dxvk"
+        ],
         "kind": "vulkan",
         "probe": "version",
         "title": "Vulkan",
@@ -121,7 +144,10 @@
       },
       {
         "id": "vulkan-turnip",
-        "aliases": ["native_turnip", "turnip"],
+        "aliases": [
+          "native_turnip",
+          "turnip"
+        ],
         "kind": "turnip",
         "probe": "version",
         "title": "Vulkan (Turnip)",
@@ -148,7 +174,10 @@
       },
       {
         "id": "vulkan-panvk",
-        "aliases": ["panvk", "native_panvk"],
+        "aliases": [
+          "panvk",
+          "native_panvk"
+        ],
         "kind": "panvk",
         "probe": "version",
         "title": "Vulkan (PanVK)",
@@ -176,22 +205,74 @@
       "key": "game_language",
       "type": "choice",
       "default": "auto",
-      "title": {"en": "Game language", "ru": "Язык игры", "de": "Spielsprache", "pl": "Język gry"},
-      "hint": {"en": "Text and voices. Install the selected language's packs in Localization; without them the game uses English.", "ru": "Текст и озвучка. Добавьте пакеты выбранного языка в папку Localization; без них игра запустится на английском."},
+      "title": {
+        "en": "Game language",
+        "ru": "Язык игры",
+        "de": "Spielsprache",
+        "pl": "Język gry"
+      },
+      "hint": {
+        "en": "Text and voices. Install the selected language's packs in Localization; without them the game uses English.",
+        "ru": "Текст и озвучка. Добавьте пакеты выбранного языка в папку Localization; без них игра запустится на английском."
+      },
       "choices": [
-        {"value": "auto", "title": {"en": "Launcher language", "ru": "Как в лаунчере", "de": "Sprache des Launchers", "pl": "Język launchera"}},
-        {"value": "english", "title": "English"},
-        {"value": "russian", "title": "Русский"},
-        {"value": "german", "title": "Deutsch"},
-        {"value": "french", "title": "Français"},
-        {"value": "italian", "title": "Italiano"},
-        {"value": "spanish", "title": "Español"},
-        {"value": "latin_american_spanish", "title": "Español (Latinoamérica)"},
-        {"value": "polish", "title": "Polski"},
-        {"value": "brazilian_portuguese", "title": "Português (Brasil)"},
-        {"value": "japanese", "title": "日本語"},
-        {"value": "chineses", "title": "简体中文"},
-        {"value": "chineset", "title": "繁體中文"}
+        {
+          "value": "auto",
+          "title": {
+            "en": "Launcher language",
+            "ru": "Как в лаунчере",
+            "de": "Sprache des Launchers",
+            "pl": "Język launchera"
+          }
+        },
+        {
+          "value": "english",
+          "title": "English"
+        },
+        {
+          "value": "russian",
+          "title": "Русский"
+        },
+        {
+          "value": "german",
+          "title": "Deutsch"
+        },
+        {
+          "value": "french",
+          "title": "Français"
+        },
+        {
+          "value": "italian",
+          "title": "Italiano"
+        },
+        {
+          "value": "spanish",
+          "title": "Español"
+        },
+        {
+          "value": "latin_american_spanish",
+          "title": "Español (Latinoamérica)"
+        },
+        {
+          "value": "polish",
+          "title": "Polski"
+        },
+        {
+          "value": "brazilian_portuguese",
+          "title": "Português (Brasil)"
+        },
+        {
+          "value": "japanese",
+          "title": "日本語"
+        },
+        {
+          "value": "chineses",
+          "title": "简体中文"
+        },
+        {
+          "value": "chineset",
+          "title": "繁體中文"
+        }
       ]
     },
     {
@@ -280,21 +361,42 @@
       "key": "upscaler",
       "type": "choice",
       "default": "bilinear",
-      "title": {"en": "Upscaling", "ru": "Масштабирование", "de": "Hochskalierung", "pl": "Skalowanie"},
+      "title": {
+        "en": "Upscaling",
+        "ru": "Масштабирование",
+        "de": "Hochskalierung",
+        "pl": "Skalowanie"
+      },
       "hint": {
         "en": "How a render resolution below 100% is stretched to the screen. Bilinear: the screen scales the picture for free. FSR 1 (AMD FidelityFX Super Resolution): sharper edges and text, but about 1 ms more GPU work per frame and more heat; in long sessions the frame rate can drop by a few FPS.",
         "ru": "Как разрешение рендера ниже 100% растягивается на экран. Билинейное — экран растягивает картинку бесплатно. FSR 1 (AMD FidelityFX Super Resolution) — края и текст чётче, но примерно +1 мс работы GPU на кадр и больше нагрев; в долгой игре частота кадров может просесть на несколько FPS."
       },
       "choices": [
-        {"value": "bilinear", "title": {"en": "Bilinear (fastest)", "ru": "Билинейное (быстрее)", "de": "Bilinear (schnellste)", "pl": "Dwuliniowe (najszybsze)"}},
-        {"value": "fsr1", "title": "FSR 1"}
+        {
+          "value": "bilinear",
+          "title": {
+            "en": "Bilinear (fastest)",
+            "ru": "Билинейное (быстрее)",
+            "de": "Bilinear (schnellste)",
+            "pl": "Dwuliniowe (najszybsze)"
+          }
+        },
+        {
+          "value": "fsr1",
+          "title": "FSR 1"
+        }
       ]
     },
     {
       "key": "fps_limit",
       "type": "choice",
       "default": "60",
-      "title": {"en": "Frame rate limit", "ru": "Ограничение частоты кадров", "de": "Bildratenbegrenzung", "pl": "Limit liczby klatek"},
+      "title": {
+        "en": "Frame rate limit",
+        "ru": "Ограничение частоты кадров",
+        "de": "Bildratenbegrenzung",
+        "pl": "Limit liczby klatek"
+      },
       "hint": {
         "en": "The game asks the screen for a refresh rate that is a multiple of the limit (120 Hz for 60 and 40, 90 Hz for 45): frames are shown evenly and a slow frame waits a shorter vsync. This needs the screen refresh rate set to High or Auto in Android's display settings; at a fixed 60 Hz only 60 and 30 are even. A lower limit gives an even picture in heavy scenes and keeps the phone cooler.",
         "ru": "Игра просит у экрана частоту, кратную ограничению (120 Гц для 60 и 40, 90 Гц для 45): кадры выводятся равномерно, а опоздавший кадр ждёт более короткий vsync. Для этого в настройках экрана Android частота обновления должна быть «Высокая» или «Авто»; при фиксированных 60 Гц ровно ложатся только 60 и 30. Более низкое ограничение даёт ровную картинку в тяжёлых сценах и меньше греет телефон.",
@@ -302,10 +404,22 @@
         "pl": "Ekran przełącza się na częstotliwość będącą wielokrotnością limitu (120 Hz dla 60 i 40, 90 Hz dla 45): klatki są wyświetlane równo, a spóźniona klatka czeka krótszy vsync. Niższy limit daje równy obraz w ciężkich scenach i mniej nagrzewa telefon."
       },
       "choices": [
-        {"value": "60", "title": "60 FPS"},
-        {"value": "45", "title": "45 FPS"},
-        {"value": "40", "title": "40 FPS"},
-        {"value": "30", "title": "30 FPS"}
+        {
+          "value": "60",
+          "title": "60 FPS"
+        },
+        {
+          "value": "45",
+          "title": "45 FPS"
+        },
+        {
+          "value": "40",
+          "title": "40 FPS"
+        },
+        {
+          "value": "30",
+          "title": "30 FPS"
+        }
       ]
     },
     {

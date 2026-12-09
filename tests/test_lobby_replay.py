@@ -118,8 +118,10 @@ assert.equal(ticket,1); portQuickItems(); assert.equal(pcSelects,2);
     (tmp_path / "ui_frame_draws.inc").write_text(app[start:end], encoding="utf-8")
     # Stub the Android platform calls and constants used by the host replay on Linux.
     (tmp_path / "jni.h").write_text(
-        "#define JNIEXPORT\n#define JNICALL\ntypedef void JNIEnv; typedef void *jclass; "
-        "typedef int jint; typedef unsigned char jboolean;\n")
+        "#define JNIEXPORT\n#define JNICALL\ntypedef void *jclass; typedef void *jstring; "
+        "typedef int jint; typedef unsigned char jboolean;\n"
+        "struct JNINativeInterface { jstring (*NewStringUTF)(const void *, const char *); };\n"
+        "typedef const struct JNINativeInterface *JNIEnv;\n")
     (tmp_path / "sys").mkdir()
     (tmp_path / "android").mkdir()
     (tmp_path / "android/keycodes.h").write_text("#define AKEYCODE_F9 139\n")

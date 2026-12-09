@@ -17,6 +17,7 @@ when dispatching a queued console command after the player exists. A portLoad
 event rearms queued console commands. Quickload and reload each run once per
 process. If both are requested, quickload takes precedence.
 
+    debug.prey.qa_language=russian  optional text/audio language; default English, pack fallback applies
     debug.prey.qa_preset=fight     g_godMode 1, g_infiniteAmmo 1, pl_infinite_stamina 1, pl_health 500
     debug.prey.qa_preset=ghost     g_godMode 1, p_fly_mode 1
     debug.prey.qa_preset=mod       pl_infiniteNeuromods 1 and i_giveitem ArkPickups.Player.Neuromod 12
@@ -201,9 +202,9 @@ def stage(slot, archive=ROOT / 'build' / 'prey-pc-saves-import.tar', game_cfg=No
 
 
 # Every property start() sets; stop() clears them all, so the player's next normal start is not a
-# QA start (qa_profile forces English and an isolated profile).
+# QA start (qa_profile defaults to English and an isolated profile).
 QA_PROPS = {
-    'debug.prey.qa_profile', 'debug.prey.fslog',
+    'debug.prey.qa_profile', 'debug.prey.qa_language', 'debug.prey.fslog',
     'debug.prey.qa_preset', 'debug.prey.qa_god', 'debug.prey.qa_fly', 'debug.prey.qa_ammo',
     'debug.prey.qa_stamina', 'debug.prey.qa_neuromods', 'debug.prey.qa_health',
     'debug.prey.qa_timescale', 'debug.prey.qa_give', 'debug.prey.qa_pack', 'debug.prey.qa_spawn',

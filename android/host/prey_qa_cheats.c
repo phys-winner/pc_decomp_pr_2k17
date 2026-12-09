@@ -1,3 +1,9 @@
+/* Live QA: set debug.prey.qa_allow=1 AND debug.prey.qa_live=1 before launch.
+ * Write console/Lua lines to $PREY_PORT_DIR/qa-live.txt (16 KiB, 1000 bytes/line).
+ * Polls at most every 500 ms after the player exists; sends one line per pump.
+ * Quotes and semicolons are supported. Change mtime or size to rerun content;
+ * an already consumed (mtime_ns, size) pair is not executed again.
+ */
 /* QA cheats for on-device testing. Every command is a retail PreyDll console
  * line verified against the shipping binary. Nothing here runs unless a
  * debug.prey.qa_* property is set. Command-line CVars still go through the
@@ -6,6 +12,12 @@
  * after the player exists, and only because a debug property asked for them.
  * The host enables retail dev mode when it dispatches the QA queue. */
 #include "prey_qa_cheats.h"
+#include "prey_qa_live.h"
+#include <stdlib.h>
+#include <stdint.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -22,6 +34,12 @@ typedef struct {
 static QaCheat slots[QA_SLOTS];
 static int slot_count;
 static int saw_props;
+static int live_enabled, live_seen;
+static char live_path[PATH_MAX];
+static struct timespec live_mtime;
+static off_t live_size;
+static uint64_t live_next_ms;
+static QaLiveQueue live_queue;
 static char map_level[QA_TEXT];
 static atomic_int load_action;
 
@@ -133,6 +151,18 @@ void prey_qa_cheats_init(char *command_line, size_t command_cap, char *full_comm
     slot_count = 0;
     saw_props = 0;
     map_level[0] = 0;
+    live_enabled = live_seen = 0;
+    live_next_ms = 0;
+    live_queue.count = live_queue.next = 0;
+    char allow_live[PROP_VALUE_MAX];
+    if (prop_get("debug.prey.qa_allow", allow_live, sizeof allow_live) && !strcmp(allow_live, "1") &&
+        prop_get("debug.prey.qa_live", value, sizeof value) && !strcmp(value, "1")) {
+        saw_props = 1;
+        const char *dir = getenv("PREY_PORT_DIR");
+        if (dir && dir[0] && snprintf(live_path, sizeof live_path, "%s/qa-live.txt", dir) < (int)sizeof live_path)
+            live_enabled = 1;
+        else fprintf(stderr, "PREY_QA_LIVE skip=port-dir\n");
+    }
     if (prop_get("debug.prey.qa_preset", value, sizeof value)) {
         saw_props = 1;
         add_preset(value);
@@ -190,7 +220,7 @@ void prey_qa_cheats_on_load(void) {
 }
 
 int prey_qa_cheats_waiting(void) {
-    if (load_action) return 1;
+    if (live_enabled || load_action) return 1;
     for (int i = 0; i < slot_count; ++i)
         if (!slots[i].sent) return 1;
     return 0;
@@ -209,4 +239,39 @@ const char *prey_qa_cheats_take(int inventory_ready) {
         return slots[i].text;
     }
     return NULL;
+}
+
+static void live_reject(const char *reason) {
+    fprintf(stderr, "PREY_QA_LIVE skip=%s\n", reason);
+}
+
+const char *prey_qa_live_take(void) {
+    if (!live_enabled) return NULL;
+    if (live_queue.next == live_queue.count) {
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) return NULL;
+        uint64_t ms = (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+        if (ms < live_next_ms) return NULL;
+        live_next_ms = ms + 500;
+        struct stat st;
+        if (stat(live_path, &st) || st.st_size <= 0) return NULL;
+        if (live_seen && st.st_size == live_size && st.st_mtim.tv_sec == live_mtime.tv_sec &&
+            st.st_mtim.tv_nsec == live_mtime.tv_nsec) return NULL;
+        FILE *f = fopen(live_path, "rb");
+        if (!f) { live_reject("open"); return NULL; }
+        char data[QA_LIVE_CAP];
+        size_t n = fread(data, 1, sizeof data, f);
+        int failed = ferror(f);
+        fclose(f);
+        if (failed) { live_reject("read"); return NULL; }
+        live_seen = 1;
+        live_size = st.st_size;
+        live_mtime = st.st_mtim;
+        prey_qa_live_parse(&live_queue, data, n, st.st_size > (off_t)n, live_reject);
+        fprintf(stderr, "PREY_QA_LIVE file=%s lines=%u\n", live_path, live_queue.count);
+    }
+    if (live_queue.next == live_queue.count) return NULL;
+    const char *line = live_queue.text + live_queue.offsets[live_queue.next++];
+    fprintf(stderr, "PREY_QA_LIVE exec=%.120s\n", line);
+    return line;
 }

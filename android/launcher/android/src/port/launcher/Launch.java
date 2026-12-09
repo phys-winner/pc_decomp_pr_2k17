@@ -210,6 +210,7 @@ public final class Launch {
         set("PORT_VERSION_NAME", Updates.installedName(activity));
         set("PORT_VERSION_CODE", Long.toString(Updates.installedCode(activity)));
         set("PORT_LANGUAGE", Texts.language(activity));
+        set("PORT_GPU_RENDERER", Gpu.get(activity).renderer);
         String mode = renderer();
         if (mode != null) set("PORT_RENDERER", mode);
         if (distribution.intro) set("PORT_SKIP_INTRO", skipIntro() ? "1" : "0");

@@ -316,4 +316,7 @@ CopySpan copy_span(const Texture* t);
 bool guard_copy(const char* site, CopySpan src, uint32_t src_mip, CopySpan dst, uint32_t dst_mip,
                 VkOffset3D& src_off, VkOffset3D& dst_off, VkExtent3D& extent);
 bool guard_blit(const char* site, CopySpan src, uint32_t src_mip, CopySpan dst, uint32_t dst_mip, VkImageBlit& region);
+void rdvk_diag_present(uint64_t presented, int gameplay);
+void rdvk_diag_loadstore();
+void rdvk_diag_note_discard();
 }  // namespace rdvk

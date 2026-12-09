@@ -15,6 +15,8 @@
 #include <time.h>
 #include <sys/system_properties.h>
 
+extern int rdvk_gpu_is_adreno8xx(void) __attribute__((weak));
+
 enum { HUD_WEAPONS, HUD_AMMO, HUD_RETICLE, HUD_ABILITIES, HUD_POWER,
        HUD_SPIRAL, HUD_LIGHT, HUD_SCOPE, HUD_CONSUMABLES, HUD_SHORTCUTS, HUD_SOURCES };
 static unsigned reports[HUD_SOURCES], wheels;
@@ -55,7 +57,7 @@ void prey_port_enter_game_thread(void) { game_thread = 1; }
 void prey_port_first_frame(void) { atomic_store(&ready, 1); atomic_fetch_or(&pending, APPLY_SETTINGS | APPLY_SHADOWS); }
 void prey_port_world_frame(void) {
     atomic_store(&world_frame, 1);
-    atomic_fetch_or(&pending, APPLY_SSDO);
+    if (rdvk_gpu_is_adreno8xx) atomic_fetch_or(&pending, APPLY_SSDO);
     if (prey_qa_cheats_waiting()) atomic_fetch_or(&pending, QA_CHEATS);
 }
 
@@ -294,7 +296,7 @@ static uint64_t virtual_method(uint64_t object, unsigned slot) {
 static uint64_t call_guest(CPU *cpu, uint64_t target, uint64_t object, uint64_t argument, float *number) {
     if (!target) return 0;
     CPU call = *cpu;
-    uint64_t scratch = (cpu->rsp - 160) & ~UINT64_C(15);
+    uint64_t scratch = (cpu->rsp - 1152) & ~UINT64_C(15);
     call.rsp = scratch - 40;
     wr64(call.rsp, 0);
     call.rcx = object;
@@ -313,8 +315,8 @@ static uint64_t method(CPU *cpu, uint64_t object, unsigned slot, const char *tex
     uint64_t argument = 0;
     if (text) {
         size_t n = strlen(text) + 1;
-        if (n > 128) return 0;
-        argument = (cpu->rsp - 160) & ~UINT64_C(15);
+        if (n > 1001) return 0;
+        argument = (cpu->rsp - 1152) & ~UINT64_C(15);
         memcpy((void *)(uintptr_t)argument, text, n);
     }
     return invoke(cpu, object, slot, argument, number);
@@ -387,6 +389,47 @@ static void apply_cvar(CPU *cpu, uint64_t console, uint64_t var, PortCvar *setti
     fprintf(stderr, "PREY_PORT_CVAR name=%s before=%g requested=%g effective=%g\n",
             setting->name, (double)previous, (double)value, (double)effective);
     setting->overridden = override || effective != value;
+}
+
+/* Queried lazily: device creation follows launcher option loading. */
+static uint64_t motion_blur_next;
+static int motion_blur_policy(const char *value) {
+    if (!value || !*value || !strcmp(value, "auto")) return 0;
+    if (!strcmp(value, "game") || !strcmp(value, "1")) return 1;
+    if (!strcmp(value, "off") || !strcmp(value, "0")) return 2;
+    return -1;
+}
+static void enforce_motion_blur(CPU *cpu, uint64_t console) {
+    if (!rdvk_gpu_is_adreno8xx) return; /* Standalone host harness without a renderer. */
+    static PortCvar blur = {"r_MotionBlur"};
+    static int last_policy = -1, last_gpu = -1;
+    char prop[PROP_VALUE_MAX] = {0}, force[PROP_VALUE_MAX] = {0};
+    /* The game menu owns r_MotionBlur. debug.prey.motionblur is a developer override only. */
+    int policy = 1;
+    const char *policy_name = "game";
+    __system_property_get("debug.prey.motionblur", prop);
+    if (*prop) {
+        int override = motion_blur_policy(prop);
+        if (override >= 0) {
+            policy = override;
+            policy_name = override == 0 ? "auto" : override == 1 ? "game" : "off";
+        }
+    }
+    __system_property_get("debug.prey.force_a8xx", force);
+    int forced = !strcmp(force, "1");
+    int gpu = forced || (rdvk_gpu_is_adreno8xx && rdvk_gpu_is_adreno8xx());
+    int off = policy == 2 || (policy == 0 && gpu);
+    uint64_t var = lookup_cvar(cpu, console, &blur);
+    if (!var) return; /* Console/cvar registration may still be in progress. */
+    float before = read_number(cpu, var, 0);
+    int changed = policy != last_policy || gpu != last_gpu;
+    int write = off ? before != 0 : blur.overridden;
+    if ((off && (!blur.overridden || write)) || (!off && blur.overridden))
+        apply_cvar(cpu, console, var, &blur, off, 0);
+    if (changed || write)
+        fprintf(stderr, "PREY_MOTION_BLUR policy=%s adreno8xx=%d before=%g effective=%g\n",
+            policy_name, gpu, (double)before, (double)read_number(cpu, var, 0));
+    last_policy = policy; last_gpu = gpu;
 }
 
 /* Guard each step of ArkPlayer::GetInstance (0x18157C9C0) during menu
@@ -635,21 +678,36 @@ static void sample_graphics(CPU* cpu, uint64_t console) {
     pthread_mutex_unlock(&state_lock);
 }
 
+/* A renderer-backed console can apply caster policy before level creation.
+ * Standalone host users defer grouped settings until the player is available. */
+static int pump_shadows(CPU *cpu, uint64_t console) {
+    if (!(atomic_load(&pending) & APPLY_SHADOWS)) return 1;
+    pthread_mutex_lock(&state_lock);
+    atomic_fetch_and(&pending, ~APPLY_SHADOWS);
+    int mode = shadow_mode;
+    pthread_mutex_unlock(&state_lock);
+    if (apply_shadows(cpu, console, mode)) return 1;
+    atomic_fetch_or(&pending, APPLY_SHADOWS);
+    return 0;
+}
+
 void prey_port_pump(CPU *cpu) {
-    if (!game_thread || pumping || !atomic_load(&ready) || !atomic_load(&pending)) return;
+    if (!game_thread || pumping || !atomic_load(&ready)) return;
+    uint64_t now = monotonic_ms();
+    int motion_due = rdvk_gpu_is_adreno8xx && now >= motion_blur_next;
+    if (!motion_due && !atomic_load(&pending)) return;
     int player_work = prey_ui_mode() == 1 && atomic_load(&capabilities) >= 0 && atomic_exchange(&world_frame, 0);
-    if (!player_work && !(atomic_load(&pending) & (APPLY_SHADOWS | SAMPLE_GRAPHICS))) return;
+    if (!player_work && !motion_due && !(atomic_load(&pending) & SAMPLE_GRAPHICS) &&
+        !(rdvk_gpu_is_adreno8xx && (atomic_load(&pending) & APPLY_SHADOWS))) return;
     uint64_t console = rd64(UINT64_C(0x18224DA40));
     if (!virtual_method(console, 0xb8) || !virtual_method(console, 0x120)) return;
     pumping = 1;
     uint32_t error = win64_get_error();
-    if (atomic_load(&pending) & APPLY_SHADOWS) {
-        pthread_mutex_lock(&state_lock);
-        atomic_fetch_and(&pending, ~APPLY_SHADOWS);
-        int mode = shadow_mode;
-        pthread_mutex_unlock(&state_lock);
-        if (!apply_shadows(cpu, console, mode)) atomic_fetch_or(&pending, APPLY_SHADOWS);
+    if (motion_due || (atomic_load(&pending) & (APPLY_SHADOWS | SAMPLE_GRAPHICS))) {
+        motion_blur_next = now + 1000;
+        enforce_motion_blur(cpu, console);
     }
+    if (rdvk_gpu_is_adreno8xx) pump_shadows(cpu, console);
     if ((atomic_load(&pending) & SAMPLE_GRAPHICS) && (atomic_fetch_and(&pending, ~SAMPLE_GRAPHICS) & SAMPLE_GRAPHICS))
         sample_graphics(cpu,console);
     if (!player_work) goto done;
@@ -657,6 +715,7 @@ void prey_port_pump(CPU *cpu) {
      * straight to 0x181583A30. A live IConsole alone also exists on the title. */
     uint64_t player = local_player(cpu);
     if (!player) goto done;
+    if (!rdvk_gpu_is_adreno8xx && !pump_shadows(cpu, console)) goto done;
     pthread_mutex_lock(&state_lock);
     int work = atomic_fetch_and(&pending, APPLY_SHADOWS | SAMPLE_GRAPHICS) & ~(APPLY_SHADOWS | SAMPLE_GRAPHICS);
     unsigned release = work & FINISH_FOCUS ? atomic_exchange(&focus_action, 0) : 0;
@@ -667,7 +726,7 @@ void prey_port_pump(CPU *cpu) {
     if ((work & APPLY_SETTINGS) && !apply_settings(cpu, console, center, cheats))
         atomic_fetch_or(&pending, APPLY_SETTINGS);
     if (work & PROBE_PLAYER) update_scope(player);
-    if (work & APPLY_SSDO) {
+    if ((work & APPLY_SSDO) && rdvk_gpu_is_adreno8xx) {
         static int half = -1, last_preset = -1, last_mode = -1, last_enabled = -1;
         if (half < 0) {
             char value[PROP_VALUE_MAX] = {0};
@@ -705,7 +764,9 @@ void prey_port_pump(CPU *cpu) {
     if (work & QA_CHEATS) {
         const char *line;
         int inventory = inventory_ready();
-        while ((line = prey_qa_cheats_take(inventory))) {
+        int live_sent = 0;
+        while ((line = prey_qa_cheats_take(inventory)) ||
+               (!live_sent++ && (line = prey_qa_live_take()))) {
             /* Retail startup only recognizes nodevmode. Use its own
              * SetDevMode routine on the verified CSystem in QA sessions. */
             uint64_t system = rd64(console + 0x200);

@@ -126,7 +126,17 @@ int win64_steam_dispatch(CPU *cpu, uint64_t target) {
 }
 int win64_steam_import(CPU *cpu, const char *dll, const char *name) {
     if (!dll || strcasecmp(dll, "steam_api64.dll")) return 0;
-    fprintf(stderr, "STEAM %s\n", name);
+    {
+        /* SteamInternal_ContextInit runs on every Steam interface access (thousands per session):
+           log it a few times only; other imports keep a bounded log. */
+        static int logged_ctx, logged_other;
+        int is_ctx = !strcmp(name, "SteamInternal_ContextInit");
+        int *count = is_ctx ? &logged_ctx : &logged_other;
+        if (*count < (is_ctx ? 4 : 256)) {
+            fprintf(stderr, "STEAM %s\n", name);
+            ++*count;
+        }
+    }
     if (!strcmp(name, "SteamAPI_Init")) { cpu->rax = 1; return 1; }
     if (!strcmp(name, "SteamAPI_RunCallbacks") || !strcmp(name, "SteamAPI_RegisterCallback") ||
         !strcmp(name, "SteamAPI_UnregisterCallback") || !strcmp(name, "SteamAPI_Shutdown")) {

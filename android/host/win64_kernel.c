@@ -921,7 +921,12 @@ static uint64_t create_file(CPU *c,int wide,int regular_only) {
     else if(disposition==4 && path.profile)mode|=O_CREAT;else if(disposition==5)mode|=O_TRUNC;
     if(flags&0x80000000u)mode|=O_SYNC;
     if(existed && S_ISDIR(old.st_mode) && !(flags&0x02000000u)){close(dir);return error_value(ERROR_ACCESS_DENIED,INVALID_HANDLE);}
-    int fd=openat(dir,name,mode|O_CLOEXEC|O_NOFOLLOW,0600),saved=errno;close(dir);
+    /* Android 16 external app storage keeps mode bits: game logs must be g+r for adb's ext_data_rw
+     * group (same as native.log in app.c); the app umask drops group bits, hence the fchmod. */
+    size_t name_len=strlen(name);
+    int game_log=name_len>4 && !strcasecmp(name+name_len-4,".log");
+    int fd=openat(dir,name,mode|O_CLOEXEC|O_NOFOLLOW,game_log?0660:0600),saved=errno;close(dir);
+    if(fd>=0 && game_log && writable)fchmod(fd,0660); /* also fixes a 0600 Game.log left by older builds */
     if(fd<0){if(retail_asset)fprintf(stderr,"PREY_ASSET_OPEN %s errno=%d\n",path.relative,saved);
         return error_value(regular_only&&saved==ENXIO?ERROR_ACCESS_DENIED:posix_error(saved),INVALID_HANDLE);}
     if (!existed && (mode & O_CREAT)) ++directory_generation;

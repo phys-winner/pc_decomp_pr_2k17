@@ -7,6 +7,7 @@
  *   PORT_VERSION_CODE        the port's versionCode
  *   PORT_LANGUAGE            the launcher's language: en, ru, de or pl
  *   PORT_RENDERER            the renderer id the launcher chose (absent when started without it)
+ *   PORT_GPU_RENDERER        GLES renderer string (glGetString(GL_RENDERER)), for early GPU checks
  *   PORT_SKIP_INTRO          "1" or "0" (only for distributions with an intro in port.json)
  *   PORT_PART_<ID>           a part's folder, e.g. PORT_PART_GAME=/storage/emulated/0/UT3/game
  *   PORT_TEXTURE_CACHE_ROOT  writable cache root for a textures.separateCache backend

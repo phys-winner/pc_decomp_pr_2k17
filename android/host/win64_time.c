@@ -470,6 +470,25 @@ int win64_time_call(CPU *cpu,const char *name) {
     if(!strcmp(name,"_tzset")){
         pthread_mutex_lock(&time_mutex);refresh_zone(cpu);pthread_mutex_unlock(&time_mutex);return 1;
     }
+    /* void _ftime64(struct __timeb64 *) / errno_t _ftime64_s(...): {time64 time; u16 millitm;
+     * i16 timezone (minutes west of UTC); i16 dstflag}, 16 bytes. Scaleform's ActionScript
+     * Date object reaches it (hacking movie heartbeat, 0x181964AC2). */
+    if(!strcmp(name,"_ftime64")||!strcmp(name,"_ftime64_s")){
+        int secure=name[8]=='_';
+        if(!cpu->rcx){
+            if(secure){cpu->rax=22;return 1;}
+            parameter_stop("invalid-parameter callback required for NULL _ftime64 buffer");
+        }
+        struct timespec now;clock_gettime(CLOCK_REALTIME,&now);
+        time_t secs=now.tv_sec;struct tm local;localtime_r(&secs,&local);
+        uint8_t *out=win64_pointer(cpu->rcx,16,1);memset(out,0,16);
+        int64_t t=(int64_t)now.tv_sec;uint16_t ms=(uint16_t)(now.tv_nsec/1000000);
+        int16_t dst=local.tm_isdst>0;
+        int16_t zone=(int16_t)(-(local.tm_gmtoff/60)+(dst?60:0));
+        memcpy(out,&t,8);memcpy(out+8,&ms,2);memcpy(out+10,&zone,2);memcpy(out+12,&dst,2);
+        if(secure)cpu->rax=0;
+        return 1;
+    }
     if(!strcmp(name,"_localtime64_s")){
         if(!cpu->rcx)parameter_stop("invalid-parameter callback required for NULL tm");
         win_tm *out=win64_pointer(cpu->rcx,sizeof(*out),1);memset(out,0xff,sizeof(*out));

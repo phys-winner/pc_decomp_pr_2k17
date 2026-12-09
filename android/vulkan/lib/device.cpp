@@ -1,4 +1,12 @@
 #include "formats.h"
+#include "../rdvk_gpu_policy.h"
+#include "a8xx_rdvk.h"
+#include "../rdvk_diag_pure.h"
+#include <atomic>
+static std::atomic<int> adreno8xx{0};
+extern "C" __attribute__((visibility("default"))) int rdvk_gpu_is_adreno8xx(void) {
+    return adreno8xx.load(std::memory_order_acquire);
+}
 #include "stability.h"
 #include "texcache.h"
 #include "device.h"
@@ -498,6 +506,7 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     caps.max_anisotropy = limits.maxSamplerAnisotropy;
     caps.max_dynamic_ubo = limits.maxDescriptorSetUniformBuffersDynamic;
     snprintf(caps.name, sizeof(caps.name), "%s", props.properties.deviceName);
+    adreno8xx.store(rdvk_match_adreno8xx(caps.vendor, caps.device_id, caps.name), std::memory_order_release);
     if (props.properties.apiVersion < VK_API_VERSION_1_3) { log("RDVK_GPU needs Vulkan 1.3 (%s)", caps.name); return false; }
 
     std::vector<VkExtensionProperties> extensions;
@@ -743,6 +752,7 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     formats_fallbacks();
     texcache_init();
     marker_init();
+    diag_boot();
     fencegate_ = property("debug.prey.rdvk_fencegate") == "1";
     log("RDVK_FENCEGATE on=%d", int(fencegate_));
     auto throttle_value = [](const std::string& text, uint32_t max) {
@@ -751,7 +761,10 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
         unsigned long value = strtoul(text.c_str(), &end, 10);
         return end != text.c_str() && *end == '\0' && value >= 1 && value <= max ? uint32_t(value) : 0u;
     };
-    inflight_limit_ = throttle_value(property("debug.prey.rdvk_inflight"), 7);
+    if (a8xx_prop_set("debug.prey.rdvk_inflight"))
+        inflight_limit_ = throttle_value(property("debug.prey.rdvk_inflight"), 7);
+    else
+        inflight_limit_ = 0;
     std::string lag = property("debug.prey.rdvk_presentlag");
     presentlag_dxgi_ = lag == "dxgi";
     presentlag_limit_ = presentlag_dxgi_ ? std::min(std::max(dxgi_frame_latency(), 1u), 4u) : throttle_value(lag, 4);
@@ -806,11 +819,23 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     if (preset.empty()) preset = getenv("PORT_OPTION_GPU_PRESET") ? getenv("PORT_OPTION_GPU_PRESET") : "game";
     std::string potato = property("debug.prey.potato");
     if (potato.empty()) potato = env("PORT_OPTION_POTATO_GRAPHICS");
-    snprintf(line,sizeof line,"effective render_scale=%d model_detail=%d potato=%s preset=%s pvr_tessellation=%s presentlag=%u inflight=%u marker=%s marker_prop=%s presentlag_prop=%s inflight_prop=%s",
+    snprintf(line,sizeof line,"effective render_scale=%d model_detail=%d potato=%s preset=%s pvr_tessellation=%s presentlag=%u inflight=%u marker=%s marker_prop=%s presentlag_prop=%s inflight_prop=%s mapwritewait=%d mapwait=%d foldclear=%d bigpad=%d fsr_half=%d",
         host->render_percent(),host->geometry_detail(),potato.c_str(),preset.c_str(),env("PORT_OPTION_PVR_TESSELLATION"),presentlag_limit_,inflight_limit_,marker,
-        property("debug.prey.rdvk_marker").c_str(),lag.c_str(),property("debug.prey.rdvk_inflight").c_str());
+        property("debug.prey.rdvk_marker").c_str(),lag.c_str(),property("debug.prey.rdvk_inflight").c_str(),
+        a8xx_map_wait("debug.prey.rdvk_mapwritewait"),
+        a8xx_map_wait("debug.prey.rdvk_mapwait"),
+        a8xx_fold_clear(), a8xx_bigpad(), a8xx_fsr_half(caps.shader_float16));
     block += std::string(line)+"\n";
     diag_snapshot(block);
+    {
+        const char *marker_token = timeline_ ? "timeline" : marker_query_ ? "query" : write_map_ ? "write" :
+            !has_marker() ? "0" : marker_amd_ ? "amd" : "buffer";
+        log("RDVK_A8XX_COMPAT source=policy a8xx=%d marker=%s inflight=%u mapwritewait=%d mapwait=%d foldclear=%d bigpad=%d fsr_half=%d gpu_diagnostics=%d",
+            a8xx_device_now(), marker_token, inflight_limit_,
+            a8xx_map_wait("debug.prey.rdvk_mapwritewait"),
+            a8xx_map_wait("debug.prey.rdvk_mapwait"),
+            a8xx_fold_clear(), a8xx_bigpad(), a8xx_fsr_half(caps.shader_float16), a8xx_gpu_diagnostics());
+    }
     log("RDVK_GPU driver_name=%s driver_version=0x%x driver_info=%s", driver.driverName, props.properties.driverVersion, driver.driverInfo);
     log("RDVK_GPU device=%s vendor=0x%x driver_id=%u api=%u.%u.%u push_descriptors=%d(%u) null_descriptor=%d tessellation=%d "
         "geometry=%d bc_all=%d astc=%d eds3_clamp=%d eds3_clip=%d maxTexelBufferElements=%u minStorageBufferOffsetAlignment=%llu",
@@ -851,11 +876,14 @@ void Gpu::marker_init_timeline() {
 void Gpu::marker_init() {
     std::string mode = property("debug.prey.rdvk_marker");
     const bool from_prop = !mode.empty();
-    if (!from_prop) mode = caps.vendor == 0x1010 ? "0" : "buffer";
-    else if (mode != "0" && mode != "timeline" && mode != "query" && mode != "amd" && mode != "write")
+    const char *source = "vendor";
+    if (!from_prop) {
+        mode = caps.vendor == 0x1010 ? "0" : "buffer";
+    } else if (mode != "0" && mode != "timeline" && mode != "query" && mode != "amd" && mode != "write")
         mode = "buffer";
+    if (from_prop) source = "prop";
     log("RDVK_MARKER_DEFAULT vendor=0x%x mode=%s source=%s", caps.vendor,
-        mode == "0" ? "off" : mode.c_str(), from_prop ? "prop" : "vendor");
+        mode == "0" ? "off" : mode.c_str(), source);
     if (mode == "0") { log("RDVK_MARKER off (fence status polling)"); return; }
     if (mode == "timeline") { marker_init_timeline(); return; }
     if (mode == "query") {
@@ -920,6 +948,8 @@ void Gpu::marker_init() {
     else log("RDVK_MARKER mode=buffer");
 }
 
+static void marker_fill_serial(VkCommandBuffer cmd, VkBuffer buf, uint32_t serial);
+
 /* After every command of the submission: its serial (low 32 bits). */
 void Gpu::marker_record(VkCommandBuffer cmd, uint64_t serial) {
     if (timeline_) return;   /* timeline mode: the submit signals the semaphore; no fill, no barriers */
@@ -933,10 +963,16 @@ void Gpu::marker_record(VkCommandBuffer cmd, uint64_t serial) {
         vk.vkCmdWriteBufferMarkerAMD(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, done_buf_, 0, uint32_t(serial));
         return;
     }
+    marker_fill_serial(cmd, done_buf_, uint32_t(serial));
+}
+
+/* Buffer-marker sequence shared by completion, the shadow marker, and the self-test.
+ * The self-test passes its own buffer and never the game done_buf_. */
+static void marker_fill_serial(VkCommandBuffer cmd, VkBuffer buf, uint32_t serial) {
     VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; before.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
-    vk.vkCmdFillBuffer(cmd, done_buf_, 0, 4, uint32_t(serial));
+    vk.vkCmdFillBuffer(cmd, buf, 0, 4, serial);
     VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; after.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
@@ -1175,6 +1211,7 @@ void Gpu::submit(VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphore 
         if (playtest_queries_) vk.vkCmdWriteTimestamp(f.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
             playtest_queries_, 3 * uint32_t(serial_ % FRAMES) + 2);
         marker_record(f.cmd, serial_);
+        if (shadow_on_) marker_fill_serial(f.cmd, shadow_buf_, uint32_t(serial_));
         vk_check(vk.vkEndCommandBuffer(f.cmd), "vkEndCommandBuffer");
         job.buffers[job.count++] = f.cmd;
         stream.frame_end(serial_);
@@ -1521,6 +1558,604 @@ void Gpu::poll() {
     if (done > completed()) completed_.store(done, std::memory_order_release);
 }
 
+static int diag_pick(const VkPhysicalDeviceMemoryProperties& mp, uint32_t bits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred) {
+    int fallback = -1;
+    preferred |= required;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        if (!(bits & (1u << i))) continue;
+        VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+        if ((f & required) != required) continue;
+        if ((f & preferred) == preferred) return int(i);
+        if (fallback < 0) fallback = int(i);
+    }
+    return fallback;
+}
+
+struct DiagBuf {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* map = nullptr;
+    VkDeviceSize size = 0;
+    uint32_t type = 0;
+    int coherent = 0;
+};
+
+static void diag_free(VkDevice device, DiagBuf& b) {
+    if (b.buffer) vk.vkDestroyBuffer(device, b.buffer, nullptr);
+    if (b.memory) vk.vkFreeMemory(device, b.memory, nullptr);
+    b = DiagBuf{};
+}
+
+static int diag_make(VkDevice device, const VkPhysicalDeviceMemoryProperties& mp, VkDeviceSize size, VkBufferUsageFlags usage,
+                      VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred, DiagBuf& out) {
+    out = DiagBuf{};
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = size; bi.usage = usage; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vk.vkCreateBuffer(device, &bi, nullptr, &out.buffer) != VK_SUCCESS) return 0;
+    VkMemoryRequirements req{};
+    vk.vkGetBufferMemoryRequirements(device, out.buffer, &req);
+    int type = diag_pick(mp, req.memoryTypeBits, required, preferred);
+    if (type < 0) return 0;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size; ai.memoryTypeIndex = uint32_t(type);
+    if (vk.vkAllocateMemory(device, &ai, nullptr, &out.memory) != VK_SUCCESS) return 0;
+    if (vk.vkBindBufferMemory(device, out.buffer, out.memory, 0) != VK_SUCCESS) return 0;
+    out.size = req.size; out.type = uint32_t(type);
+    out.coherent = (mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    if (mp.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        if (vk.vkMapMemory(device, out.memory, 0, VK_WHOLE_SIZE, 0, &out.map) != VK_SUCCESS) return 0;
+    }
+    return 1;
+}
+
+static void diag_log_kind(const VkPhysicalDeviceMemoryProperties& mp, const char* kind, int type, int cpu_write, int* warn) {
+    if (type < 0) {
+        log("RDVK_MEMTYPES kind=%s type=-1 flags=0x0 coherent=0 flush=no", kind);
+        return;
+    }
+    unsigned flags = mp.memoryTypes[type].propertyFlags;
+    char names[64];
+    rdvk_diag_memflags(flags, names, sizeof names);
+    int coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    log("RDVK_MEMTYPES kind=%s type=%d flags=0x%x %s coherent=%d flush=no", kind, type, flags, names, coherent);
+    if (cpu_write && !coherent) {
+        log("RDVK_MEMTYPES WARNING kind=%s noncoherent without flush", kind);
+        if (warn) *warn = 1;
+    }
+}
+
+void Gpu::shadow_init() {
+    diag_shadow = 0;
+    shadow_on_ = false;
+    if (!diag_enabled || marker_on_) return;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = 64; bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vk.vkCreateBuffer(device, &bi, nullptr, &shadow_buf_) != VK_SUCCESS) { shadow_buf_ = VK_NULL_HANDLE; return; }
+    VkMemoryRequirements req{};
+    vk.vkGetBufferMemoryRequirements(device, shadow_buf_, &req);
+    const VkMemoryPropertyFlags vis = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, coh = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                cached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    int type = -1;
+    const VkMemoryPropertyFlags wants[3] = {vis | coh | cached, vis | coh, vis};
+    for (VkMemoryPropertyFlags want : wants) {
+        for (uint32_t i = 0; i < memory_properties.memoryTypeCount && type < 0; ++i)
+            if ((req.memoryTypeBits & (1u << i)) && (memory_properties.memoryTypes[i].propertyFlags & want) == want) type = int(i);
+        if (type >= 0) break;
+    }
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size; ai.memoryTypeIndex = uint32_t(type < 0 ? 0 : type);
+    void* map = nullptr;
+    if (type < 0 || vk.vkAllocateMemory(device, &ai, nullptr, &shadow_mem_) != VK_SUCCESS ||
+        vk.vkBindBufferMemory(device, shadow_buf_, shadow_mem_, 0) != VK_SUCCESS ||
+        vk.vkMapMemory(device, shadow_mem_, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) {
+        vk.vkDestroyBuffer(device, shadow_buf_, nullptr); shadow_buf_ = VK_NULL_HANDLE;
+        if (shadow_mem_) { vk.vkFreeMemory(device, shadow_mem_, nullptr); shadow_mem_ = VK_NULL_HANDLE; }
+        return;
+    }
+    shadow_type_ = ai.memoryTypeIndex;
+    shadow_bytes_ = ai.allocationSize;
+    memory_add(shadow_type_, shadow_bytes_);
+    shadow_coherent_ = (memory_properties.memoryTypes[type].propertyFlags & coh) != 0;
+    shadow_map_ = static_cast<volatile uint32_t*>(map);
+    *shadow_map_ = 0;
+    shadow_on_ = true;
+    diag_shadow = 1;
+}
+
+uint64_t Gpu::shadow_done() {
+    if (!shadow_map_) return 0;
+    if (!shadow_coherent_) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = shadow_mem_; range.size = VK_WHOLE_SIZE;
+        vk.vkInvalidateMappedMemoryRanges(device, 1, &range);
+    }
+    uint32_t low = __atomic_load_n(shadow_map_, __ATOMIC_ACQUIRE);
+    const uint64_t wrap = uint64_t(1) << 32;
+    uint64_t done = (serial_ & ~uint64_t(0xFFFFFFFFu)) | low;
+    if (done >= serial_) done = done >= wrap ? done - wrap : 0;
+    return done;
+}
+
+void Gpu::diag_sample_fence() {
+    if (!diag_enabled) return;
+    uint64_t done = shadow_on_ ? shadow_done() : marker_on_ ? marker_done() : completed();
+    const Frame* best = nullptr;
+    for (const Frame& f : frames_) {
+        if (!f.serial || f.serial > done) continue;
+        if (!best || f.serial > best->serial) best = &f;
+    }
+    if (!best || !best->fence) return;
+    ++diag_checks_n;
+    if (vk.vkGetFenceStatus(device, best->fence) != VK_SUCCESS) ++diag_ahead_n;
+}
+
+void Gpu::diag_boot() {
+    diag_enabled = a8xx_gpu_diagnostics();
+    int warn = 0;
+    for (uint32_t i = 0; i < memory_properties.memoryHeapCount; ++i) {
+        const auto& heap = memory_properties.memoryHeaps[i];
+        log("RDVK_MEMTYPES heap i=%u size=%llu flags=0x%x", i, (unsigned long long)heap.size, heap.flags);
+    }
+    for (uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i) {
+        const auto& t = memory_properties.memoryTypes[i];
+        char names[64];
+        rdvk_diag_memflags(t.propertyFlags, names, sizeof names);
+        log("RDVK_MEMTYPES type i=%u heap=%u flags=0x%x %s", i, t.heapIndex, t.propertyFlags, names);
+    }
+    auto probe = [&](VkBufferUsageFlags usage, VkMemoryPropertyFlags req, VkMemoryPropertyFlags pref) {
+        DiagBuf b;
+        int type = -1;
+        if (diag_make(device, memory_properties, 256, usage, req, pref, b)) type = int(b.type);
+        diag_free(device, b);
+        return type;
+    };
+    const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    int stream_t = probe(stream.usage() ? stream.usage() : VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hv, 0);
+    int stage_t = probe(VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hv, 0);
+    int read_t = probe(VK_BUFFER_USAGE_TRANSFER_DST_BIT, hv, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    diag_log_kind(memory_properties, "stream", stream_t, 1, &warn);
+    diag_log_kind(memory_properties, "staging", stage_t, 1, &warn);
+    diag_log_kind(memory_properties, "dynamic", stream_t, 1, &warn);
+    diag_log_kind(memory_properties, "constant", stream_t, 1, &warn);
+    diag_log_kind(memory_properties, "readback", read_t, 0, &warn);
+    diag_log_kind(memory_properties, "upload", stage_t, 1, &warn);
+    (void)warn;
+    if (!diag_enabled) return;
+
+    uint64_t t0 = mono_ns();
+    int coherency_bad = 0, first_bad_iter = -1, marker_early = 0, timeline_early = 0, render_early = 0;
+    size_t first_bad_offset = 0;
+    const char* mode = timeline_ ? "timeline" : marker_query_ ? "query" : !marker_on_ ? "fence" : marker_amd_ ? "amd" : "buffer";
+    auto budget = [&] { return mono_ns() - t0 > 600000000ull; };
+
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pi.queueFamilyIndex = family;
+    VkFence fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    DiagBuf src, dev, dst, mark, heavy, heavy2, result;
+    VkSemaphore timeline = VK_NULL_HANDLE;
+    constexpr size_t N = 256;
+    int coherency_ran = 0, coh_skip = 0;
+    uint64_t coh_t = mono_ns();
+    if (budget()) coh_skip = 6;
+    else if (vk.vkCreateCommandPool(device, &pi, nullptr, &pool) != VK_SUCCESS ||
+        vk.vkCreateFence(device, &fi, nullptr, &fence) != VK_SUCCESS) {
+        coh_skip = 7;
+    } else if (!diag_make(device, memory_properties, N, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hv, 0, src)) {
+        coh_skip = 3;
+    } else if (!diag_make(device, memory_properties, N, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, dev)) {
+        coh_skip = 1;
+    } else if (!diag_make(device, memory_properties, N, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hv, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, dst)) {
+        coh_skip = 3;
+    } else {
+        for (int iter = 0; iter < 16 && !budget(); ++iter) {
+            rdvk_diag_pattern(static_cast<uint8_t*>(src.map), N, unsigned(iter));
+            if (!src.coherent) {
+                VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                range.memory = src.memory; range.size = VK_WHOLE_SIZE;
+                vk.vkFlushMappedMemoryRanges(device, 1, &range);
+            }
+            VkCommandBuffer cmd = VK_NULL_HANDLE;
+            VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            ai.commandPool = pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+            if (vk.vkAllocateCommandBuffers(device, &ai, &cmd) != VK_SUCCESS) break;
+            VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            if (vk.vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) break;
+            VkBufferCopy region{0, 0, N};
+            vk.vkCmdCopyBuffer(cmd, src.buffer, dev.buffer, 1, &region);
+            VkBufferMemoryBarrier mid{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            mid.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mid.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            mid.srcQueueFamilyIndex = mid.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            mid.buffer = dev.buffer; mid.size = VK_WHOLE_SIZE;
+            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &mid, 0, nullptr);
+            vk.vkCmdCopyBuffer(cmd, dev.buffer, dst.buffer, 1, &region);
+            VkBufferMemoryBarrier hostb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            hostb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; hostb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            hostb.srcQueueFamilyIndex = hostb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            hostb.buffer = dst.buffer; hostb.size = VK_WHOLE_SIZE;
+            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &hostb, 0, nullptr);
+            uint32_t serial = uint32_t(iter + 1);
+            int use_marker = marker_on_ && !timeline_ && !marker_query_;
+            if (use_marker) {
+                if (!mark.buffer && !diag_make(device, memory_properties, 64, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0, mark))
+                    use_marker = 0;
+                if (use_marker) {
+                    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; before.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
+                    if (marker_amd_ && vk.vkCmdWriteBufferMarkerAMD)
+                        vk.vkCmdWriteBufferMarkerAMD(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, mark.buffer, 0, serial);
+                    else
+                        vk.vkCmdFillBuffer(cmd, mark.buffer, 0, 4, serial);
+                    VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; after.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
+                }
+            }
+            if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) break;
+            vk.vkResetFences(device, 1, &fence);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+            VkTimelineSemaphoreSubmitInfo tl{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+            uint64_t sig = serial;
+            if (timeline_) {
+                if (!timeline) {
+                    VkSemaphoreTypeCreateInfo ty{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+                    ty.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+                    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ty};
+                    if (vk.vkCreateSemaphore(device, &sci, nullptr, &timeline) != VK_SUCCESS) timeline = VK_NULL_HANDLE;
+                }
+                if (timeline) {
+                    tl.signalSemaphoreValueCount = 1; tl.pSignalSemaphoreValues = &sig;
+                    si.pNext = &tl; si.signalSemaphoreCount = 1; si.pSignalSemaphores = &timeline;
+                }
+            }
+            if (vk.vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) { if (!coherency_ran) coh_skip = 9; break; }
+            uint64_t wait0 = mono_ns();
+            int done = 0;
+            while (mono_ns() - wait0 < 8000000ull) {
+                if (timeline_ && timeline && vk.vkGetSemaphoreCounterValue) {
+                    uint64_t value = 0;
+                    if (vk.vkGetSemaphoreCounterValue(device, timeline, &value) == VK_SUCCESS && value >= sig) { done = 1; break; }
+                } else if (use_marker && mark.map) {
+                    if (!mark.coherent) {
+                        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                        range.memory = mark.memory; range.size = VK_WHOLE_SIZE;
+                        vk.vkInvalidateMappedMemoryRanges(device, 1, &range);
+                    }
+                    if (__atomic_load_n(static_cast<uint32_t*>(mark.map), __ATOMIC_ACQUIRE) == serial) { done = 1; break; }
+                } else if (vk.vkWaitForFences(device, 1, &fence, VK_TRUE, 0) == VK_SUCCESS) { done = 1; break; }
+            }
+            if (!done) vk.vkWaitForFences(device, 1, &fence, VK_TRUE, 20000000ull);
+            if (!dst.coherent) {
+                VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                range.memory = dst.memory; range.size = VK_WHOLE_SIZE;
+                vk.vkInvalidateMappedMemoryRanges(device, 1, &range);
+            }
+            size_t off = 0;
+            if (rdvk_diag_compare(static_cast<uint8_t*>(dst.map), N, unsigned(iter), &off)) {
+                ++coherency_bad;
+                if (first_bad_iter < 0) { first_bad_iter = iter; first_bad_offset = off; }
+            }
+            ++coherency_ran;
+            vk.vkResetCommandPool(device, pool, 0);
+        }
+    }
+    {
+        unsigned long long coh_ms = (unsigned long long)((mono_ns() - coh_t) / 1000000ull);
+        if (coh_skip && !coherency_ran)
+            log("RDVK_SELFTEST coherency skipped=%s ran=0 ms=%llu", rdvk_diag_skip_name(coh_skip), coh_ms);
+        else
+            log("RDVK_SELFTEST coherency iters=16 ran=%d bad=%d first_bad_iter=%d first_bad_offset=%zu mode=%s ms=%llu",
+                coherency_ran, coherency_bad, first_bad_iter, first_bad_offset, mode, coh_ms);
+    }
+
+    auto log_self = [&](const char* name, int skip, int ran, int early, int invalid, uint64_t max_poll, uint64_t tstart) {
+        unsigned long long ms = (unsigned long long)((mono_ns() - tstart) / 1000000ull);
+        if (skip && !ran)
+            log("RDVK_SELFTEST %s skipped=%s ran=%d ms=%llu", name, rdvk_diag_skip_name(skip), ran, ms);
+        else
+            log("RDVK_SELFTEST %s iters=16 ran=%d early=%d invalid=%d max_poll_us=%llu ms=%llu", name, ran, early, invalid,
+                (unsigned long long)(max_poll / 1000ull), ms);
+    };
+    auto read_u32 = [&](DiagBuf& b) -> uint32_t {
+        if (!b.map) return 0;
+        if (!b.coherent) {
+            VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+            range.memory = b.memory; range.size = VK_WHOLE_SIZE;
+            vk.vkInvalidateMappedMemoryRanges(device, 1, &range);
+        }
+        return __atomic_load_n(static_cast<uint32_t*>(b.map), __ATOMIC_ACQUIRE);
+    };
+
+    auto order_test = [&](int use_timeline, int* invalid_out) -> int {
+        const char* name = use_timeline ? "marker_order_timeline" : "marker_order";
+        uint64_t ts = mono_ns();
+        int early = 0, invalid = 0, ran = 0, skip = 0;
+        uint64_t max_poll = 0;
+        constexpr VkDeviceSize BIG = 64ull << 20;
+        if (!pool) skip = 7;
+        else if (budget()) skip = 6;
+        else if (!(heavy.buffer || diag_make(device, memory_properties, BIG, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, heavy)))
+            skip = 1;
+        else if (!(heavy2.buffer || diag_make(device, memory_properties, BIG, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, heavy2)))
+            skip = 2;
+        else if (!(result.buffer || diag_make(device, memory_properties, 256, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hv, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, result)))
+            skip = 3;
+        else if (!(mark.buffer || diag_make(device, memory_properties, 64, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hv, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, mark)))
+            skip = 4;
+        else if (use_timeline && (!caps.timeline_semaphore || !vk.vkGetSemaphoreCounterValue)) skip = 8;
+        else if (use_timeline) {
+            if (!timeline) {
+                VkSemaphoreTypeCreateInfo ty{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+                ty.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+                VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ty};
+                if (vk.vkCreateSemaphore(device, &sci, nullptr, &timeline) != VK_SUCCESS) { timeline = VK_NULL_HANDLE; skip = 8; }
+            }
+        }
+        if (!skip) {
+            for (int iter = 0; iter < 16 && !budget(); ++iter) {
+                uint32_t V = 0xA5000000u | uint32_t(iter + 1);
+                uint32_t serial = uint32_t(0x1000 + iter + 1);
+                VkCommandBuffer cmd = VK_NULL_HANDLE;
+                VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                ai.commandPool = pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+                if (vk.vkAllocateCommandBuffers(device, &ai, &cmd) != VK_SUCCESS) { if (!ran) skip = 9; break; }
+                VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                if (vk.vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) { if (!ran) skip = 9; break; }
+                vk.vkCmdFillBuffer(cmd, heavy.buffer, 0, BIG, 0x11111111u);
+                VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+                bb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; bb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bb.buffer = heavy.buffer; bb.size = VK_WHOLE_SIZE;
+                vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &bb, 0, nullptr);
+                VkBufferCopy region{0, 0, BIG};
+                vk.vkCmdCopyBuffer(cmd, heavy.buffer, heavy2.buffer, 1, &region);
+                vk.vkCmdFillBuffer(cmd, heavy2.buffer, 0, BIG, V);
+                VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; before.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
+                vk.vkCmdFillBuffer(cmd, result.buffer, 0, 4, V);
+                if (!use_timeline) marker_fill_serial(cmd, mark.buffer, serial);
+                else {
+                    VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; after.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
+                }
+                if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) { if (!ran) skip = 9; break; }
+                vk.vkResetFences(device, 1, &fence);
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+                VkTimelineSemaphoreSubmitInfo tl{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+                uint64_t sig = serial;
+                if (use_timeline) {
+                    tl.signalSemaphoreValueCount = 1; tl.pSignalSemaphoreValues = &sig;
+                    si.pNext = &tl; si.signalSemaphoreCount = 1; si.pSignalSemaphores = &timeline;
+                }
+                if (vk.vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) { if (!ran) skip = 9; break; }
+                uint64_t wait0 = mono_ns();
+                int seen = 0;
+                while (mono_ns() - wait0 < 15000000ull) {
+                    if (use_timeline) {
+                        uint64_t value = 0;
+                        if (vk.vkGetSemaphoreCounterValue(device, timeline, &value) == VK_SUCCESS && value >= sig) { seen = 1; break; }
+                    } else if (mark.map) {
+                        if (!mark.coherent) {
+                            VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                            range.memory = mark.memory; range.size = VK_WHOLE_SIZE;
+                            vk.vkInvalidateMappedMemoryRanges(device, 1, &range);
+                        }
+                        if (__atomic_load_n(static_cast<uint32_t*>(mark.map), __ATOMIC_ACQUIRE) == serial) { seen = 1; break; }
+                    }
+                }
+                uint64_t poll = mono_ns() - wait0;
+                if (poll > max_poll) max_poll = poll;
+                int saw_bad = seen && result.map && read_u32(result) != V;
+                vk.vkWaitForFences(device, 1, &fence, VK_TRUE, 20000000ull);
+                if (result.map && read_u32(result) != V) ++invalid;
+                else if (saw_bad) ++early;
+                vk.vkResetCommandPool(device, pool, 0);
+                ++ran;
+            }
+            if (!ran && !skip && budget()) skip = 6;
+        }
+        if (invalid_out) *invalid_out = invalid;
+        log_self(name, skip, ran, early, invalid, max_poll, ts);
+        return early;
+    };
+
+    auto render_test = [&](int* invalid_out) -> int {
+        uint64_t ts = mono_ns();
+        int early = 0, invalid = 0, ran = 0, skip = 0;
+        uint64_t max_poll = 0;
+        struct Img { VkImage image = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
+        Img color, depth;
+        auto img_free = [&](Img& im) {
+            if (im.view) vk.vkDestroyImageView(device, im.view, nullptr);
+            if (im.image) vk.vkDestroyImage(device, im.image, nullptr);
+            if (im.mem) vk.vkFreeMemory(device, im.mem, nullptr);
+            im = Img{};
+        };
+        auto img_make = [&](Img& im, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect) -> int {
+            VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ii.imageType = VK_IMAGE_TYPE_2D; ii.format = fmt;
+            ii.extent = {2048, 2048, 1}; ii.mipLevels = 1; ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ii.usage = usage; ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vk.vkCreateImage(device, &ii, nullptr, &im.image) != VK_SUCCESS) return 0;
+            VkMemoryRequirements req{};
+            vk.vkGetImageMemoryRequirements(device, im.image, &req);
+            int type = diag_pick(memory_properties, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+            if (type < 0) return 0;
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = req.size; ai.memoryTypeIndex = uint32_t(type);
+            if (vk.vkAllocateMemory(device, &ai, nullptr, &im.mem) != VK_SUCCESS) return 0;
+            if (vk.vkBindImageMemory(device, im.image, im.mem, 0) != VK_SUCCESS) return 0;
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = im.image; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fmt;
+            vi.subresourceRange.aspectMask = aspect; vi.subresourceRange.levelCount = 1; vi.subresourceRange.layerCount = 1;
+            if (vk.vkCreateImageView(device, &vi, nullptr, &im.view) != VK_SUCCESS) return 0;
+            return 1;
+        };
+        if (!pool) skip = 7;
+        else if (budget()) skip = 6;
+        else if (!(result.buffer || diag_make(device, memory_properties, 256, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hv, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, result)))
+            skip = 3;
+        else if (!(mark.buffer || diag_make(device, memory_properties, 64, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hv, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, mark)))
+            skip = 4;
+        else if (!img_make(color, VK_FORMAT_R8G8B8A8_UNORM,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
+            skip = 5;
+        else
+            (void)img_make(depth, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+        if (!skip) {
+            VkImageLayout color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImageLayout depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            for (int iter = 0; iter < 16 && !budget(); ++iter) {
+                const int cr = (iter & 1) ? 1 : 0, cg = (iter & 2) ? 1 : 0, cb = (iter & 4) ? 1 : 0;
+                const float r = cr ? 1.f : 0.f, g = cg ? 1.f : 0.f, b = cb ? 1.f : 0.f;
+                const uint32_t V = rdvk_diag_rgba8(cr, cg, cb, 1);
+                const uint32_t serial = uint32_t(0x2000 + iter + 1);
+                VkCommandBuffer cmd = VK_NULL_HANDLE;
+                VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                ai.commandPool = pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
+                if (vk.vkAllocateCommandBuffers(device, &ai, &cmd) != VK_SUCCESS) { if (!ran) skip = 9; break; }
+                VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                if (vk.vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) { if (!ran) skip = 9; break; }
+                VkImageMemoryBarrier to_att[2]{};
+                uint32_t nb = 0;
+                to_att[nb].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                to_att[nb].oldLayout = color_layout; to_att[nb].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                to_att[nb].srcQueueFamilyIndex = to_att[nb].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_att[nb].image = color.image;
+                to_att[nb].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                to_att[nb].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                if (color_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) to_att[nb].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                ++nb;
+                if (depth.view) {
+                    to_att[nb].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                    to_att[nb].oldLayout = depth_layout; to_att[nb].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                    to_att[nb].srcQueueFamilyIndex = to_att[nb].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    to_att[nb].image = depth.image;
+                    to_att[nb].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+                    to_att[nb].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                    ++nb;
+                }
+                vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    0, 0, nullptr, 0, nullptr, nb, to_att);
+                VkRenderingAttachmentInfo catt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                catt.imageView = color.view; catt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                catt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; catt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                VkRenderingAttachmentInfo datt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                if (depth.view) {
+                    datt.imageView = depth.view; datt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                    datt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; datt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                    datt.clearValue.depthStencil.depth = 1.f;
+                }
+                VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                ri.renderArea = {{0, 0}, {2048, 2048}}; ri.layerCount = 1;
+                ri.colorAttachmentCount = 1; ri.pColorAttachments = &catt;
+                ri.pDepthAttachment = depth.view ? &datt : nullptr;
+                vk.vkCmdBeginRendering(cmd, &ri);
+                VkClearAttachment ca{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+                for (int c = 0; c < 64; ++c) {
+                    ca.clearValue.color.float32[0] = (c & 1) ? 1.f : 0.f;
+                    ca.clearValue.color.float32[1] = (c & 2) ? 1.f : 0.f;
+                    ca.clearValue.color.float32[2] = (c & 4) ? 1.f : 0.f;
+                    ca.clearValue.color.float32[3] = 1.f;
+                    int32_t ox = int32_t((c * 37) % 1025), oy = int32_t((c * 91) % 1025);
+                    VkClearRect part{{{ox, oy}, {1024, 1024}}, 0, 1};
+                    vk.vkCmdClearAttachments(cmd, 1, &ca, 1, &part);
+                }
+                if (depth.view) {
+                    VkClearAttachment da{}; da.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+                    da.clearValue.depthStencil.depth = 0.f;
+                    for (int c = 0; c < 8; ++c) {
+                        int32_t ox = int32_t((c * 50) % 1025), oy = int32_t((c * 70) % 1025);
+                        VkClearRect drect{{{ox, oy}, {1024, 1024}}, 0, 1};
+                        vk.vkCmdClearAttachments(cmd, 1, &da, 1, &drect);
+                    }
+                }
+                ca.clearValue.color.float32[0] = r; ca.clearValue.color.float32[1] = g;
+                ca.clearValue.color.float32[2] = b; ca.clearValue.color.float32[3] = 1.f;
+                VkClearRect pix{{{2047, 2047}, {1, 1}}, 0, 1};
+                vk.vkCmdClearAttachments(cmd, 1, &ca, 1, &pix);
+                vk.vkCmdEndRendering(cmd);
+                VkImageMemoryBarrier to_copy{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                to_copy.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT; to_copy.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                to_copy.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; to_copy.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                to_copy.srcQueueFamilyIndex = to_copy.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_copy.image = color.image; to_copy.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 0, nullptr, 0, nullptr, 1, &to_copy);
+                color_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                depth_layout = depth.view ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : depth_layout;
+                VkBufferImageCopy copy{};
+                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.imageOffset = {2047, 2047, 0}; copy.imageExtent = {1, 1, 1};
+                vk.vkCmdCopyImageToBuffer(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, result.buffer, 1, &copy);
+                marker_fill_serial(cmd, mark.buffer, serial);
+                if (vk.vkEndCommandBuffer(cmd) != VK_SUCCESS) { if (!ran) skip = 9; break; }
+                vk.vkResetFences(device, 1, &fence);
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+                if (vk.vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) { if (!ran) skip = 9; break; }
+                uint64_t wait0 = mono_ns();
+                int seen = 0;
+                while (mono_ns() - wait0 < 20000000ull && mark.map) {
+                    if (!mark.coherent) {
+                        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                        range.memory = mark.memory; range.size = VK_WHOLE_SIZE;
+                        vk.vkInvalidateMappedMemoryRanges(device, 1, &range);
+                    }
+                    if (__atomic_load_n(static_cast<uint32_t*>(mark.map), __ATOMIC_ACQUIRE) == serial) { seen = 1; break; }
+                }
+                uint64_t poll = mono_ns() - wait0;
+                if (poll > max_poll) max_poll = poll;
+                int saw_bad = seen && result.map && read_u32(result) != V;
+                vk.vkWaitForFences(device, 1, &fence, VK_TRUE, 30000000ull);
+                if (result.map && read_u32(result) != V) ++invalid;
+                else if (saw_bad) ++early;
+                vk.vkResetCommandPool(device, pool, 0);
+                ++ran;
+            }
+            if (!ran && !skip && budget()) skip = 6;
+        }
+        img_free(color); img_free(depth);
+        if (invalid_out) *invalid_out = invalid;
+        log_self("marker_order_render", skip, ran, early, invalid, max_poll, ts);
+        return early;
+    };
+
+    if (!pool) {
+        log("RDVK_SELFTEST marker_order skipped=%s ran=0 ms=0", rdvk_diag_skip_name(7));
+        log("RDVK_SELFTEST marker_order_render skipped=%s ran=0 ms=0", rdvk_diag_skip_name(7));
+        log("RDVK_SELFTEST marker_order_timeline skipped=%s ran=0 ms=0", rdvk_diag_skip_name(7));
+    } else {
+        int inv_m = 0, inv_r = 0, inv_t = 0;
+        marker_early = order_test(0, &inv_m);
+        render_early = render_test(&inv_r);
+        timeline_early = order_test(1, &inv_t);
+        log("RDVK_SELFTEST done ms=%llu ran=%d coherency_bad=%d marker_early=%d timeline_early=%d render_early=%d invalid=%d",
+            (unsigned long long)((mono_ns() - t0) / 1000000ull), coherency_ran, coherency_bad, marker_early, timeline_early, render_early,
+            inv_m + inv_r + inv_t);
+    }
+    if (!pool)
+        log("RDVK_SELFTEST done ms=%llu ran=%d coherency_bad=%d marker_early=%d timeline_early=%d render_early=%d invalid=0",
+            (unsigned long long)((mono_ns() - t0) / 1000000ull), coherency_ran, coherency_bad, marker_early, timeline_early, render_early);
+    shadow_init();
+    diag_free(device, src); diag_free(device, dev); diag_free(device, dst);
+    diag_free(device, mark); diag_free(device, heavy); diag_free(device, heavy2); diag_free(device, result);
+    if (timeline) vk.vkDestroySemaphore(device, timeline, nullptr);
+    if (fence) vk.vkDestroyFence(device, fence, nullptr);
+    if (pool) vk.vkDestroyCommandPool(device, pool, nullptr);
+}
+
 void Gpu::destroy() {
     if (!device) return;
     stop_submit_thread();
@@ -1534,6 +2169,9 @@ void Gpu::destroy() {
     stream.destroy();
     staging.destroy();
     memory.destroy();
+    if (shadow_buf_) { vk.vkDestroyBuffer(device, shadow_buf_, nullptr); shadow_buf_ = VK_NULL_HANDLE; }
+    if (shadow_mem_) { vk.vkFreeMemory(device, shadow_mem_, nullptr); memory_remove(shadow_type_, shadow_bytes_); shadow_mem_ = VK_NULL_HANDLE; }
+    shadow_map_ = nullptr; shadow_on_ = false; diag_shadow = 0;
     if (done_buf_) { vk.vkDestroyBuffer(device, done_buf_, nullptr); done_buf_ = VK_NULL_HANDLE; }
     if (done_mem_) { vk.vkFreeMemory(device, done_mem_, nullptr); memory_remove(done_type_, done_bytes_); done_mem_ = VK_NULL_HANDLE; }
     done_map_ = nullptr;

@@ -338,6 +338,69 @@ def after(script, anchor, addition):
     return ("__Packages/code/" + script + ".as", anchor, anchor + "\n" + addition)
 
 
+# Session methods, not file lifetime: this HUD can remain loaded between hacks.
+# A root child ticks only while its movie advances; ancestors must be visible.
+RULES['danielle_hacking_2.gfx'] = [after('HUD/HackingMinigame2',
+    'function ' + method + '\n   {', addition) for method, addition in [
+    ('HackingMinigame2()', '''      var portRoot = eval("_root");
+      portRoot.portHackRunning = false;
+      portRoot.portHackToken = "";
+      portRoot.portHackReport = function(visible)
+      {
+         var state = visible ? "1|" + this.portHackToken : "hide|";
+         var now = getTimer();
+         if(state != this.portHackLast || (visible && now - this.portHackAt >= 200))
+         {
+            this.portHackLast = state;
+            this.portHackAt = now;
+            fscommand("portHack",state);
+         }
+      };
+      var portTick = portRoot.createEmptyMovieClip("portHackTick",portRoot.getNextHighestDepth());
+      portTick.onEnterFrame = function()
+      {
+         var visible = this._parent.portHackRunning && !this._parent.portHackPaused;
+         var mc = code.HUD.HackingMinigame2.screenMC;
+         while(mc != undefined)
+         {
+            if(!mc._visible || mc._alpha == 0) visible = false;
+            mc = mc._parent;
+         }
+         this._parent.portHackReport(visible);
+      };'''),
+    ('hackingOpen(target, level)', '      eval("_root").portHackRunning = true; eval("_root").portHackPaused = false; eval("_root").portHackToken = ""; eval("_root").portHackLast = undefined; fscommand("portHack","open|");'),
+    ('hackingClose()', '      eval("_root").portHackRunning = false; eval("_root").portHackLast = undefined; fscommand("portHack","0|");'),
+    ('hackingSuccess()', '      eval("_root").portHackRunning = false; eval("_root").portHackLast = undefined; fscommand("portHack","0|");'),
+    ('hackingFail(How)', '      eval("_root").portHackRunning = false; eval("_root").portHackLast = undefined; fscommand("portHack","0|");'),
+    ('pauseHacking(Value)', '      eval("_root").portHackPaused = Value; if(Value) eval("_root").portHackReport(false); else { eval("_root").portHackLast = undefined; fscommand("portHack","open|"); }'),
+    ('updatePrompt(icon, x, y, vis, flashRed)', '''      var portFaces = ["xi_x","xi_y","xi_a","xi_b"];
+      for(var portI = 0; portI < 4; portI++)
+      {
+         if(icon == portFaces[portI])
+         {
+            var portAscii = Key.getAscii(0,0,20581 + portI);
+            if(portAscii != 0)
+            {
+               if(portAscii == 1) icon = "Mouse";
+               else if(portAscii < 256) icon = portAscii == 32 ? "Space" : String.fromCharCode(portAscii);
+               else
+               {
+                  var portKey = portAscii - 256;
+                  var portNames = {k19:"Up",k20:"Down",k21:"Left",k22:"Right",k55:",",k56:".",k57:"Left Alt",k58:"Right Alt",k59:"Left Shift",k60:"Right Shift",k61:"Tab",k66:"Enter",k67:"Backspace",k68:"`",k69:"-",k70:"=",k71:"[",k72:"]",k73:"\\\\",k74:";",k75:"'",k76:"/",k92:"Page Up",k93:"Page Down",k111:"Escape",k112:"Delete",k113:"Left Ctrl",k114:"Right Ctrl",k115:"Caps Lock",k122:"Home",k123:"End",k124:"Insert"};
+                  icon = portKey >= 131 && portKey <= 142 ? "F" + (portKey - 130) : portNames["k" + portKey];
+               }
+            }
+         }
+      }
+      // Retail keeps the visible glyph when an update carries icon "": keep the token too.
+      if(!vis) eval("_root").portHackToken = "";
+      else if(icon != "" && icon != undefined) eval("_root").portHackToken = icon;
+      if(eval("_root").portHackRunning && !eval("_root").portHackPaused)
+         eval("_root").portHackReport(true);''')]]
+RULES.setdefault('danielle_death_screen.gfx', []).append(after('Menus/Death',
+    'function deathScreenDim()\n   {', '      fscommand("portHack","0|");'))
+
+
 RULES['danielle_savegame.gfx'] += [PAD_HELPER, after(
     'Shell/SaveLoad', 'MC.gotoAndStop("_default");\n      MC.inner_mc.text_mc._visible = true;',
     '      eval("_root").portPad(MC.hitbox_mc,1312,90);')]
@@ -1228,6 +1291,7 @@ function portTouchContext()
    if(firePrompt != portFirePrompt) { portFirePrompt = firePrompt; portReticle(ret.currentReticle); }
    var hand = ret.currentInteract;
    var examine = hand == "examine";
+   var repair = false;
    if(active && tut.isTutOpen)
    {
       var help = safe.quadrant_W.tutorial.inner_mc.help_txt.text;
@@ -1243,17 +1307,30 @@ function portTouchContext()
       examine = examine || portExamineHint;
    }
    var terminal = active && tut.isTutOpen && portTerminalHint;
-   if(active && action.isOpen && safe.quadrant_C.interact._visible && !examine)
+   if(active && action.isOpen && safe.quadrant_C.interact._visible)
    {
       for(var i = 0; i < action.promptArray.length; i += action.ParamLength)
       {
          var key = String(action.promptArray[i + action.iPrompt]).toLowerCase();
-         if(key == "z" && action.promptArray[i + action.iEnabled]) { examine = true; break; }
+         while(key.charAt(0) == " ") { key = key.substr(1); }
+         while(key.charAt(key.length - 1) == " ") { key = key.substr(0,key.length - 1); }
+         if(key.charAt(0) == "[" && key.charAt(key.length - 1) == "]")
+         {
+            key = key.substr(1,key.length - 2);
+            while(key.charAt(0) == " ") { key = key.substr(1); }
+            while(key.charAt(key.length - 1) == " ") { key = key.substr(0,key.length - 1); }
+         }
+         if(action.promptArray[i + action.iEnabled])
+         {
+            if(key == "z") { examine = true; }
+            if(key == "g") { repair = true; }
+         }
       }
    }
    var use = hand == "interact" || hand == "carry" || hand == "pickup" ||
              (action.isOpen && safe.quadrant_C.interact._visible);
-   var state = (active ? (examine ? 2 : use ? 1 : 0) : 0) | (tutorial ? 4 : 0) | (zg.isOpen ? 8 : 0) | (terminal ? 16 : 0);
+   var state = (active ? (examine ? 2 : use ? 1 : 0) : 0) | (tutorial ? 4 : 0) | (zg.isOpen ? 8 : 0) | (terminal ? 16 : 0) |
+               (active && action.isOpen && safe.quadrant_C.interact._visible && repair ? 32 : 0);
    var now = getTimer();
    if(state != portLastContext || now < portContextAt || (state && now - portContextAt > 200))
    {
@@ -1577,3 +1654,113 @@ for movie, cls, method, condition in [
 RULES['danielle_PDA.gfx'] += [
     after('PDA/Common/ContextMenu', 'function onMouseDown(button, targetPath, mouseIdx, x, y, dblClick)\n   {',
           '      if(getTimer() - this.portOpenedAt < 400) { fscommand("portTouchLog","CONTEXT_GUARD"); return; }')]
+
+
+# Ending choice: leased touch overlay and direct commands through Key.getAscii.
+CHOICE_INIT = """
+      var owner = this;
+      owner.portId = Key.getAscii(0,0,20586);
+      owner.portLoc = typeof code == "undefined" ? Loc : code.Menus.EndGameChoice.Loc;
+      owner.portLeftTXT = typeof code == "undefined" ? leftTXT : code.Menus.EndGameChoice.leftTXT;
+      owner.portRightTXT = typeof code == "undefined" ? rightTXT : code.Menus.EndGameChoice.rightTXT;
+      leftMC.onPress = function() { if(owner.pageEnabled) { owner.HLLeft(); owner.btnSelect(); } };
+      rightMC.onPress = function() { if(owner.pageEnabled) { owner.HLRight(); owner.btnSelect(); } };
+      var tick = _root.createEmptyMovieClip("portChoiceTick",_root.getNextHighestDepth());
+      tick.onEnterFrame = function()
+      {
+         var location = owner.portLoc;
+         if(!owner.pageEnabled || !location._visible || location._alpha <= 0) { return; }
+         var ancestor = location;
+         while(ancestor != undefined) {
+            if(ancestor._visible == false || ancestor._alpha <= 0) { return; }
+            ancestor = ancestor._parent;
+         }
+         var command = Key.getAscii(0,0,owner.portId ? 1048576 + owner.portId * 4 + 1 : 20585);
+         if(command == 1 || command == 3) { owner.HLLeft(); }
+         if(command == 2 || command == 4) { owner.HLRight(); }
+         if(command == 3 || command == 4) { owner.btnSelect(); }
+         if(owner.pageEnabled && (owner.portChoiceAt == undefined || getTimer() - owner.portChoiceAt >= 200))
+         {
+            owner.portChoiceAt = getTimer();
+            var leftLabel = owner.portLeftTXT.text;
+            var rightLabel = owner.portRightTXT.text;
+            fscommand("portChoice","1|endgame|2|" + escape(leftLabel) + "|" + escape(rightLabel) + (owner.portId ? "|0|src=0|id=" + owner.portId : ""));
+         }
+      };
+"""
+RULES['danielle_endgame.gfx'] += [
+    after('Menus/EndGameChoice', 'function EndGameChoice()\n   {', CHOICE_INIT),
+    after('Menus/EndGameChoice', 'this.pageEnabled = true;',
+          '      if(this.portId) { fscommand("portChoice","0|id=" + this.portId); } this.portId = Key.getAscii(0,0,20586); this.portChoiceAt = undefined;'),
+    after('Menus/EndGameChoice', 'function exitPage()\n   {', '      fscommand("portChoice","0|" + (this.portId ? "id=" + this.portId : ""));'),
+    after('Menus/EndGameChoice', 'fscommand("choiceOutput",_loc3_);', '         fscommand("portChoice","0|" + (this.portId ? "id=" + this.portId : ""));'),
+    after('Menus/EndGameChoice', 'function onMouseDown(button, targetPath, mouseIdx, x, y, dblClick)\n   {',
+          '      if(Key.getAscii(0,0,20562) != 0) { return; }'),
+]
+
+DIALOG_CHOICE_METHODS = """
+   var portSource;
+   var portId;
+   var portLabels;
+   var portShown;
+   var portChoiceAt;
+   function portChoiceReport()
+   {
+      if(!this.portShown || this.portLabels.length == 0) { return; }
+      var ancestor = this.m_baseMC;
+      while(ancestor != undefined) {
+         if(ancestor._visible == false || ancestor._alpha <= 0) { return; }
+         ancestor = ancestor._parent;
+      }
+      var report = "1|dialog|" + this.portLabels.length;
+      for(var i = 0; i < this.portLabels.length; i++) { report += "|" + escape(this.portLabels[i]); }
+      report += "|" + (this.m_layoutHookMC._visible ? "0" : "1");
+      if(this.portId) { report += "|src=" + this.portSource + "|id=" + this.portId; }
+      fscommand("portChoice",report);
+      this.portChoiceAt = getTimer();
+   }
+   function portChoiceTick()
+   {
+      if(!this.portShown || !this.m_baseMC._visible || this.m_baseMC._alpha <= 0) { return; }
+      var ancestor = this.m_baseMC;
+      while(ancestor != undefined) {
+         if(ancestor._visible == false || ancestor._alpha <= 0) { return; }
+         ancestor = ancestor._parent;
+      }
+      var command = Key.getAscii(0,0,this.portId ? 1048576 + this.portId * 4 + 2 : 20585);
+      var n = this.portLabels.length;
+      if(command == n * 2 + 1) { this.pressEnter(); }
+      if(command > 0 && command <= n * 2)
+      {
+         var index = (command - 1) % n;
+         this.RollOutLast(); this.currentIndex = index; this.RollOverNew();
+         if(command > n) { this.onButtonPress(String(index)); }
+      }
+      if(this.portShown && (this.portChoiceAt == undefined || getTimer() - this.portChoiceAt >= 200)) { this.portChoiceReport(); }
+   }
+"""
+for movie, suffix in [('danielle_dialog.GFX', ''), ('danielle_dialog_ingame.gfx', '_InGame')]:
+    cls = 'Component/Dialog' + suffix
+    RULES[movie] += [
+        after(cls, '   var m_baseMC;', DIALOG_CHOICE_METHODS),
+        after(cls, 'function Dialog' + suffix + '()\n   {', '      this.portSource = ' + ('2' if suffix else '1') + '; this.portLabels = new Array(); this.portShown = false;'),
+        after(cls, 'function init(mc)\n   {', """      var owner = this;
+      var tick = _root.createEmptyMovieClip("portChoiceTick",_root.getNextHighestDepth());
+      tick.onEnterFrame = function() { owner.portChoiceTick(); };"""),
+        after(cls, '_loc4_.setLabel(label);', '         this.portLabels.push(label); if(this.portId) { fscommand("portChoice","0|id=" + this.portId); } this.portId = Key.getAscii(0,0,20586); this.portShown = true; this.portChoiceReport();'),
+        after(cls, 'function clearButtons()\n   {', '      fscommand("portChoice","0|" + (this.portId ? "id=" + this.portId : "")); this.portLabels = new Array(); if(this.portId) { fscommand("portChoice","0|id=" + this.portId); } this.portId = Key.getAscii(0,0,20586);'),
+        after(cls, 'function onShow()\n   {', '      this.portShown = true; if(this.portId) { fscommand("portChoice","0|id=" + this.portId); } this.portId = Key.getAscii(0,0,20586); this.portChoiceReport();'),
+        after(cls, 'function format(animate)\n   {', '      this.portShown = true; if(this.portId) { fscommand("portChoice","0|id=" + this.portId); } this.portId = Key.getAscii(0,0,20586); this.portChoiceReport();'),
+        after(cls, 'function animateOff()\n   {', '      this.portShown = false; fscommand("portChoice","0|" + (this.portId ? "id=" + this.portId : ""));'),
+        after(cls, 'function onHide()\n   {', '      this.portShown = false; fscommand("portChoice","0|" + (this.portId ? "id=" + this.portId : ""));'),
+    ]
+
+for movie, suffix in [('danielle_dialog.GFX', ''), ('danielle_dialog_ingame.gfx', '_InGame')]:
+    RULES[movie].append(('__Packages/code/Component/Dialog' + suffix + '.as',
+        'this.m_layoutHookMC._visible = false;', 'this.m_layoutHookMC._visible = true;'))
+    RULES[movie].append(('__Packages/code/Component/Dialog' + suffix + '.as',
+        'this.m_inputHookMC._visible = true;', 'this.m_inputHookMC._visible = false;'))
+
+RULES['danielle_endgame.gfx'].append(after('Menus/EndGameChoice',
+    'function setOptions(leftText, rightText)\n   {',
+    '      if(this.portId) { fscommand("portChoice","0|id=" + this.portId); } this.portId = Key.getAscii(0,0,20586); this.portChoiceAt = undefined;'))

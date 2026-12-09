@@ -81,13 +81,13 @@ final class TouchControls extends View implements SensorEventListener {
     /** Prey's PC default keys as Android key codes (win64_window.c turns them into Win32 keys). Fire is the
      *  left and Psi the right mouse button; the stick gives W/A/S/D. */
     private static final int[] MOVE_KEYS = {KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_D};
-    private static final int[] ACTION_BITS = new int[15 + TouchInput.SLOTS], ACTION_KEYS = new int[ACTION_BITS.length],
+    private static final int[] ACTION_BITS = new int[16 + TouchInput.SLOTS], ACTION_KEYS = new int[ACTION_BITS.length],
         DEFAULT_KEYS = new int[ACTION_BITS.length];
     /** Prey's action names (actionmaps.xml) of the first touch actions, in ACTION_BITS order; the
      *  player's rebinds win over the PC defaults (an imported profile moved "sneak" to Left Ctrl). */
     private static int scopeBinding = KeyEvent.KEYCODE_Z;
     private static final String[] ACTION_NAMES = {"jump", "sneak", "use", "reload", "sprint", null, null, null, null,
-        "toggle_flashlight", null, null, "togglemap"};
+        "toggle_flashlight", null, null, "togglemap", null, null, "specialUse"};
     /** Re-reads the player's bindings (cheap; done each time play starts). */
     static void refreshBindings() {
         scopeBinding = GameActivity.nativeWeaponBinding("toggle_scope", KeyEvent.KEYCODE_Z);
@@ -113,7 +113,7 @@ final class TouchControls extends View implements SensorEventListener {
             {TouchInput.LEAN_RIGHT, KeyEvent.KEYCODE_E}, {TouchInput.FLASHLIGHT, KeyEvent.KEYCODE_V},
             {TouchInput.SCOPE, KeyEvent.KEYCODE_Z}, {TouchInput.INVENTORY, KeyEvent.KEYCODE_I},
             {TouchInput.MAP, KeyEvent.KEYCODE_M}, {TouchInput.QUICKSAVE, KeyEvent.KEYCODE_F5},
-            {TouchInput.QUICKLOAD, KeyEvent.KEYCODE_F9}};
+            {TouchInput.QUICKLOAD, KeyEvent.KEYCODE_F9}, {TouchInput.SPECIAL, KeyEvent.KEYCODE_G}};
         for (int i = 0; i < keys.length; ++i) { ACTION_BITS[i] = keys[i][0]; ACTION_KEYS[i] = keys[i][1]; DEFAULT_KEYS[i] = keys[i][1]; }
         for (int i = 0; i < TouchInput.SLOTS; ++i) {
             ACTION_BITS[keys.length + i] = TouchInput.SLOT1 << i;
@@ -162,6 +162,209 @@ final class TouchControls extends View implements SensorEventListener {
     private boolean zeroG, lightAfterWheel;
     private int capabilityMask = -1;
     private boolean reportedSprint, showAll, nativeWheel, wheelMode;
+    private boolean hacking, repairContext, specialReported;
+    private boolean repairPrompt, repairHeld;
+    private static final long REPAIR_HIDE_MS = 400;
+    private long repairHideAt = -1;
+    private boolean hackController;
+    private String hackPrompt = "";
+    private final int[] hackKeys = new int[4], hackPads = new int[4];
+    private static final int[] HACK_TARGETS = {TouchLayout.RELOAD, TouchLayout.JUMP, TouchLayout.DUCK, TouchLayout.USE};
+    private static final int[] HACK_DEFAULTS = {KeyEvent.KEYCODE_Z, KeyEvent.KEYCODE_X, KeyEvent.KEYCODE_C, KeyEvent.KEYCODE_F};
+    private static final int[] HACK_ACTIONS = {TouchInput.RELOAD, TouchInput.JUMP, TouchInput.DUCK, TouchInput.USE};
+    private static final int[] HACK_PADS = {KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B};
+    boolean setHackState(String state) {
+        boolean active = state.startsWith("1|");
+        String prompt = active ? state.substring(2) : "";
+        if (active != hacking) {
+            releaseInput();
+            hacking = active;
+            hackController = false;
+            if (active) for (int i = 0; i < 4; ++i) {
+                String action = "hack_final" + (i + 1);
+                hackKeys[i] = GameActivity.nativeWeaponBinding(action, HACK_DEFAULTS[i]);
+                hackPads[i] = GameActivity.nativeHackPadKey(action, HACK_PADS[i]);
+            }
+            layoutDirty = true;
+            invalidate();
+        }
+        reportSpecialVisibility();
+        if (!prompt.equals(hackPrompt)) {
+            hackPrompt = prompt;
+            if (!prompt.isEmpty()) hackController = prompt.startsWith("xi_");
+            invalidate();
+        }
+        return active;
+    }
+    private boolean choosing;
+    private int choiceSerial;
+    private int selectedChoice, choicePointer = -1, choiceTarget;
+    private float choiceX, choiceY;
+    private String choiceKind = "", choiceToken = "";
+    private String[] choiceLabels = new String[0];
+    boolean setChoiceState(String state) { return setChoiceState(state, true); }
+    boolean setChoiceState(String state, boolean play) {
+        String[] parts = state.split("\\|", -1);
+        int n = 0;
+        try { n = Integer.parseInt(parts[2]); } catch (RuntimeException ignored) { }
+        boolean valid = state.startsWith("1|") && n > 0 && n <= 8 && parts.length >= n + 3;
+        int serial = 0;
+        if (parts.length > n + 4 && parts[parts.length-1].startsWith("id=")) {
+            try { serial = Integer.parseInt(parts[parts.length-1].substring(3)); } catch (RuntimeException ignored) { }
+        }
+        boolean active = valid && (parts[1].equals("endgame") || play || (serial == 0 && (parts.length > n + 3 && parts[n + 3].equals("1"))));
+        if (active != choosing || (active && !state.equals(choiceToken))) {
+            releaseInput(); choosing = active; selectedChoice = 0; choicePointer = -1;
+            updateGyro(); invalidate();
+        }
+        choiceToken = state; choiceSerial = serial;
+        if (active) {
+            choiceKind = parts[1]; choiceLabels = new String[n];
+            for (int i = 0; i < n; ++i) choiceLabels[i] = decodeChoice(parts[i + 3]);
+            invalidate();
+        }
+        return active;
+    }
+    private static String decodeChoice(String label) {
+        StringBuilder out = new StringBuilder();
+        for (int j = 0; j < label.length();) {
+            if (label.startsWith("%u", j) && j + 6 <= label.length()) {
+                try { out.append((char)Integer.parseInt(label.substring(j + 2, j + 6),16)); j += 6; continue; }
+                catch (RuntimeException ignored) { }
+            }
+            if (label.charAt(j) == '%' && j + 3 <= label.length()) {
+                java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+                int start = j;
+                while (j + 3 <= label.length() && label.charAt(j) == '%' && label.charAt(j + 1) != 'u') {
+                    try { bytes.write(Integer.parseInt(label.substring(j + 1,j + 3),16)); j += 3; }
+                    catch (RuntimeException ignored) { break; }
+                }
+                if (j > start) {
+                    try { out.append(java.nio.charset.StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes.toByteArray()))); }
+                    catch (java.nio.charset.CharacterCodingException ignored) {
+                        // AS2 escape emits Latin-1 %XX as well as Unicode %uXXXX.
+                        out.append(new String(bytes.toByteArray(), java.nio.charset.StandardCharsets.ISO_8859_1));
+                    }
+                    continue;
+                }
+            }
+            out.append(label.charAt(j++));
+        }
+        return out.toString();
+    }
+    private float[] choiceRect(int n) {
+        if (n == choiceLabels.length + 1) return new float[]{.37f,.84f,.63f,.95f};
+        // Native panels measured from the 2424x1080 ending capture, relative to this
+        // inset-aware view (150px left inset, 2280px width), not the full display.
+        if (choiceKind.equals("endgame")) return new float[]{n == 1 ? .235f : .475f,.67f,n == 1 ? .455f : .695f,.765f};
+        float step = .66f / Math.max(6, choiceLabels.length);
+        return new float[]{.24f,.15f + (n-1)*step,.76f,.15f + n*step - .008f};
+    }
+    private int choiceHit(float x, float y) {
+        float nx = x / getWidth(), ny = y / getHeight();
+        for (int n = 1; n <= choiceLabels.length + 1; ++n) {
+            if (n > choiceLabels.length && selectedChoice == 0) continue;
+            float[] r = choiceRect(n);
+            if (nx >= r[0] && nx <= r[2] && ny >= r[1] && ny <= r[3]) return n;
+        }
+        return 0;
+    }
+    private void choiceTap(int target) {
+        if (target <= 0 || target > choiceLabels.length + 1) return;
+        boolean confirm = target == choiceLabels.length + 1 || selectedChoice == target;
+        if (target <= choiceLabels.length) selectedChoice = target;
+        if (selectedChoice > 0) GameActivity.nativeChoiceAction(choiceSerial * 32 + selectedChoice, confirm);
+        invalidate();
+    }
+    private void drawChoices(Canvas canvas) {
+        for (int n = 1; n <= choiceLabels.length + 1; ++n) {
+            if (n > choiceLabels.length && selectedChoice == 0) continue;
+            float[] r = choiceRect(n);
+            float left=r[0], top=r[1], right=r[2], bottom=r[3];
+            boolean nativePanel = choiceKind.equals("endgame") && n <= choiceLabels.length;
+            if (nativePanel && n != selectedChoice) continue;
+            paint.setStyle(Paint.Style.FILL); paint.setColor(0x90101820);
+            if (!nativePanel)
+                canvas.drawRect(left * getWidth(), top * getHeight(), right * getWidth(), bottom * getHeight(), paint);
+            paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(3 * dp);
+            paint.setColor(n == selectedChoice ? ACCENT : 0xFFDDDDDD);
+            canvas.drawRect(left * getWidth(), top * getHeight(), right * getWidth(), bottom * getHeight(), paint);
+            paint.setStyle(Paint.Style.FILL);
+            if (!nativePanel) drawText(canvas, n > choiceLabels.length ? (GameActivity.nativeGameRussian() ? "Выбрать" : "Confirm") : choiceLabels[n - 1],
+                (left + right) * .5f * getWidth(), (top + bottom) * .5f * getHeight(), 18 * dp,
+                (right - left) * getWidth() - 12 * dp, 0xFFFFFFFF);
+        }
+    }
+    private int hackIndex(int control) {
+        if (hacking && !editing) for (int i = 0; i < 4; ++i) if (control == HACK_TARGETS[i]) return i;
+        return -1;
+    }
+    private static String keyLabel(int key) {
+        if (key < 0) return "Mouse";
+        if (key >= KeyEvent.KEYCODE_A && key <= KeyEvent.KEYCODE_Z) return Character.toString((char)('A' + key - KeyEvent.KEYCODE_A));
+        if (key >= KeyEvent.KEYCODE_0 && key <= KeyEvent.KEYCODE_9) return Character.toString((char)('0' + key - KeyEvent.KEYCODE_0));
+        if (key == KeyEvent.KEYCODE_SPACE) return "Space";
+        switch (key) {
+        case KeyEvent.KEYCODE_ALT_LEFT: return "Left Alt";
+        case KeyEvent.KEYCODE_ALT_RIGHT: return "Right Alt";
+        case KeyEvent.KEYCODE_SHIFT_LEFT: return "Left Shift";
+        case KeyEvent.KEYCODE_SHIFT_RIGHT: return "Right Shift";
+        case KeyEvent.KEYCODE_CTRL_LEFT: return "Left Ctrl";
+        case KeyEvent.KEYCODE_CTRL_RIGHT: return "Right Ctrl";
+        case KeyEvent.KEYCODE_DEL: return "Backspace";
+        case KeyEvent.KEYCODE_FORWARD_DEL: return "Delete";
+        case KeyEvent.KEYCODE_MOVE_HOME: return "Home";
+        case KeyEvent.KEYCODE_MOVE_END: return "End";
+        case KeyEvent.KEYCODE_COMMA: return ",";
+        case KeyEvent.KEYCODE_PERIOD: return ".";
+        case KeyEvent.KEYCODE_SLASH: return "/";
+        case KeyEvent.KEYCODE_GRAVE: return "`";
+        case KeyEvent.KEYCODE_MINUS: return "-";
+        case KeyEvent.KEYCODE_EQUALS: return "=";
+        case KeyEvent.KEYCODE_LEFT_BRACKET: return "[";
+        case KeyEvent.KEYCODE_RIGHT_BRACKET: return "]";
+        case KeyEvent.KEYCODE_BACKSLASH: return "\\";
+        case KeyEvent.KEYCODE_SEMICOLON: return ";";
+        case KeyEvent.KEYCODE_APOSTROPHE: return "'";
+        }
+        String name = KeyEvent.keyCodeToString(key).replace("KEYCODE_", "");
+        name = name.replace("DPAD_", "");
+        return name.replace('_', ' ');
+    }
+    private boolean hackPadPrompt() { return hackController; }
+    private String hackLabel(int index) {
+        if (!hackPadPrompt()) return keyLabel(hackKeys[index]);
+        switch (hackPads[index]) {
+        case KeyEvent.KEYCODE_BUTTON_X: return "X";
+        case KeyEvent.KEYCODE_BUTTON_Y: return "Y";
+        case KeyEvent.KEYCODE_BUTTON_A: return "A";
+        case KeyEvent.KEYCODE_BUTTON_B: return "B";
+        default: return keyLabel(hackPads[index]);
+        }
+    }
+    private boolean hackHighlighted(int index) {
+        String token = hackPrompt;
+        if (hackKeys[index] < 0 && !hackPadPrompt()) {
+            if (token.equalsIgnoreCase("Mouse")) return true;
+            int button = hackKeys[index] == -4 ? 3 : -hackKeys[index];
+            if (token.equalsIgnoreCase("mouse" + button) || token.equalsIgnoreCase("mouse " + button)) return true;
+        }
+        if (token.startsWith("xi_")) token = token.substring(3);
+        return !token.isEmpty() && hackLabel(index).equalsIgnoreCase(token);
+    }
+    private void hackPress(int index) {
+        if (hackKeys[index] < -4) {
+            GameActivity.nativePulseBinding(hackKeys[index], buttons, 0);
+            return; // A wheel notch has no held state.
+        }
+        pulseAction(HACK_ACTIONS[index], null);
+        haptic(HapticFeedbackConstants.VIRTUAL_KEY);
+    }
+    private int actionKey(int index) {
+        if (hacking) for (int i = 0; i < 4; ++i)
+            if (ACTION_BITS[index] == HACK_ACTIONS[i]) return hackKeys[i];
+        return ACTION_KEYS[index];
+    }
     private final WeaponGesture weapon = new WeaponGesture();
     private int weaponTap, sentWheelX, sentWheelY, pendingWheelAction = -1, itemTapId = -1;
     private float itemTapX, itemTapY;
@@ -247,7 +450,8 @@ final class TouchControls extends View implements SensorEventListener {
         if (!output) return;
         // The overlay follows cursor changes with a short debounce. Never let a
         // stale contact or accessibility pulse send Use into a pointer menu.
-        if (GameActivity.nativeUiMode() != 1) held &= ~TouchInput.USE;
+        if (GameActivity.nativeTouchModal()) held = 0;
+        else if (!hacking && GameActivity.nativeUiMode() != 1) held &= ~TouchInput.USE;
         boolean sprint = input.autoSprinting();
         if (sprint != reportedSprint) {
             reportedSprint = sprint;
@@ -262,14 +466,18 @@ final class TouchControls extends View implements SensorEventListener {
         for (int i = 0; i < ACTION_BITS.length; ++i) if ((held & ACTION_BITS[i]) != 0) next |= 1L << (4 + i);
         long changed = next ^ keysDown;
         keysDown = next;
-        for (int i = 0; i < 4 + ACTION_KEYS.length; ++i) if ((changed & (1L << i)) != 0)
-            GameActivity.submitInput(i < 4 ? MOVE_KEYS[i] : ACTION_KEYS[i - 4], (next & (1L << i)) != 0, 0, 0, 0);
+        for (int i = 0; i < 4 + ACTION_KEYS.length; ++i) if ((changed & (1L << i)) != 0) {
+            int key = i < 4 ? MOVE_KEYS[i] : actionKey(i - 4);
+            if (key > 0) GameActivity.submitInput(key, (next & (1L << i)) != 0, 0, 0, 0);
+        }
         if (Float.isFinite(lookX) && Float.isFinite(lookY)) { lookRestX += lookX; lookRestY += lookY; }
         int dx = (int)lookRestX, dy = (int)lookRestY;
         lookRestX -= dx;
         lookRestY -= dy;
         int mouse = ((held & TouchInput.FIRE) != 0 ? 1 : 0) | ((held & TouchInput.ALT) != 0 ? 2 : 0) |
             ((held & TouchInput.WHEEL) != 0 ? 4 : 0);
+        if (hacking) for (int i = 0; i < 4; ++i)
+            if ((held & HACK_ACTIONS[i]) != 0 && hackKeys[i] < 0 && hackKeys[i] >= -4) mouse |= -hackKeys[i];
         if (dx != 0 || dy != 0 || mouse != buttons) GameActivity.submitInput(0, false, dx, dy, mouse);
         buttons = mouse;
     }
@@ -358,6 +566,7 @@ final class TouchControls extends View implements SensorEventListener {
         release();
         playing = value;
         updateWheel();
+        reportSpecialVisibility();
         if (value && output) refreshBindings();
         layoutDirty = true;
         removeCallbacks(hintCheck);
@@ -370,19 +579,24 @@ final class TouchControls extends View implements SensorEventListener {
     boolean wheelHeld() { return (input.held() & TouchInput.WHEEL) != 0; }
     private boolean available(int bit) { return bit == 0 || capabilityMask == -1 || (capabilityMask & bit) != 0; }
     private boolean actionAvailable(int action) {
+        if (hacking) for (int bit : HACK_ACTIONS) if (action == bit) return true;
         if (showAll) return true;
         switch (action) {
         case TouchInput.FIRE: return capabilityMask >= 0 && (capabilityMask & CAP_FIRE) != 0;
         case TouchInput.WHEEL: case PREVIOUS: case NEXT:
             return capabilityMask >= 0 && (capabilityMask & CAP_WEAPON) != 0;
         case TouchInput.ALT: return available(CAP_PSI);
-        case TouchInput.RELOAD: return available(CAP_RELOAD);
+        // Reload is on by default whenever a weapon is in hand (the HUD rarely reports CAP_RELOAD itself).
+        case TouchInput.RELOAD: return available(CAP_RELOAD | CAP_FIRE | CAP_WEAPON);
         default: return true;
         }
     }
 
     void setGameState(int mask, boolean nativeOpen, int context) {
+        if (hacking || choosing) nativeOpen = false;
         if (zeroG != ((context & 8) != 0)) { zeroG = (context & 8) != 0; refreshTargets(); }
+        repairPrompt = (context & 32) != 0;
+        updateRepairContext();
         if (wheelClosing && wheelActionTime == 0 && !GameActivity.nativeWheelConfirmPending()) {
             dropWheel();
             wheelClosing = false;
@@ -418,6 +632,8 @@ final class TouchControls extends View implements SensorEventListener {
             refreshTargets();
         }
         updateWheel();
+        if (!specialVisible()) input.restrictContacts(TouchInput.SPECIAL, false);
+        reportSpecialVisibility();
         if (weapon.pointer >= 0 && !wheelHeld() && (nativeOpen || !actionAvailable(TouchInput.WHEEL))) clearWeapon();
         if (nativeOpen && wheelHeld()) {
             sendWheelMotion();
@@ -444,6 +660,7 @@ final class TouchControls extends View implements SensorEventListener {
         Log.i("PreyPort", "PREY_TOUCH_WHEEL open=" + open + " touch=" + wheelHeld() + " native=" + nativeWheel);
         updateGyro();
         refreshTargets();
+        reportSpecialVisibility();
     }
     private static int wheelIndex(int control) {
         for (int i = 0; i < WHEEL_TARGETS.length; ++i) if (WHEEL_TARGETS[i] == control) return i;
@@ -543,6 +760,7 @@ final class TouchControls extends View implements SensorEventListener {
     }
     void release() { releaseInput(); }
     private void releaseInput() {
+        choicePointer = -1; choiceTarget = 0;
         centreId = -1;
         lightAfterWheel = false;
         cancelPause();
@@ -592,7 +810,11 @@ final class TouchControls extends View implements SensorEventListener {
         }
         e.apply();
     }
-    String editLabel(int control) { return control == TouchLayout.STICK ? text("Movement stick", "Стик движения") : label(control); }
+    String editLabel(int control) {
+        if (control == TouchLayout.STICK) return text("Movement stick", "Стик движения");
+        if (control == TouchLayout.SPECIAL) return text("Repair (" + keyLabel(ACTION_KEYS[15]) + ")", "Ремонт (" + keyLabel(ACTION_KEYS[15]) + ")");
+        return label(control);
+    }
     int editSelection() { return editControl; }
     float editSize() { return buttonSize(editControl) / dp; }
     boolean editHidden() { return editControl >= 0 && hidden[editControl]; }
@@ -653,6 +875,7 @@ final class TouchControls extends View implements SensorEventListener {
         case TouchLayout.JUMP: return TouchInput.JUMP;
         case TouchLayout.DUCK: return TouchInput.DUCK;
         case TouchLayout.USE: return TouchInput.USE;
+        case TouchLayout.SPECIAL: return TouchInput.SPECIAL;
         case TouchLayout.WEAPON: return TouchInput.WHEEL;
         case TouchLayout.PREVIOUS_WEAPON: return weaponButtons ? PREVIOUS : 0;
         case TouchLayout.NEXT_WEAPON: return weaponButtons ? NEXT : 0;
@@ -667,8 +890,36 @@ final class TouchControls extends View implements SensorEventListener {
         default: return 0;
         }
     }
+    /** Re-evaluated by GameActivity's recurring 50 ms UI poll, even without HUD changes. */
+    private void updateRepairContext() {
+        long now = SystemClock.uptimeMillis();
+        boolean held = input.holding(TouchInput.SPECIAL);
+        if (repairPrompt) {
+            repairContext = true;
+            repairHideAt = -1;
+        } else if (repairContext) {
+            // A held repair owns its contact until lift; then give it a full grace interval.
+            if (held || repairHeld || repairHideAt < 0) repairHideAt = now + REPAIR_HIDE_MS;
+            if (!held && now >= repairHideAt) repairContext = false;
+        }
+        repairHeld = held;
+    }
+    private boolean specialVisible() {
+        return playing && (repairContext || input.holding(TouchInput.SPECIAL)) && !editing && !hacking && !wheelMode &&
+            !GameActivity.nativeTouchModal() && GameActivity.nativeUiMode() == 1;
+    }
+    private void reportSpecialVisibility() {
+        boolean visible = specialVisible();
+        if (visible != specialReported) {
+            specialReported = visible;
+            refreshTargets();
+            if (output) Log.i("PreyPort", "PREY_TOUCH_SPECIAL visible=" + visible);
+        }
+    }
     private boolean visible(int control) {
         if (editing) return true;
+        if (control == TouchLayout.SPECIAL) return specialVisible();
+        if (hacking) return playing && (control == TouchLayout.PAUSE || hackIndex(control) >= 0);
         if (wheelMode) {
             int index = wheelIndex(control);
             return index >= 0 && available(WHEEL_CAPS[index]);
@@ -703,6 +954,7 @@ final class TouchControls extends View implements SensorEventListener {
         case TouchLayout.JUMP: return text("Jump", "Прыжок");
         case TouchLayout.DUCK: return text("Crouch", "Присесть");
         case TouchLayout.USE: return text("Use", "Действие");
+        case TouchLayout.SPECIAL: return keyLabel(ACTION_KEYS[15]);
         case TouchLayout.WEAPON: return text("Switch weapon", "Смена оружия");
         case TouchLayout.PREVIOUS_WEAPON: return text("Previous weapon", "Предыдущее оружие");
         case TouchLayout.NEXT_WEAPON: return text("Next weapon", "Следующее оружие");
@@ -727,6 +979,7 @@ final class TouchControls extends View implements SensorEventListener {
             "Бег: удерживайте или коснитесь, чтобы бежать до остановки");
         case TouchLayout.PAUSE: return text("Tap to pause, hold to edit the layout", "Коснитесь для паузы, удерживайте для настройки раскладки");
         case TouchLayout.MORE: return text("More actions", "Ещё действия");
+        case TouchLayout.SPECIAL: return text("Repair: hold " + keyLabel(ACTION_KEYS[15]), "Ремонт: удерживайте " + keyLabel(ACTION_KEYS[15]));
         default: return label(control);
         }
     }
@@ -738,12 +991,19 @@ final class TouchControls extends View implements SensorEventListener {
         float left = safe.left, top = safe.top, right = getWidth() - safe.right, bottom = getHeight() - safe.bottom;
         // A player's own placement is kept as dropped; defaults avoid it.
         for (int pass = 0; pass < 2; ++pass) for (int control : TouchLayout.ORDER) {
-            boolean custom = !Float.isNaN(customX[control]);
+            boolean custom = !hacking && !Float.isNaN(customX[control]);
             if (custom != (pass == 0)) continue;
             shown[control] = visible(control);
             if (!shown[control]) continue;
             float size = buttonSize(control);
             float[] at = TouchLayout.anchor(control, left, top, right, bottom, dp, layoutScale, leftHanded);
+            int hack = hackIndex(control);
+            if (hack >= 0) {
+                float cx = left + width() * (leftHanded ? .2f : .8f), cy = top + height() * .65f;
+                float spacing = size * .85f;
+                at[0] = cx + (hack == 0 ? -spacing : hack == 3 ? spacing : 0);
+                at[1] = cy + (hack == 1 ? -spacing : hack == 2 ? spacing : 0);
+            }
             if (custom) {
                 float nx = leftHanded && TouchLayout.mirrored(control) ? 1 - customX[control] : customX[control];
                 at[0] = left + nx * width(); at[1] = top + customY[control] * height();
@@ -757,7 +1017,7 @@ final class TouchControls extends View implements SensorEventListener {
         // The W/A/S/D cross takes the best room left in its thumb's half, near where the stick rests,
         // with smaller cells on a crowded short screen; without room the stick stays.
         dpadShown = false;
-        if (stickMode == STICK_WASD && playing && !wheelMode && !editing && !hidden[TouchLayout.STICK]) {
+        if (stickMode == STICK_WASD && playing && !wheelMode && !editing && (hacking || !hidden[TouchLayout.STICK])) {
             float mid = left + (right - left) * .5f, from = leftHanded ? mid : left, to = leftHanded ? right : mid;
             float[] at = Float.isFinite(customX[TouchLayout.STICK]) ? stickAnchor() :
                 TouchLayout.dpadAnchor(left, top, right, bottom, dp, layoutScale, leftHanded);
@@ -793,12 +1053,13 @@ final class TouchControls extends View implements SensorEventListener {
 
     // ------------------------------------------------------------------ draw
     @Override protected void onDraw(Canvas canvas) {
+        if (choosing && !editing) { drawChoices(canvas); return; }
         if (layoutDirty) buildLayout();
         if (editing) canvas.drawColor(0x8C0B0D10);
-        if (playing && !wheelMode && !hidden[TouchLayout.STICK]) drawStick(canvas);
+        if (playing && !wheelMode && (hacking || !hidden[TouchLayout.STICK])) drawStick(canvas);
         for (int c = 0; c < TouchLayout.COUNT; ++c) if (shown[c]) drawControl(canvas, c);
         if (pieOpen) drawPie(canvas);
-        else if (!wheelMode) drawHint(canvas);
+        else if (!wheelMode && !hacking) drawHint(canvas);
     }
     private boolean pressed(int control) {
         int a = action(control);
@@ -809,7 +1070,8 @@ final class TouchControls extends View implements SensorEventListener {
     }
     private void drawControl(Canvas canvas, int c) {
         float x = controlX[c], y = controlY[c], r = controlR[c];
-        boolean active = !wheelMode && pressed(c);
+        int hack = hackIndex(c);
+        boolean active = hack >= 0 ? hackHighlighted(hack) : !wheelMode && pressed(c);
         float level = editing && hidden[c] ? .25f : active || editing ? Math.max(.82f, opacity) : opacity;
         paint.setStyle(Paint.Style.FILL);
         if (active) {
@@ -821,6 +1083,15 @@ final class TouchControls extends View implements SensorEventListener {
         paint.setColor(active ? ACCENT : ((int)(110 * level) << 24) | 0xFFFFFF);
         canvas.drawCircle(x, y, r - paint.getStrokeWidth() * .5f, paint);
         int ink = active ? ACCENT : ((int)(255 * Math.min(1, .35f + level)) << 24) | 0xFFFFFF;
+        if (hack >= 0) {
+            if (hackPadPrompt()) {
+                String face = hackLabel(hack);
+                ink = face.equals("A") ? 0xFF66DD66 : face.equals("B") ? 0xFFFF6666 :
+                      face.equals("X") ? 0xFF66AAFF : 0xFFFFDD55;
+            }
+            drawText(canvas, hackLabel(hack), x, y, 28 * dp, 1.8f * r, ink);
+            return;
+        }
         if (wheelMode) {
             drawText(canvas, wheelLabel(wheelIndex(c)), x, y, 14 * dp, 1.8f * r, ink);
             return;
@@ -835,6 +1106,8 @@ final class TouchControls extends View implements SensorEventListener {
         if (c == TouchLayout.STICK) canvas.drawCircle(x, y, r * .35f, paint);
         else if (c == TouchLayout.PREVIOUS_WEAPON || c == TouchLayout.NEXT_WEAPON)
             drawText(canvas, c == TouchLayout.PREVIOUS_WEAPON ? "‹" : "›", x, y, r * 1.6f, r * 1.8f, ink);
+        else if (c == TouchLayout.SPECIAL)
+            drawText(canvas, keyLabel(ACTION_KEYS[15]), x, y, 28 * dp, 1.8f * r, ink);
         else TouchIcons.draw(canvas, paint, icon(c), x, y, Math.min(34 * dp, r * 1.05f), ink);
         if (c == TouchLayout.SPRINT && input.latched(TouchInput.SPRINT)) {
             paint.setStyle(Paint.Style.FILL); paint.setColor(ACCENT); canvas.drawCircle(x + r * .7f, y - r * .7f, 3.5f * dp, paint);
@@ -905,6 +1178,19 @@ final class TouchControls extends View implements SensorEventListener {
         if (!event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) return false;
         int action = event.getActionMasked(), index = event.getActionIndex();
         if (action == MotionEvent.ACTION_CANCEL) { releaseInput(); return true; }
+        if (choosing && !editing) {
+            float cx = event.getX(index), cy = event.getY(index);
+            if ((action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) && choicePointer < 0) {
+                choicePointer = event.getPointerId(index); choiceX = cx; choiceY = cy; choiceTarget = choiceHit(cx, cy);
+            } else if (action == MotionEvent.ACTION_MOVE && choicePointer >= 0) {
+                int p = event.findPointerIndex(choicePointer);
+                if (p < 0 || Math.hypot(event.getX(p) - choiceX, event.getY(p) - choiceY) > 24 * dp) choiceTarget = 0;
+            } else if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) && event.getPointerId(index) == choicePointer) {
+                if (choiceTarget == choiceHit(cx, cy)) choiceTap(choiceTarget);
+                choicePointer = -1;
+            }
+            return true;
+        }
         if (editing) return editTouch(event);
         int id = event.getPointerId(index);
         float x = event.getX(index), y = event.getY(index);
@@ -941,6 +1227,8 @@ final class TouchControls extends View implements SensorEventListener {
     private void pointerDown(int id, float x, float y, long time) {
         if (pieOpen && pieDown(id, x, y)) return;
         int control = hit(x, y);
+        int hack = hackIndex(control);
+        if (hack >= 0) { hackPress(hack); return; }
         if (wheelMode) {
             if (weaponButtonContains(x, y)) wheelClick(1);
             else if (control >= 0) wheelClick(wheelIndex(control));
@@ -969,6 +1257,7 @@ final class TouchControls extends View implements SensorEventListener {
                 return;
             }
             if (playing && input.down(id, x, y, a, control == TouchLayout.FIRE2 ? TouchInput.MOVEMENT : TouchInput.BUTTON, time)) {
+                if (a == TouchInput.SPECIAL) Log.i("PreyPort", "PREY_TOUCH_SPECIAL press key=" + ACTION_KEYS[15]);
                 haptic(HapticFeedbackConstants.VIRTUAL_KEY);
             }
             return;
@@ -989,6 +1278,7 @@ final class TouchControls extends View implements SensorEventListener {
         else lookDown(id, x, y, time);
     }
     private void lookDown(int id, float x, float y, long time) {
+        if (hacking) return;
         if (!input.down(id, x, y, 0, TouchInput.LOOK, time) || centreId >= 0 || movementZone(x,y)) return;
         if (Math.abs(x - getWidth() * .5f) > getWidth() * .2f ||
             Math.abs(y - getHeight() * .5f) > getHeight() * .2f) return;
@@ -1055,7 +1345,13 @@ final class TouchControls extends View implements SensorEventListener {
         if (id == dpadId) dpadId = -1;
         if (pieOpen && id == pieId) { pieUp(x, y); return; }
         if (id == sprintId) { sprintUp(x, y, time); return; }
-        if (playing) { input.up(id, x, y, time); updateWheel(); }
+        if (playing) {
+            // Capture the hold before up(), including a press and lift between two UI polls.
+            repairHeld = input.holding(TouchInput.SPECIAL);
+            input.up(id, x, y, time);
+            updateRepairContext();
+            updateWheel();
+        }
         if (id == centreId) {
             centreId = -1;
             if (playing && !pieOpen && !wheelMode && time - centreTime < 250 && stationaryCentre(x,y)
@@ -1345,7 +1641,7 @@ final class TouchControls extends View implements SensorEventListener {
     // ------------------------------------------------------------------ gyro
     private void updateGyro() {
         if (input == null) return;
-        boolean active = output && focused && isShown() && playing && !wheelMode && !editing && !pieOpen && (gyroMode == GYRO_ALWAYS ||
+        boolean active = output && focused && isShown() && playing && !choosing && !hacking && !wheelMode && !editing && !pieOpen && (gyroMode == GYRO_ALWAYS ||
             (gyroMode == GYRO_FIRING && (input.held() & (TouchInput.FIRE | TouchInput.ALT)) != 0));
         if (active != gyroActive) { sensorTime = 0; gyroActive = active; }
         if (active && gyro != null && !gyroListening) gyroListening = sensors.registerListener(this, gyro, SensorManager.SENSOR_DELAY_GAME);
@@ -1388,6 +1684,8 @@ final class TouchControls extends View implements SensorEventListener {
     // --------------------------------------------------------- accessibility
     private static final int NODE_PIE = 100, NODE_PIE_CENTER = 120;
     private String nodeLabel(int id) {
+        int hack = hackIndex(id);
+        if (hack >= 0) return hackLabel(hack);
         if (id == NODE_PIE_CENTER) return text("Close", "Закрыть");
         if (id >= NODE_PIE) return pieLabel(pieItems[id - NODE_PIE], true);
         if (wheelMode) return wheelLabel(wheelIndex(id));
@@ -1408,6 +1706,8 @@ final class TouchControls extends View implements SensorEventListener {
         return new Rect((int)(x - r), (int)(y - r), (int)(x + r), (int)(y + r));
     }
     private void accessibilityClick(int id) {
+        int hack = hackIndex(id);
+        if (hack >= 0) { hackPress(hack); return; }
         if (editing && id >= 0 && id < TouchLayout.COUNT) { editSelect(id); editorChanged(); return; }
         if (wheelMode) { wheelClick(wheelIndex(id)); return; }
         if (id == NODE_PIE_CENTER) closePie();

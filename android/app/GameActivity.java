@@ -88,12 +88,15 @@ public final class GameActivity extends NativeActivity {
             }
             // A mode must hold for 120 ms: the game briefly toggles its cursor while screens change.
             boolean wheel = readWheelOpen();
+            boolean modal = nativeTouchModal();
+            boolean choice = touch.setChoiceState(nativeChoiceState(), mode == 1);
+            boolean hacking = touch.setHackState(modal ? "0|" : nativeHackState());
             touch.setGameState(readCapabilityMask(), wheel, nativeTouchContext());
             // A tutorial card owns the pointer even if the underlying weapon wheel is still open.
             boolean tutorial = mode == 2;
             showSplitControls(mode == 0 && splitAvailable());
-            boolean want = !tutorial && (mode == 1 || wheel || (gameplay() && touch.wheelHeld())) && portDialogs == 0;
-            if (want != gameplay() && (now - uiModeSince >= 120 || portDialogs > 0 || tutorial)) setGameplay(want);
+            boolean want = (choice || (!modal && !tutorial && (hacking || mode == 1 || wheel || (gameplay() && touch.wheelHeld())))) && portDialogs == 0;
+            if (want != gameplay() && (now - uiModeSince >= 120 || portDialogs > 0 || tutorial || modal)) setGameplay(want);
             maybePromptGamepad(mode, now);
             updateMenuSensor();
             if (++pointerChecks % 20 == 0) updatePointerCapture();
@@ -208,6 +211,13 @@ public final class GameActivity extends NativeActivity {
     static native void nativeVirtualGamepad(boolean on);
     /** The key the player's profile binds to a Prey action (actionmaps.xml), or the fallback. */
     static native int nativeActionKey(String action, int fallback);
+    static native String nativeHackState();
+    static native String nativeChoiceState();
+    static native boolean nativeGameRussian();
+    static native void nativeChoiceAction(int choice, boolean confirm);
+    static native boolean nativeTouchModal();
+    static native int nativeHackPadKey(String action, int fallback);
+    static native void nativeHackPadDisconnected();
 
     /* ------------------------------------------------------------ vibration */
     private android.os.Vibrator phoneVibrator;
@@ -513,6 +523,7 @@ public final class GameActivity extends NativeActivity {
 
     private void refreshGamepadState() {
         boolean connected = connectedGamepad();
+        if (!connected) nativeHackPadDisconnected();
         if (connected != gamepadConnected) {
             gamepadConnected = connected;
             gamepadPrompted = false;

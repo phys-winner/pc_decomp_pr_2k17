@@ -3,11 +3,13 @@
 #include "prey_port_settings.h"
 #include "prey_playtest.c"
 #include <jni.h>
+#include "../android/app/touch_context.h"
 #include "ui_frame_draws.inc"
 #include <sys/mman.h>
 
 void prey_movie_get_ascii(CPU *c);
 void prey_fscommand(CPU *c);
+void prey_hack_state(char *state, size_t capacity);
 jint Java_com_prey_staticrecomp_GameActivity_nativeCapabilityMask(JNIEnv *, jclass);
 jboolean Java_com_prey_staticrecomp_GameActivity_nativeConfirmWheel(JNIEnv *, jclass);
 jboolean Java_com_prey_staticrecomp_GameActivity_nativeWheelConfirmPending(JNIEnv *, jclass);
@@ -271,4 +273,27 @@ int main(void) {
 
     }
     settings_replay();
+    char hack[80];
+    fs("portHack", "1|Z"); // A heartbeat cannot open an ended session.
+    prey_hack_state(hack, sizeof hack); assert(!strcmp(hack, "0|"));
+    fs("portHack", "open|");
+    fs("portHack", "1|Space");
+    prey_hack_state(hack, sizeof hack); assert(!strcmp(hack, "1|Space"));
+    fs("portHack", "hide|"); // Pause/hide preserves the session for resuming.
+    prey_hack_state(hack, sizeof hack); assert(!strcmp(hack, "0|"));
+    fs("portHack", "1|xi_b");
+    prey_hack_state(hack, sizeof hack); assert(!strcmp(hack, "1|xi_b"));
+    struct timespec hack_wait = {1, 510000000}; // 1.5 s lease
+    nanosleep(&hack_wait, NULL);
+    prey_hack_state(hack, sizeof hack); assert(!strcmp(hack, "0|"));
+    fs("portHack", "1|F");
+    prey_hack_state(hack, sizeof hack); assert(!strcmp(hack, "1|F"));
+    fs("portHack", "0|"); // Close, success, failure and death disarm it.
+    fs("portHack", "1|F");
+    prey_hack_state(hack, sizeof hack); assert(!strcmp(hack, "0|"));
+    fs("portHack", "open|");
+    fs("portHack", "1|Z");
+    fs("portLoad", "");
+    fs("portHack", "1|Z"); // The old movie cannot resurrect after a load.
+    prey_hack_state(hack, sizeof hack); assert(!strcmp(hack, "0|"));
 }

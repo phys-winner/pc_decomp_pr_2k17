@@ -2226,6 +2226,8 @@ static void prey_language_args(void) {
         break;
     }
     prey_steam_set_language(selected);
+    /* Resolved text language after pack fallback, shared with the Android choice caption. */
+    setenv("PREY_GAME_LANGUAGE", selected, 1);
     if (requested && *requested) {
         char args[96];
         snprintf(args, sizeof args, " +g_language %s +g_languageAudio %s", selected, audio);

@@ -1,4 +1,7 @@
 #include "port_logic.h"
+#include "../android/host/prey_choice.h"
+#include "../android/vulkan/a8xx_compat.h"
+#include "../android/app/touch_context.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -13,6 +16,37 @@ static void expect(int condition, const char *name) {
     } else {
         printf("ok %s\n", name);
     }
+}
+
+static void test_choice(void) {
+    PreyChoice s = {0};
+    prey_choice_report(&s, "1|endgame|2|Left|Right", 100);
+    expect(prey_choice_active(&s, 1599) && !prey_choice_active(&s, 1600), "choice lease boundary");
+    expect(!strcmp(s.labels, "endgame|2|Left|Right"), "choice labels parsed");
+    s.command = 4;
+    expect(prey_choice_consume(&s, 200) == 4 && prey_choice_consume(&s, 200) == 0, "choice command consumed once");
+    s.command = 3;
+    expect(prey_choice_consume(&s, 1600) == 0, "choice expired command dropped");
+    prey_choice_report(&s, "1|dialog|2|A|B", 1700);
+    prey_choice_report(&s, "1|dialog|3|Да|%D0%9D%D0%B5%D1%82|%u0412%u044B%u0445%u043E%u0434|1", 1750);
+    expect(s.count == 3 && !strcmp(s.kind, "dialog"), "generic choice count and kind");
+    s.command = 6;
+    prey_choice_report(&s, "1|dialog|3|Да|%D0%9D%D0%B5%D1%82|%u0412%u044B%u0445%u043E%u0434|1", 1760);
+    expect(prey_choice_consume(&s, 1800) == 6, "heartbeat preserves queued command");
+    prey_choice_report(&s, "1|dialog|4|A", 1770);
+    expect(!prey_choice_active(&s, 1770), "incomplete list rejected");
+    s.command = 1;
+    prey_choice_report(&s, "0|", 1800);
+    expect(!prey_choice_active(&s, 1800) && !s.command, "choice close clears command");
+}
+
+static void test_touch_context(void) {
+    uint64_t sample = prey_touch_context_pack(123456, 32);
+    expect(prey_touch_context_millis(sample) == 123456 && prey_touch_context_flags(sample) == 32,
+           "touch context flag 32 round trip");
+    sample = prey_touch_context_pack(654321, 63);
+    expect(prey_touch_context_millis(sample) == 654321 && prey_touch_context_flags(sample) == 63,
+           "touch context flags 63 round trip");
 }
 
 static void test_saves(void) {
@@ -141,6 +175,35 @@ static void test_shaders(void) {
 }
 
 int main(void) {
+    expect(rdvk_match_adreno8xx(0x5143, 0, "Adreno (TM) 830 (git-abc)"), "Adreno 830 name");
+    expect(rdvk_match_adreno8xx(0, 0, "Turnip Adreno (TM) 830"), "Turnip 830 name");
+    expect(rdvk_match_adreno8xx(0x5143, 0, "FD830"), "FD830 name");
+    expect(rdvk_match_adreno8xx(0x5143, 0x44050001, "unknown"), "Adreno 8xx ID");
+    expect(!rdvk_match_adreno8xx(0x13b5, 0x44050001, "Mali-G715"), "Mali excluded");
+    expect(!rdvk_match_adreno8xx(0x5143, 0, "Adreno 735"), "Adreno 735 excluded");
+    expect(!rdvk_match_adreno8xx(0x5143, 0, "Adreno 8300"), "four-digit model excluded");
+    expect(!rdvk_match_adreno8xx(0x5143, 0, "Adreno 8"), "short model safe");
+    expect(rdvk_name_is_adreno8xx("Adreno (TM) 830"), "GLES Adreno 830 name");
+    expect(!rdvk_match_adreno8xx(0, 0, "Adreno (TM) 830"), "GLES name needs vendor or Turnip");
+    expect(rdvk_a8xx_switch("auto", 0) == 0 && rdvk_a8xx_switch("auto", 1) == 1, "auto follows a8xx");
+    expect(rdvk_a8xx_switch("off", 1) == 0 && rdvk_a8xx_switch_prop("1", "off", 0) == 1, "explicit and prop");
+    {
+        const char *flags[] = {"nolrz", "noubwc", "nocb", "sysmem", "flushall"};
+        int on[5] = {1, 1, 1, 1, 1};
+        int off[5] = {0, 0, 0, 0, 0};
+        char out[128];
+        a8xx_tu_debug_build(out, sizeof out, "nolrz,perf", flags, on, 5);
+        expect(strcmp(out, "nolrz,perf,noubwc,nocb,sysmem,flushall") == 0, "tu debug merge");
+        a8xx_tu_debug_build(out, sizeof out, NULL, flags, off, 5);
+        expect(out[0] == 0, "tu debug empty");
+        int tu[5], sync, mapw, fold, fsr, diag;
+        a8xx_policy_flags(tu, 1, 1, &sync, &mapw, &fold, &fsr, &diag);
+        expect(tu[0] && !tu[1] && tu[2] && tu[3] && !tu[4] && !sync && !mapw && fold && fsr && !diag, "8xx turnip policy");
+        a8xx_policy_flags(tu, 0, 1, &sync, &mapw, &fold, &fsr, &diag);
+        expect(!tu[0] && !tu[2] && !tu[3] && !fold && !fsr, "non-8xx policy off");
+    }
+    test_choice();
+    test_touch_context();
     test_saves();
     test_peak();
     test_audio();

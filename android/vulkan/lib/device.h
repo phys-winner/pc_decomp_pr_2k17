@@ -192,6 +192,11 @@ public:
     void throttle_periodic();
     void throttle_present();
     bool fencegate() const { return fencegate_; }
+    int diag_enabled = 0;
+    int diag_shadow = 0;   /* 1: fence mode also records a buffer marker that completion ignores */
+    uint32_t diag_ahead_n = 0, diag_checks_n = 0;
+    void diag_boot();
+    void diag_sample_fence();
     /* Completion marker (wiki note 24): every submission ends with a write of its serial into a small
      * host-visible buffer, so "is it done" is a memory read.  vkGetFenceStatus of Turnip on KGSL waits
      * for the GPU (KGSL_IOCTL_DEVICE_WAITTIMESTAMP_CTXTID); fences stay for the waits that must block.
@@ -291,6 +296,15 @@ private:
     void marker_init();
     void marker_init_timeline();
     void marker_record(VkCommandBuffer cmd, uint64_t serial);
+    void shadow_init();
+    uint64_t shadow_done();
+    bool shadow_on_ = false;
+    VkBuffer shadow_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory shadow_mem_ = VK_NULL_HANDLE;
+    volatile uint32_t* shadow_map_ = nullptr;
+    bool shadow_coherent_ = true;
+    uint32_t shadow_type_ = 0;
+    VkDeviceSize shadow_bytes_ = 0;
     /* True for completion-reporting marker modes; false for off and diagnostic write. */
     bool marker_on_ = false;
     VkBuffer done_buf_ = VK_NULL_HANDLE;

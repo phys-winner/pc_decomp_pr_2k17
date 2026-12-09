@@ -152,6 +152,10 @@ if __name__ == "__main__":
     for old in ("native_vulkan", "dxvk", "native_turnip", "turnip", "panvk"):
         assert '!strcmp(mode, "%s")' % old in source, old
     assert next(o for o in spec["options"] if o["key"] == "fps_counter")["default"] == "0"
+    stale = {"gpu_sync_safe", "map_wait_safe", "clear_fold_off", "fsr_full_precision",
+             "turnip_nolrz", "turnip_noubwc", "turnip_nocb", "turnip_sysmem", "turnip_flushall", "gpu_diagnostics"}
+    assert stale.isdisjoint(o["key"] for o in spec["options"])
+    assert not any(o.get("section") == "a8xx_fixes" for o in spec["options"])
     with tempfile.TemporaryDirectory(prefix="prey-driver-policy-") as folder:
         check_java(Path(folder))
         check_native(Path(folder))

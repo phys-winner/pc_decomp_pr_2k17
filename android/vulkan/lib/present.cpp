@@ -18,6 +18,7 @@
 #include "present.h"
 #include "pipeline.h"
 #include "rdvk.h"
+#include "a8xx_rdvk.h"
 #include "stability.h"
 
 static std::atomic<bool> pipeline_save_busy{false};
@@ -82,8 +83,9 @@ bool fsr_ready(VkFormat format, uint32_t width, uint32_t height) {
         sampler.maxLod = 0.25f;
         vk_check(vk.vkCreateSampler(gpu.device, &sampler, nullptr, &fsr.sampler), "vkCreateSampler(fsr)");
         fsr.vs = shader_module(kFullscreenVert, sizeof(kFullscreenVert));
-        /* FP16 EASU (packed half math) where the device has shaderFloat16; debug.prey.fsr_half=0 keeps FP32. */
-        fsr.half = gpu.caps.shader_float16 && property("debug.prey.fsr_half") != "0";
+        /* FP16 EASU where the device has shaderFloat16. debug.prey.fsr_half=0, or the
+         * fixed Adreno 8xx policy, keeps FP32. */
+        fsr.half = a8xx_fsr_half(gpu.caps.shader_float16) != 0;
         fsr.fs = fsr.half ? shader_module(kFsr1EasuHFrag, sizeof(kFsr1EasuHFrag)) : shader_module(kFsr1EasuFrag, sizeof(kFsr1EasuFrag));
     }
     if (fsr.pipeline && fsr.format == format && fsr.width == width && fsr.height == height) return true;
@@ -501,6 +503,7 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
         gpu.submit();
     }
     ++frames;
+    if (gpu.diag_enabled && frames % 120 == 0) gpu.diag_sample_fence();
     interval_splits_ += frame_splits_;
     peak_splits_ = std::max(peak_splits_, frame_splits_);
     frame_splits_ = 0;
@@ -516,6 +519,12 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
         host->frame_draws(delta > UINT32_MAX ? UINT32_MAX : uint32_t(delta));
     }
     frame_draws_mark_ = draws;
+    {
+        int world = host->in_gameplay();
+        if (host->size >= offsetof(rdvk_host, world_drawing) + sizeof(host->world_drawing) && host->world_drawing)
+            world = world || host->world_drawing();
+        rdvk_diag_present(frames, world);
+    }
     trace_poll();
     guard_present(frames);
     if (frames % 120 == 60) compact_stream();
@@ -545,15 +554,17 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
             log("RDVK_SYNC marker=%d submits=%.1f submit_ms=%.2f present_ms=%.2f acquire_ms=%.2f slot_waits=%.2f slot_ms=%.2f "
                 "fence_waits=%.2f fence_ms=%.2f status=%.1f status_ms=%.2f map_waits=%.2f map_ms=%.2f map_busy=%.2f "
                 "stage_skip=%llu dynamic_keep=%llu busy_update=%llu replay=%llu compact_open=%llu copy_dep=%llu "
-                "upload_dep=%llu retire_checks=%llu retire_ready=%llu",
+                "upload_dep=%llu retire_checks=%llu retire_ready=%llu marker_ahead=%u/%u shadow=%d",
                 gpu.has_marker() ? 1 : 0, double(y.submits) / 600.0, double(y.submit_ns) / f, double(y.present_ns) / f,
                 double(y.acquire_ns) / f, double(y.slot_waits) / 600.0, double(y.slot_wait_ns) / f, double(y.fence_waits) / 600.0,
                 double(y.fence_wait_ns) / f, double(y.status_calls) / 600.0, double(y.status_ns) / f, double(y.map_waits) / 600.0,
                 double(y.map_wait_ns) / f, double(y.map_busy) / 600.0,
                 (unsigned long long)y.stage_skip, (unsigned long long)y.dynamic_keep, (unsigned long long)y.busy_update,
                 (unsigned long long)y.replay, (unsigned long long)y.compact_open, (unsigned long long)y.copy_dep,
-                (unsigned long long)y.upload_dep, (unsigned long long)y.retire_checks, (unsigned long long)y.retire_ready);
+                (unsigned long long)y.upload_dep, (unsigned long long)y.retire_checks, (unsigned long long)y.retire_ready,
+                gpu.diag_ahead_n, gpu.diag_checks_n, gpu.diag_shadow);
             y = Gpu::SyncStats{};
+            rdvk_diag_loadstore();
         }
         if (query_stats[0] || query_stats[2])
             log("RDVK_QUERIES per 600 frames: begin=%llu end=%llu getdata=%llu ready=%llu not_ready=%llu visible=%llu",

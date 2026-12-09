@@ -9,8 +9,8 @@ final class TouchInput {
     /** Quick slots 1..9, 0: SLOT1 << index. */
     static final int SLOT1 = 1 << 17, SLOTS = 10;
     /** The game's favourites wheel: the middle mouse button held while the finger picks a sector. */
-    static final int WHEEL = SLOT1 << SLOTS;
-    static final int ACTIONS = (WHEEL << 1) - 1;
+    static final int WHEEL = SLOT1 << SLOTS, SPECIAL = WHEEL << 1;
+    static final int ACTIONS = (SPECIAL << 1) - 1;
     /** What a contact does: drive the stick, turn the camera, or only hold its action. */
     static final int MOVEMENT = 1, LOOK = 2, BUTTON = 3, PASSIVE = 4;
     /** Buttons whose contact also turns the camera when dragged: the thumb that just fired, jumped or
@@ -208,6 +208,12 @@ final class TouchInput {
         int mask = latched | pulsed | (autoSprinting ? SPRINT : 0);
         for (int i = 0; i < ids.length; ++i) if (ids[i] >= 0) mask |= actions[i];
         return mask;
+    }
+    /** True only for active finger contacts, excluding latches and pulses. */
+    boolean holding(int action) {
+        for (int i = 0; i < ids.length; ++i)
+            if (ids[i] >= 0 && (actions[i] & action) != 0) return true;
+        return false;
     }
     boolean owns(int id) { return find(id) >= 0; }
     float anchorX() { return anchorX; }

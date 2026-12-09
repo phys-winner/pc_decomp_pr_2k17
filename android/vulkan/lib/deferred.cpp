@@ -178,7 +178,7 @@ bool deferred_call(CPU* c, DeferredContextObject* self, unsigned slot) {
     case 111: return true;                                     /* Flush: nothing to do on a deferred context */
     case 112: c->rax = 1; return true;                         /* GetType: D3D11_DEVICE_CONTEXT_DEFERRED */
     case 113: c->rax = 0; return true;                         /* GetContextFlags */
-    case 117: case 118: case 133: return true;                 /* DiscardResource/DiscardView/DiscardView1: hints */
+    case 117: case 118: case 133: rdvk_diag_note_discard(); return true; /* DiscardResource/DiscardView/DiscardView1 */
     default: break;
     }
     if (!self->stream) self->stream = stream_new();

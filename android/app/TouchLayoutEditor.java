@@ -29,7 +29,7 @@ final class TouchLayoutEditor extends Dialog {
     private final int[] ids = {TouchLayout.FIRE, TouchLayout.FIRE2, TouchLayout.ALT, TouchLayout.JUMP, TouchLayout.DUCK,
         TouchLayout.USE, TouchLayout.RELOAD, TouchLayout.SPRINT, TouchLayout.WEAPON, TouchLayout.LEAN_LEFT,
         TouchLayout.LEAN_RIGHT, TouchLayout.MORE, TouchLayout.PAUSE, TouchLayout.TAB, TouchLayout.FLASHLIGHT, TouchLayout.STICK,
-        TouchLayout.PREVIOUS_WEAPON, TouchLayout.NEXT_WEAPON};
+        TouchLayout.PREVIOUS_WEAPON, TouchLayout.NEXT_WEAPON, TouchLayout.SPECIAL};
     private final boolean russian;
     private boolean updating;
 

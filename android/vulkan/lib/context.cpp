@@ -10,9 +10,103 @@
 #include "geometry.h"
 #include "pipeline.h"
 #include "rdvk.h"
+#include "a8xx_rdvk.h"
 
 namespace rdvk {
 Context g_ctx;
+
+static uint64_t ls_color_load, ls_color_clear, ls_color_dontcare, ls_color_store, ls_color_store_dontcare;
+static uint64_t ls_depth_load, ls_depth_clear, ls_depth_dontcare, ls_depth_store, ls_depth_store_dontcare, ls_discard;
+static uint32_t diag_copies_n, diag_barriers_n, diag_dispatches_n;
+
+struct DiagRec {
+    uint32_t w, h, draws0, draws, disp, copies, barriers, folded;
+    int open;
+    char color[96], depth[24], load[80], store[80];
+};
+static DiagRec diag_recs[300];
+static int diag_rec_n, diag_capturing, diag_arm, diag_latched, diag_dumped, diag_world_n;
+
+void rdvk_diag_copy() { if (gpu.diag_enabled) ++diag_copies_n; }
+void rdvk_diag_barrier() { if (gpu.diag_enabled) ++diag_barriers_n; }
+void rdvk_diag_dispatch() { if (gpu.diag_enabled) ++diag_dispatches_n; }
+void rdvk_diag_note_discard() { if (gpu.diag_enabled) ++ls_discard; }
+
+static void diag_close(uint32_t draws) {
+    if (diag_rec_n <= 0) return;
+    DiagRec& r = diag_recs[diag_rec_n - 1];
+    if (!r.open) return;
+    r.draws = draws >= r.draws0 ? draws - r.draws0 : 0;
+    r.open = 0;
+}
+
+void rdvk_diag_pass_open(uint32_t w, uint32_t h, const char* color, const char* depth, const char* load, const char* store,
+                         uint32_t draws, uint32_t folded) {
+    if (!gpu.diag_enabled || !diag_arm || diag_rec_n >= 300) return;
+    diag_close(draws);
+    diag_capturing = 1;
+    DiagRec& r = diag_recs[diag_rec_n++];
+    r = DiagRec{};
+    r.w = w; r.h = h; r.draws0 = draws; r.open = 1; r.folded = folded;
+    r.disp = diag_dispatches_n; r.copies = diag_copies_n; r.barriers = diag_barriers_n;
+    snprintf(r.color, sizeof r.color, "%s", color && color[0] ? color : "-");
+    snprintf(r.depth, sizeof r.depth, "%s", depth && depth[0] ? depth : "-");
+    snprintf(r.load, sizeof r.load, "%s", load ? load : "-");
+    snprintf(r.store, sizeof r.store, "%s", store ? store : "-");
+}
+
+void rdvk_diag_present(uint64_t presented, int gameplay) {
+    (void)presented;
+    if (!gpu.diag_enabled) return;
+    if (diag_capturing) {
+        diag_close((uint32_t)std::min<uint64_t>(g_ctx.draws, UINT32_MAX));
+        for (int i = 0; i < diag_rec_n; ++i) {
+            DiagRec& r = diag_recs[i];
+            log("RDVK_FRAME_PASS i=%d w=%u h=%u color=%s depth=%s load=%s store=%s draws=%u dispatches_before=%u copies_before=%u barriers_before=%u clears_folded=%u",
+                i, r.w, r.h, r.color, r.depth, r.load, r.store, r.draws, r.disp, r.copies, r.barriers, r.folded);
+        }
+        diag_capturing = 0;
+        diag_rec_n = 0;
+        diag_arm = 0;
+        diag_dumped = 1;
+    }
+    /* Count presented frames after the first gameplay signal. A menu flicker must not restart it.
+     * After the dump, the next time gameplay drops, the following level can capture again. */
+    if (!gameplay) {
+        if (diag_dumped) { diag_latched = 0; diag_dumped = 0; diag_world_n = 0; }
+    } else if (!diag_latched) {
+        diag_latched = 1;
+        diag_world_n = 0;
+    }
+    if (diag_latched && !diag_dumped) {
+        ++diag_world_n;
+        if (diag_world_n == 299) diag_arm = 1;
+    }
+    diag_copies_n = diag_barriers_n = diag_dispatches_n = 0;
+}
+
+void rdvk_diag_loadstore() {
+    if (!gpu.diag_enabled) return;
+    log("RDVK_LOADSTORE color_load=%llu color_clear=%llu color_dontcare=%llu color_store=%llu color_store_dontcare=%llu "
+        "depth_load=%llu depth_clear=%llu depth_dontcare=%llu depth_store=%llu depth_store_dontcare=%llu discard_view=%llu",
+        (unsigned long long)ls_color_load, (unsigned long long)ls_color_clear, (unsigned long long)ls_color_dontcare,
+        (unsigned long long)ls_color_store, (unsigned long long)ls_color_store_dontcare,
+        (unsigned long long)ls_depth_load, (unsigned long long)ls_depth_clear, (unsigned long long)ls_depth_dontcare,
+        (unsigned long long)ls_depth_store, (unsigned long long)ls_depth_store_dontcare, (unsigned long long)ls_discard);
+    ls_color_load = ls_color_clear = ls_color_dontcare = ls_color_store = ls_color_store_dontcare = 0;
+    ls_depth_load = ls_depth_clear = ls_depth_dontcare = ls_depth_store = ls_depth_store_dontcare = 0;
+    ls_discard = 0;
+}
+
+static void diag_count_op(VkAttachmentLoadOp load, VkAttachmentStoreOp store, int depth) {
+    if (!gpu.diag_enabled) return;
+    uint64_t& l = depth ? (load == VK_ATTACHMENT_LOAD_OP_CLEAR ? ls_depth_clear : load == VK_ATTACHMENT_LOAD_OP_DONT_CARE ? ls_depth_dontcare : ls_depth_load)
+                        : (load == VK_ATTACHMENT_LOAD_OP_CLEAR ? ls_color_clear : load == VK_ATTACHMENT_LOAD_OP_DONT_CARE ? ls_color_dontcare : ls_color_load);
+    ++l;
+    uint64_t& s = depth ? (store == VK_ATTACHMENT_STORE_OP_DONT_CARE ? ls_depth_store_dontcare : ls_depth_store)
+                        : (store == VK_ATTACHMENT_STORE_OP_DONT_CARE ? ls_color_store_dontcare : ls_color_store);
+    ++s;
+}
 
 namespace {
 enum Dirty : uint64_t {
@@ -29,6 +123,7 @@ struct Barriers {
         if (images.empty() && !memory_src) return;
         VkMemoryBarrier mem{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mem.srcAccessMask = memory_src; mem.dstAccessMask = memory_dst;
+        rdvk_diag_barrier();
         vk.vkCmdPipelineBarrier(cmd, src ? src : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst ? dst : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
                                 memory_src ? 1 : 0, &mem, 0, nullptr, uint32_t(images.size()), images.data());
         images.clear(); src = dst = 0; memory_src = memory_dst = 0;
@@ -654,6 +749,7 @@ void Context::sweep_attachments() {
 /* ------------------------------------------------------------------ render passes */
 void Context::begin_pass(bool clear_only) {
     cmd_ = gpu.cmd();
+    uint64_t fold_before = held_folded_;
     if (!held_.empty()) {
         uint32_t w = UINT32_MAX, h = UINT32_MAX;
         for (uint32_t i = 0; i < rt_count_; ++i)
@@ -714,6 +810,27 @@ void Context::begin_pass(bool clear_only) {
         width = std::min(width, dsv_->width); height = std::min(height, dsv_->height);
     }
     if (width == UINT32_MAX) { width = uint32_t(std::max(1.0f, viewport_.Width)); height = uint32_t(std::max(1.0f, viewport_.Height)); }
+    if (gpu.diag_enabled) {
+        for (uint32_t i = 0; i < rt_count_; ++i) if (rtv_[i]) diag_count_op(colors[i].loadOp, colors[i].storeOp, 0);
+        if (dsv_) diag_count_op(depth.loadOp, depth.storeOp, 1);
+        char color[96] = {}, load[80] = {}, store[80] = {}, depth_fmt[24] = {};
+        int atc = 0, atl = 0, ats = 0;
+        for (uint32_t i = 0; i < rt_count_ && rtv_[i]; ++i) {
+            atc += snprintf(color + atc, sizeof color - size_t(atc), "%s%x", i ? "," : "", unsigned(rtv_[i]->format));
+            atl += snprintf(load + atl, sizeof load - size_t(atl), "%s%s", i ? "," : "",
+                colors[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "clear" : colors[i].loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE ? "dontcare" : "load");
+            ats += snprintf(store + ats, sizeof store - size_t(ats), "%s%s", i ? "," : "",
+                colors[i].storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE ? "dontcare" : "store");
+        }
+        if (dsv_) {
+            snprintf(depth_fmt, sizeof depth_fmt, "%x", unsigned(dsv_->format));
+            snprintf(load + atl, sizeof load - size_t(atl), "%sd=%s", atl ? "|" : "",
+                depth.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "clear" : depth.loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE ? "dontcare" : "load");
+            snprintf(store + ats, sizeof store - size_t(ats), "%sd=%s", ats ? "|" : "",
+                depth.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE ? "dontcare" : "store");
+        }
+        rdvk_diag_pass_open(width, height, color, depth_fmt, load, store, uint32_t(draws), uint32_t(held_folded_ - fold_before));
+    }
     VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
     info.renderArea = VkRect2D{{0, 0}, {width, height}};
     /* D3D11 rasterizes only inside the viewport, so a pass whose first draw targets a small part of the
@@ -1277,7 +1394,7 @@ static void transfer_end(uint32_t q0, VkCommandBuffer cmd, const char* kind, con
  * op CLEAR of the pass that binds the view, which a tiler does in GMEM for free; any other use of the texture
  * records the clear first, in D3D11 order. */
 static bool fold_clears_on() {
-    static const bool on = property("debug.prey.rdvk_foldclear") != "0";
+    static const bool on = a8xx_fold_clear() != 0;
     return on;
 }
 static bool same_range(const VkImageSubresourceRange& a, const VkImageSubresourceRange& b) {
@@ -1396,10 +1513,7 @@ void Context::end_pass(uint8_t why) {
      * pass has 2 real draws: ~1.9 ms in SYSMEM.  Empty draws (vertexCount 0, the pipeline and state of the last
      * draw) raise a >= 2048x2048 pass to N draws so TU_AUTOTUNE_ALGO decides; nothing is rasterized.  With its
      * clear folded into the load op (held clears) the bandwidth estimate picks GMEM. */
-    static const uint32_t bigpad = [] {
-        std::string v = property("debug.prey.rdvk_bigpad");
-        return uint32_t(std::min(16, std::max(0, v.empty() ? 5 : atoi(v.c_str()))));
-    }();
+    static const uint32_t bigpad = uint32_t(a8xx_bigpad());
     if (bigpad && pass_big_ && bound_pipeline_ && pass_vk_draws_ && pass_vk_draws_ < bigpad)
         for (uint32_t i = pass_vk_draws_; i < bigpad; ++i) vk.vkCmdDraw(cmd_, 0, 1, 0, 0);
     vk.vkCmdEndRendering(cmd_);
@@ -2230,6 +2344,7 @@ void Context::run_dispatch(uint32_t x, uint32_t y, uint32_t z, Buffer* indirect,
         } else vk.vkCmdDispatch(cmd_, x, y, z);
     } else vk.vkCmdDispatch(cmd_, x, y, z);
     ++batch_dispatches_;
+    rdvk_diag_dispatch();
     if (q0 != UINT32_MAX) {
         char label[72];
         snprintf(label, sizeof label, "dispatch %ux%ux%u cs=%s", x, y, z, cs->name);
@@ -2346,7 +2461,7 @@ constexpr uint32_t DXGI_ERROR_WAS_STILL_DRAWING = 0x887A000Au;
 
 /* debug.prey.rdvk_mapwritewait, read once. Default off: MAP_WRITE on staging does not wait. */
 bool map_write_waits() {
-    static const bool on = property("debug.prey.rdvk_mapwritewait") == "1";
+    static const bool on = a8xx_map_wait("debug.prey.rdvk_mapwritewait") != 0;
     return on;
 }
 
@@ -2377,7 +2492,7 @@ bool Context::staging_busy(Resource* r, uint32_t flags) {
 
 bool Context::property_flag_wait() {
     static int wait = -1;
-    if (wait < 0) wait = property("debug.prey.rdvk_mapwait") == "1" ? 1 : 0;
+    if (wait < 0) wait = a8xx_map_wait("debug.prey.rdvk_mapwait");
     return wait == 1;
 }
 
@@ -2729,7 +2844,7 @@ void Context::upload_buffer(Buffer* b, uint32_t offset, const void* data, uint32
         before.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
         VkBufferCopy copy{s.offset, b->offset + offset, bytes};
-        vk.vkCmdCopyBuffer(cmd_, s.buffer, b->buffer, 1, &copy);
+        (rdvk_diag_copy(), vk.vkCmdCopyBuffer(cmd_, s.buffer, b->buffer, 1, &copy));
         VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         after.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
@@ -2883,7 +2998,7 @@ void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box,
                     }
                 }
                 gpu.before_buffer_copy(cmd_);
-                vk.vkCmdCopyBuffer(cmd_, source.buffer, t->linear, uint32_t(regions.size()), regions.data());
+                (rdvk_diag_copy(), vk.vkCmdCopyBuffer(cmd_, source.buffer, t->linear, uint32_t(regions.size()), regions.data()));
                 VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                 after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                 after.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
@@ -3012,7 +3127,7 @@ void Context::copy_resource(Resource* dst, Resource* src) {
             ++gpu.sync.copy_dep;
         }
         VkBufferCopy copy{s->offset, d->offset, size};
-        vk.vkCmdCopyBuffer(cmd_, s->buffer, d->buffer, 1, &copy);
+        (rdvk_diag_copy(), vk.vkCmdCopyBuffer(cmd_, s->buffer, d->buffer, 1, &copy));
         VkMemoryBarrier mem{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mem.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mem.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT;
         vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mem, 0, nullptr, 0, nullptr);
@@ -3134,7 +3249,7 @@ void Context::copy_region(Resource* dst, uint32_t dst_sub, uint32_t x, uint32_t 
         barriers.flush(cmd_);
         vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
         VkBufferCopy copy{sb->offset + from, d->offset + x, size};
-        vk.vkCmdCopyBuffer(cmd_, sb->buffer, d->buffer, 1, &copy);
+        (rdvk_diag_copy(), vk.vkCmdCopyBuffer(cmd_, sb->buffer, d->buffer, 1, &copy));
         vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
         use(d); use(sb);
         return;
@@ -3246,7 +3361,7 @@ void Context::copy_region(Resource* dst, uint32_t dst_sub, uint32_t x, uint32_t 
             for (uint32_t r = 0; r < rows; ++r)
                 copies.push_back(VkBufferCopy{linear_offset(s, src_sub, uint32_t(from.x), uint32_t(from.y) + r * sf.block, uint32_t(from.z) + zz),
                                               linear_offset(d, dst_sub, x, y + r * sf.block, z + zz), bytes});
-        if (!copies.empty()) vk.vkCmdCopyBuffer(cmd_, s->linear, d->linear, uint32_t(copies.size()), copies.data());
+        if (!copies.empty()) (rdvk_diag_copy(), vk.vkCmdCopyBuffer(cmd_, s->linear, d->linear, uint32_t(copies.size()), copies.data()));
     }
     transfer_end(q0, cmd_, src_linear ? (dst_linear ? "copy_region_staging" : "copy_region_upload") : (dst_linear ? "copy_region_readback" : "copy_region"),
                  src_linear ? d : s);

@@ -44,7 +44,8 @@ def base_flags(base: Path, text: bytes):
     stamp = (base / (UNIT + ".stamp")).read_text(encoding="utf-8").strip()
     profile = (ROOT / "build" / "pgo" / "prey.profdata")
     candidates = []
-    names = {profile.as_posix(), str(profile), profile.as_posix().replace("C:/disk_d/", "D:/")}   # D: maps C:\disk_d here
+    names = {profile.as_posix(), str(profile), profile.as_posix().replace("C:/disk_d/", "D:/"),
+             str(profile).replace("C:\\disk_d\\", "D:\\")}   # D: maps C:\disk_d here
     for prof in [[]] + [["-fprofile-instr-use=" + n] for n in sorted(names)]:
         for opt in ([], OPT):
             candidates.append(list(cl.FLAGS) + prof + opt)

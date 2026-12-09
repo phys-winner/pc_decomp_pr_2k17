@@ -11,3 +11,6 @@ enum QaLoadAction prey_qa_cheats_take_load(void);
 int prey_qa_cheats_waiting(void);
 /* Next console line that may run now, or NULL. inventory_ready gates i_giveitem and i_giveequipmentpack. */
 const char *prey_qa_cheats_take(int inventory_ready);
+
+/* Poll/drain the launch-gated live queue. Called only with a live player. */
+const char *prey_qa_live_take(void);

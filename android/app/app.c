@@ -3,6 +3,7 @@
  * Win32 consumes touch through poll_event. Volume keys are not handled. */
 #define _GNU_SOURCE
 #include "host_api.h"
+#include "touch_context.h"
 #include "../host/prey_boot.h"
 #include "../host/prey_playtest.h"
 
@@ -27,8 +28,12 @@ static int render_scaled(int value);   /* render scale, defined before set_windo
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "../vulkan/a8xx_compat.h"
 
 #define EVENTS 256
+static char a8xx_saved_tu[512];
+static char a8xx_saved_source[16];
+static int a8xx_saved_a8xx, a8xx_saved_forced, a8xx_saved_turnip, a8xx_saved_flags[5], a8xx_saved_ready;
 
 typedef struct {
     struct android_app *app;
@@ -269,15 +274,29 @@ static uint64_t touch_millis(void) {
     return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 void prey_touch_context(int flags) {
-    __atomic_store_n(&ui_context_sample, (touch_millis() << 5) | (flags & 31), __ATOMIC_RELEASE);
+    __atomic_store_n(&ui_context_sample, prey_touch_context_pack(touch_millis(), flags), __ATOMIC_RELEASE);
 }
+/* A menu fscommand marks a modal only while the game shows its pointer. In play (cursor hidden) HUD,
+ * tutorial and keypad movies send the same commands; latching then hid the whole touch overlay until the
+ * next cursor edge and every tap became a left click (fire). The ending/shared-modal choice overlay has
+ * its own state (nativeChoiceState) and does not need this latch in play. */
 void prey_touch_modal(void) {
-    if (__atomic_load_n(&ui_cursor_count, __ATOMIC_ACQUIRE) >= 0)
-        __atomic_store_n(&ui_modal, 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&ui_cursor_count, __ATOMIC_ACQUIRE) < 0) {
+        static uint32_t ignored;
+        if (__atomic_add_fetch(&ignored, 1, __ATOMIC_RELAXED) <= 20)
+            fprintf(stderr, "PREY_TOUCH_MODAL ignored in play\n");
+        return;
+    }
+    __atomic_store_n(&ui_modal, 1, __ATOMIC_RELEASE);
 }
+void prey_touch_choice_closed(void) {
+    if (__atomic_load_n(&ui_cursor_count, __ATOMIC_ACQUIRE) < 0)
+        __atomic_store_n(&ui_modal, 0, __ATOMIC_RELEASE);
+}
+int prey_touch_is_modal(void) { return __atomic_load_n(&ui_modal, __ATOMIC_ACQUIRE); }
 static int touch_context(void) {
     uint64_t sample = __atomic_load_n(&ui_context_sample, __ATOMIC_ACQUIRE);
-    return touch_millis() - (sample >> 5) <= 650 ? (int)(sample & 31) : 0;
+    return touch_millis() - prey_touch_context_millis(sample) <= 650 ? prey_touch_context_flags(sample) : 0;
 }
 JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeTouchContext(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
@@ -313,6 +332,10 @@ void prey_ui_frame_draws(uint32_t draws) {
 /* 1 play, 0 menu (pointer shown, or no world drawn), -1 unknown yet. */
 unsigned prey_any_key_prompts(void) __attribute__((weak)); /* full Win64 host */
 int prey_info_popups(void) __attribute__((weak));
+int prey_world_drawing(void) {
+    return __atomic_load_n(&ui_world_hold, __ATOMIC_RELAXED) != 0;
+}
+
 int prey_ui_mode(void) {
     if (prey_info_popups && prey_info_popups()) return 0;
     /* The world may already be drawing behind the prompt. Route its touches to the HWND. */
@@ -529,7 +552,7 @@ static app_context *controls_context;
  * becomes the player's binding, read from the profile at every press. */
 /* Positive bindings are Android keycodes. Negative bindings describe mouse buttons
  * (-1/-2/-4) and wheel notches (-5 up, -6 down). Zero means use the default. */
-static int binding_keycode(const char *profile, const char *action_name, int *rebound) {
+static int binding_device_keycode(const char *profile, const char *action_name, int *rebound, int pad) {
     char path[768];
     *rebound = 0;
     snprintf(path, sizeof path, "%s/Saved Games/Arkane Studios/Prey/Profiles/default/actionmaps.xml", profile);
@@ -544,8 +567,8 @@ static int binding_keycode(const char *profile, const char *action_name, int *re
     char *action = strstr(text, needle);
     if (!action) return 0;
     char *end = strstr(action, "</action>");
-    char *rebind = strstr(action, "device=\"keyboard\"");
-    char *mouse = strstr(action, "device=\"mouse\"");
+    char *rebind = strstr(action, pad ? "device=\"xboxpad\"" : "device=\"keyboard\"");
+    char *mouse = pad ? NULL : strstr(action, "device=\"mouse\"");
     if (mouse && (!rebind || mouse < rebind)) rebind = mouse;
     char *input = rebind ? strstr(rebind, "input=\"") : NULL;
     if (!input || (end && input > end)) return 0;
@@ -556,11 +579,17 @@ static int binding_keycode(const char *profile, const char *action_name, int *re
     while (input[len] && input[len] != '"' && len + 1 < sizeof name) { name[len] = input[len]; ++len; }
     name[len] = 0;
     static const struct { const char *name; int keycode; } keys[] = {
+        {"xi_x", AKEYCODE_BUTTON_X}, {"xi_y", AKEYCODE_BUTTON_Y},
+        {"xi_a", AKEYCODE_BUTTON_A}, {"xi_b", AKEYCODE_BUTTON_B},
         {"mouse1", -1}, {"mouse2", -2}, {"mouse3", -4}, {"mwheel_up", -5}, {"mwheel_down", -6},
         {"escape", AKEYCODE_ESCAPE}, {"lalt", AKEYCODE_ALT_LEFT}, {"ralt", AKEYCODE_ALT_RIGHT}, {"lshift", AKEYCODE_SHIFT_LEFT},
         {"rshift", AKEYCODE_SHIFT_RIGHT}, {"lctrl", AKEYCODE_CTRL_LEFT}, {"rctrl", AKEYCODE_CTRL_RIGHT},
         {"space", AKEYCODE_SPACE}, {"tab", AKEYCODE_TAB}, {"capslock", AKEYCODE_CAPS_LOCK}, {"enter", AKEYCODE_ENTER},
         {"backspace", AKEYCODE_DEL}, {"tilde", AKEYCODE_GRAVE}, {"insert", AKEYCODE_INSERT}, {"delete", AKEYCODE_FORWARD_DEL},
+        {"comma", AKEYCODE_COMMA}, {"period", AKEYCODE_PERIOD}, {"slash", AKEYCODE_SLASH},
+        {"minus", AKEYCODE_MINUS}, {"equals", AKEYCODE_EQUALS}, {"lbracket", AKEYCODE_LEFT_BRACKET},
+        {"rbracket", AKEYCODE_RIGHT_BRACKET}, {"backslash", AKEYCODE_BACKSLASH},
+        {"semicolon", AKEYCODE_SEMICOLON}, {"apostrophe", AKEYCODE_APOSTROPHE},
         {"home", AKEYCODE_MOVE_HOME}, {"end", AKEYCODE_MOVE_END}, {"pgup", AKEYCODE_PAGE_UP}, {"pgdn", AKEYCODE_PAGE_DOWN},
         {"up", AKEYCODE_DPAD_UP}, {"down", AKEYCODE_DPAD_DOWN}, {"left", AKEYCODE_DPAD_LEFT}, {"right", AKEYCODE_DPAD_RIGHT},
     };
@@ -569,6 +598,46 @@ static int binding_keycode(const char *profile, const char *action_name, int *re
     if (len == 1 && name[0] >= '0' && name[0] <= '9') return AKEYCODE_0 + (name[0] - '0');
     if (name[0] == 'f' && len <= 3 && atoi(name + 1) >= 1 && atoi(name + 1) <= 12) return AKEYCODE_F1 + atoi(name + 1) - 1;
     return 0;
+}
+static int binding_keycode(const char *profile, const char *action_name, int *rebound) {
+    return binding_device_keycode(profile, action_name, rebound, 0);
+}
+JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeHackPadKey(JNIEnv *env, jclass cls, jstring action, jint fallback) {
+    const char *name = (*env)->GetStringUTFChars(env, action, NULL);
+    int result = fallback, rebound = 0;
+    pthread_mutex_lock(&controls_mu);
+    if (name && controls_context) {
+        int key = binding_device_keycode(controls_context->profile, name, &rebound, 1);
+        if (key) result = key;
+    }
+    pthread_mutex_unlock(&controls_mu);
+    if (name) (*env)->ReleaseStringUTFChars(env, action, name);
+    return result;
+}
+/* A stale controller glyph without a physical controller is rendered as its
+ * action's keyboard binding. The live engine resolver itself stays untouched. */
+unsigned prey_hack_keyboard_ascii(unsigned face) {
+    static const int pads[] = {AKEYCODE_BUTTON_X,AKEYCODE_BUTTON_Y,AKEYCODE_BUTTON_A,AKEYCODE_BUTTON_B};
+    static const int defaults[] = {AKEYCODE_Z,AKEYCODE_X,AKEYCODE_C,AKEYCODE_F};
+    extern int prey_gamepad_state(uint8_t out[12]);
+    uint8_t state[12];
+    if (prey_gamepad_state(state)) return 0;
+    unsigned result = 0;
+    pthread_mutex_lock(&controls_mu);
+    for (unsigned i = 0; controls_context && i < 4; ++i) {
+        char action[32]; int rebound;
+        snprintf(action, sizeof action, "hack_final%u", i + 1);
+        int pad = binding_device_keycode(controls_context->profile, action, &rebound, 1);
+        if ((pad ? pad : pads[i]) != pads[face]) continue;
+        int key = binding_keycode(controls_context->profile, action, &rebound);
+        if (!key) key = defaults[i];
+        result = key < 0 ? 1 : key >= AKEYCODE_A && key <= AKEYCODE_Z ? 'A' + key - AKEYCODE_A :
+                 key >= AKEYCODE_0 && key <= AKEYCODE_9 ? '0' + key - AKEYCODE_0 :
+                 key == AKEYCODE_SPACE ? 32 : 256u + (unsigned)key;
+        break;
+    }
+    pthread_mutex_unlock(&controls_mu);
+    return result;
 }
 static int focus_keycode(const char *profile) {
     int rebound;
@@ -594,6 +663,15 @@ static jint action_binding(JNIEnv *env, jstring action, jint fallback, int allow
 }
 JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeActionKey(JNIEnv *env, jclass cls, jstring action, jint fallback) {
     return action_binding(env, action, fallback, 0);
+}
+JNIEXPORT jstring JNICALL Java_com_prey_staticrecomp_GameActivity_nativeHackState(JNIEnv *env, jclass cls) {
+    extern void prey_hack_state(char *state, size_t capacity);
+    char state[80];
+    prey_hack_state(state, sizeof state);
+    return (*env)->NewStringUTF(env, state);
+}
+JNIEXPORT jboolean JNICALL Java_com_prey_staticrecomp_GameActivity_nativeTouchModal(JNIEnv *env, jclass cls) {
+    return prey_touch_is_modal() != 0;
 }
 JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeWeaponBinding(JNIEnv *env, jclass cls, jstring action, jint fallback) {
     return action_binding(env, action, fallback, 1);
@@ -718,6 +796,15 @@ static int pad_physical, pad_virtual, pad_armed;   /* armed after the first fram
 static uint32_t rumble_strong, rumble_weak, rumble_sent_strong = 0xFFFFFFFFu, rumble_sent_weak = 0xFFFFFFFFu;
 static int rumble_thread_started;
 static struct android_app *rumble_app;
+
+JNIEXPORT void JNICALL Java_com_prey_staticrecomp_GameActivity_nativeHackPadDisconnected(JNIEnv *env, jclass cls) {
+    pthread_mutex_lock(&pad_mu);
+    pad_physical = 0;
+    pad_buttons = 0;
+    memset(pad_axes, 0, sizeof pad_axes);
+    memset(pad_triggers, 0, sizeof pad_triggers);
+    pthread_mutex_unlock(&pad_mu);
+}
 
 int prey_gamepad_state(uint8_t out[12]) {
     pthread_mutex_lock(&pad_mu);
@@ -1236,16 +1323,46 @@ void android_main(struct android_app *app) {
         setenv("XDG_CACHE_HOME", c->private_path, 0);
     }
     {
-        /* GPU experiments (PERF-PLAN 4.1): Turnip reads TU_DEBUG (sysmem, gmem, perf, nolrz, ...) and
-         * TU_AUTOTUNE_ALGO / TU_AUTOTUNE_FLAGS from the environment when the instance is created. */
-        static const char *const knobs[][2] = {{"debug.prey.tu_debug", "TU_DEBUG"}, {"debug.prey.tu_autotune", "TU_AUTOTUNE_ALGO"},
+        /* GPU experiments (PERF-PLAN 4.1): Turnip reads TU_DEBUG once, at the first vkCreateInstance.
+         * debug.prey.tu_debug replaces the whole value. Otherwise the fixed 8xx policy merges into any
+         * TU_DEBUG already set (Launch.attach may have set it). */
+        char tu_prop[PROP_VALUE_MAX] = {0};
+        int tu_prop_set = __system_property_get("debug.prey.tu_debug", tu_prop) > 0 && tu_prop[0];
+        char force[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.prey.force_a8xx", force);
+        char kgsl[64] = {0};
+        FILE *kgsl_file = fopen("/sys/class/kgsl/kgsl-3d0/gpu_model", "r");
+        if (kgsl_file) {
+            if (!fgets(kgsl, sizeof kgsl, kgsl_file)) kgsl[0] = 0;
+            fclose(kgsl_file);
+            size_t n = strlen(kgsl);
+            while (n && (kgsl[n - 1] == '\n' || kgsl[n - 1] == '\r')) kgsl[--n] = 0;
+        }
+        int a8xx = 0, forced = 0;
+        const char *source = "none";
+        a8xx_detect(&a8xx, &forced, &source, force, getenv("PORT_GPU_RENDERER"), kgsl);
+        static const char *const flag_names[] = {"nolrz", "noubwc", "nocb", "sysmem", "flushall"};
+        const char *renderer = getenv("PORT_RENDERER");
+        int turnip = a8xx_driver_turnip(renderer);
+        int flag_on[5];
+        a8xx_policy_flags(flag_on, a8xx, turnip, NULL, NULL, NULL, NULL, NULL);
+        char merged[512];
+        const char *existing = getenv("TU_DEBUG");
+        if (tu_prop_set) snprintf(merged, sizeof merged, "%s", tu_prop);
+        else a8xx_tu_debug_build(merged, sizeof merged, existing, flag_names, flag_on, 5);
+        if (merged[0]) setenv("TU_DEBUG", merged, 1);
+        snprintf(a8xx_saved_tu, sizeof a8xx_saved_tu, "%s", merged);
+        snprintf(a8xx_saved_source, sizeof a8xx_saved_source, "%s", source);
+        a8xx_saved_a8xx = a8xx; a8xx_saved_forced = forced; a8xx_saved_turnip = turnip;
+        for (int i = 0; i < 5; ++i)
+            a8xx_saved_flags[i] = turnip && a8xx_token_present(merged, flag_names[i]);
+        a8xx_saved_ready = 1;
+        static const char *const knobs[][2] = {{"debug.prey.tu_autotune", "TU_AUTOTUNE_ALGO"},
                                                {"debug.prey.tu_autotune_flags", "TU_AUTOTUNE_FLAGS"}};
         for (size_t i = 0; i < sizeof knobs / sizeof *knobs; ++i) {
             char value[PROP_VALUE_MAX] = {0};
-            if (__system_property_get(knobs[i][0], value) > 0 && value[0]) {
+            if (__system_property_get(knobs[i][0], value) > 0 && value[0])
                 setenv(knobs[i][1], value, 1);
-                fprintf(stderr, "PREY_TURNIP_ENV %s=%s\n", knobs[i][1], value);
-            }
         }
     }
     {
@@ -1274,7 +1391,11 @@ void android_main(struct android_app *app) {
     }
     int qa_profile = use_qa_profile();
     /* qa_saves.py compares the original English menu and tutorial screenshots. */
-    if (qa_profile) setenv("PORT_OPTION_GAME_LANGUAGE", "english", 1);
+    if (qa_profile) {
+        char language[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.prey.qa_language", language);
+        setenv("PORT_OPTION_GAME_LANGUAGE", !strcmp(language, "russian") ? "russian" : "english", 1);
+    }
     /* Java resolves migration/fallback and QA before NativeActivity starts. All consumers
      * (host roots, bindings and attributes.xml) share this exact profile path. */
     const char *profile = getenv("PREY_PROFILE_DIR");
@@ -1310,13 +1431,38 @@ void android_main(struct android_app *app) {
     snprintf(previous, sizeof previous, "%s.previous", log);
     if (rename(log, previous) != 0 && errno != ENOENT)
         __android_log_print(ANDROID_LOG_WARN, "PreyPort", "Could not rotate native log: %s", strerror(errno));
-    output = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    output = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0660);
     if (output >= 0) {
+        /* Android 16 external app storage keeps the mode bits: 0600 hides the log from adb's
+         * ext_data_rw group (realme RMX3851, SDK 36). The app umask would drop the group bits. */
+        fchmod(output, 0660);
         dup2(output, STDOUT_FILENO);
         dup2(output, STDERR_FILENO);
         close(output);
         setvbuf(stderr, NULL, _IOLBF, 0);
         setvbuf(stdout, NULL, _IOLBF, 0);
+    }
+    if (a8xx_saved_ready) {
+        if (a8xx_saved_tu[0]) fprintf(stderr, "PREY_TURNIP_ENV TU_DEBUG=%s\n", a8xx_saved_tu);
+        if (a8xx_saved_turnip) {
+            extern char **environ;
+            fprintf(stderr, "PREY_TU_ENV");
+            for (char **env = environ; env && *env; ++env)
+                if (!strncmp(*env, "TU_", 3) || !strncmp(*env, "MESA_", 5)) fprintf(stderr, " %s", *env);
+            fprintf(stderr, "\n");
+        }
+        fprintf(stderr, "PREY_TU_DEBUG value=%s applied=%d driver=%s\n",
+            a8xx_saved_tu[0] ? a8xx_saved_tu : "-", a8xx_saved_turnip && a8xx_saved_tu[0] ? 1 : 0,
+            a8xx_saved_turnip ? "turnip" : "other");
+        {
+            int gpu_sync, map_wait, clear_fold, fsr_full, diagnostics;
+            a8xx_policy_flags(NULL, a8xx_saved_a8xx, 0, &gpu_sync, &map_wait, &clear_fold, &fsr_full, &diagnostics);
+            fprintf(stderr, "PREY_A8XX_COMPAT a8xx=%d forced=%d source=policy detection=%s gpu_sync_safe=%d map_wait_safe=%d clear_fold_off=%d fsr_full_precision=%d turnip_nolrz=%d turnip_noubwc=%d turnip_nocb=%d turnip_sysmem=%d turnip_flushall=%d gpu_diagnostics=%d\n",
+                a8xx_saved_a8xx, a8xx_saved_forced, a8xx_saved_source,
+                gpu_sync, map_wait, clear_fold, fsr_full,
+                a8xx_saved_flags[0], a8xx_saved_flags[1], a8xx_saved_flags[2], a8xx_saved_flags[3], a8xx_saved_flags[4],
+                diagnostics);
+        }
     }
     fprintf(stderr, "PREY_PORT_DIR %s\n", getenv("PREY_PORT_DIR"));
     const char *storage_status = getenv("PREY_STORAGE_STATUS");

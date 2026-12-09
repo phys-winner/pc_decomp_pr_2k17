@@ -59,6 +59,7 @@ typedef struct rdvk_host {
     const prey_memory_budget *budget;
     rdvk_memory_stats *memory_stats;
     uint64_t (*warm_little)(int pin);
+    int (*world_drawing)(void);   /* 1 while recent frames drew the world */
 } rdvk_host;
 
 typedef struct rdvk_library {
