@@ -95,11 +95,23 @@ def device_keys(path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('game', type=Path)
+    ap.add_argument('game', type=Path, nargs='?')
+    ap.add_argument('--edition', choices=('base', 'whiplash', 'all'),
+                    help='full DLL + cache + shader PAK inventory; --dump is implicit')
     ap.add_argument('out', type=Path)
     ap.add_argument('--device-cache', type=Path)
     ap.add_argument('--dump', action='store_true')
     args = ap.parse_args()
+    if args.edition:
+        if args.game is not None or args.device_cache:
+            ap.error('--edition cannot be combined with game or --device-cache')
+        from build_shaderlib import collect
+        from prey_editions import edition
+        names = ('base', 'whiplash') if args.edition == 'all' else (args.edition,)
+        collect([edition(n)['dll'].parents[4] for n in names], args.out)
+        return
+    if args.game is None:
+        ap.error('game or --edition is required')
     args.out.mkdir(parents=True, exist_ok=True)
     key = rsa_key(args.game / 'Binaries/Danielle/x64/Release/PreyDll.dll')
     blobs = {}            # fnv(dxbc container) -> (size, stage, source)

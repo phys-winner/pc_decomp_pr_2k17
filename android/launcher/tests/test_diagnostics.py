@@ -9,8 +9,21 @@ def check(root, folder):
     with tempfile.TemporaryDirectory(prefix="diagnostics-", dir=folder) as temporary:
         work = Path(temporary)
         stubs = {
+            "android/app/ApplicationExitInfo.java": """package android.app;
+public class ApplicationExitInfo {
+    public static final int REASON_USER_REQUESTED=10, REASON_OTHER=13, REASON_CRASH_NATIVE=5;
+    public int reason=5,status;public String description;public long timestamp=123;
+    public int getReason(){return reason;} public int getStatus(){return status;}
+    public String getDescription(){return description;} public long getTimestamp(){return timestamp;}
+    public java.io.InputStream getTraceInputStream(){return null;}
+}""",
+            "android/util/Log.java": """package android.util; public class Log {
+    public static int w(String tag,String message){return 0;}
+}""",
             "android/content/Context.java": '''package android.content;
 public class Context {
+    private final java.io.File files=new java.io.File(System.getProperty("fixture.root",System.getProperty("java.io.tmpdir")), "k1-fixture-"+System.nanoTime());
+    public java.io.File getFilesDir(){files.mkdirs();return files;}
     public ClipboardManager clipboard;
     public android.content.pm.PackageManager manager = new android.content.pm.PackageManager();
     public android.content.pm.PackageManager getPackageManager(){return manager;}
@@ -61,11 +74,33 @@ public class DiagnosticsCheck {
         c.clipboard=new android.content.ClipboardManager();
         assert Diagnostics.copy(c,report)&&c.clipboard.clip.text.equals(report);
         c.clipboard.denied=true;assert !Diagnostics.copy(c,report);
+        android.app.ApplicationExitInfo exit=new android.app.ApplicationExitInfo();
+        exit.reason=13;exit.description="[REMOVE-TASK]";
+        assert CrashEvidence.userRemovedTask(exit);
+        exit.description="signal 9";assert !CrashEvidence.userRemovedTask(exit);
+        assert CrashEvidence.redact("path=/sdcard/Personal/saves serial=123").equals("path=<path> <identifier>");
+        try { assert Tombstone.read(null)==null; } catch(Exception e){throw new AssertionError(e);}
+        try {
+            android.os.Build.VERSION.SDK_INT=37;
+            java.io.File root=c.getFilesDir();
+            java.nio.file.Files.write(new java.io.File(root,"port-storage.path").toPath(),root.getPath().getBytes("UTF-8"));
+            String data="PREY_EDITION id=whiplash\\nPREY_BUILD build_id=abc\\nPREY_MEM majflt=12\\nSTOP guest fault /sdcard/Personal/saves\\n";
+            java.nio.file.Files.write(new java.io.File(root,"native.log").toPath(),data.getBytes("UTF-8"));
+            exit.reason=5;exit.timestamp=201;CrashEvidence.capture(c,exit,"native crash");
+            String saved=CrashEvidence.summary(c);
+            assert saved.contains("STOP guest fault")&&saved.contains("majflt=12")&&saved.contains("build_id=abc"):saved;
+            assert !saved.contains("Personal"):saved;
+            exit.timestamp=202;CrashEvidence.capture(c,exit,new String(new char[70000]).replace('\0','a'));
+            assert new java.io.File(root,"crash-evidence.txt").length()<=CrashEvidence.CAP;
+            exit.timestamp=203;CrashEvidence.capture(c,exit,"ANR");
+            assert new java.io.File(root,"crash-evidence.txt.previous2").isFile();
+            assert CrashEvidence.summary(c).contains("ANR");
+        } catch(Exception e){throw new AssertionError(e);}
         System.out.println("PASS diagnostics: fields, API versions, missing metadata, clipboard success/unavailable/denied");
     }
 }''',
         }
-        sources = [root / "android/src/port/launcher/Diagnostics.java"]
+        sources = [root / ("android/src/port/launcher/" + name + ".java") for name in ("Diagnostics", "CrashEvidence", "Tombstone")]
         for name, text in stubs.items():
             path = work / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -73,7 +108,7 @@ public class DiagnosticsCheck {
             sources.append(path)
         java = Path(os.environ["JAVA_HOME"]) / "bin"
         subprocess.run(list(map(str, [java / "javac.exe", "--release", "8", "-d", work, *sources])), check=True)
-        subprocess.run(list(map(str, [java / "java.exe", "-ea", "-cp", work, "port.launcher.DiagnosticsCheck"])), check=True)
+        subprocess.run(list(map(str, [java / "java.exe", "-ea", "-Dfixture.root=" + str(work), "-cp", work, "port.launcher.DiagnosticsCheck"])), check=True)
     return True
 
 

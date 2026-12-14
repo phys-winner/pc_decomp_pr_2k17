@@ -1,3 +1,9 @@
+#include "prey_edition.h"
+#ifdef PREY_NATIVE_BASE
+#include "../editions/base_native_bindings.inc"
+#define prey_edition() (&prey_base_native_edition)
+#define prey_edition_is_base() 1
+#endif
 /* Hand-written native kernels for hot lifted functions (wiki note 19).
  *
  * A kernel keeps the call contract of the function it stands for, not a replica of its scratch:
@@ -29,11 +35,42 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/system_properties.h>
+#include <unistd.h>
+
+/* One relaxed counter per site. No heap and no lock around the log. */
+enum { PREY_ZS_SLOTS = 8 };
+static uint64_t prey_zs_site[PREY_ZS_SLOTS];
+static unsigned prey_zs_n[PREY_ZS_SLOTS];
+
+void prey_zero_stride_note(uint64_t site) {
+    unsigned i, n = 0;
+    for (i = 0; i < PREY_ZS_SLOTS; ++i) {
+        uint64_t cur = __atomic_load_n(&prey_zs_site[i], __ATOMIC_ACQUIRE);
+        if (cur == site) {
+            n = __atomic_add_fetch(&prey_zs_n[i], 1u, __ATOMIC_RELAXED);
+            break;
+        }
+        if (cur == 0) {
+            uint64_t zero = 0;
+            if (__atomic_compare_exchange_n(&prey_zs_site[i], &zero, site, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                n = __atomic_add_fetch(&prey_zs_n[i], 1u, __ATOMIC_RELAXED);
+                break;
+            }
+            if (zero == site) {
+                n = __atomic_add_fetch(&prey_zs_n[i], 1u, __ATOMIC_RELAXED);
+                break;
+            }
+        }
+    }
+    if (n == 0 || (n > 16u && (n % 256u) != 0u)) return;
+    fprintf(stderr, "PREY_ZERO_STRIDE_GUARD site=0x%llx n=%u thread=%d\n",
+            (unsigned long long)site, n, (int)gettid());
+}
 
 /* Init.bnk STMG reads its 16-bit physical voice limit at 0x1819F542B.
  * Keep Wwise's source-priority check and preserve the setter's input registers. */
-void __real_L_0001819E2FC0(CPU *c);
-void __wrap_L_0001819E2FC0(CPU *c) {
+void prey_native_voice_limit(CPU *c) {
     char value[PROP_VALUE_MAX];
     uint64_t original = c->rcx;
     unsigned requested = (uint16_t)original;
@@ -47,25 +84,15 @@ void __wrap_L_0001819E2FC0(CPU *c) {
     }
     if (limit && requested > limit)
         c->rcx = (original & ~UINT64_C(0xffff)) | limit;
-    __real_L_0001819E2FC0(c);
+    (prey_edition()->originals.set_voice_limit)(c);
     static int logged;
     if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
         fprintf(stderr, "PREY_AK_VOICES requested=%u effective=%u priority=%u\n",
-                requested, (unsigned)rd16(GVA(0x182C36948)), (unsigned)c->rdx);
+                requested, (unsigned)rd16(GVA(prey_edition()->addresses.voice_limit)), (unsigned)c->rdx);
     c->rcx = original;
 }
 
-void L_00018036FA20(CPU *c);
-void L_0001810826D0(CPU *c);
-void L_000180A94700(CPU *c);
-void L_0001802423CD(CPU *c);
-void L_000180242615(CPU *c);
-void L_0001802426E5(CPU *c);
-void L_000180242BA6(CPU *c);
-void L_000181AD10CC(CPU *c);
-void L_000181AD1719(CPU *c);
 /* tools/localflags.py NATIVE_REGIONS (absent from the canonical lift: the region kernel stays off). */
-void R_0001802413A0(CPU *c) __attribute__((weak));
 
 /* 0x180A94700: the profile-event name of JobManager::AddJob (0x180DD4EC0 calls it with "AddJob_%s"
  * at 0x181D992E8 and the job name in rdx).  It formats into a 256-byte buffer of its own frame that
@@ -74,11 +101,11 @@ void R_0001802413A0(CPU *c) __attribute__((weak));
  * the same length (7 + strlen(name), "(null)" for NULL) without formatting; any other format, or
  * a name long enough for the warning, runs the lifted body. */
 static void native_180A94700(CPU *c) {
-    if (c->rcx == GVA(0x181D992E8)) {
+    if (c->rcx == GVA(prey_edition()->addresses.job_name_format)) {
         size_t n = c->rdx ? strlen((const char *)(uintptr_t)c->rdx) : 6u;
         if (n <= 255u - 7u) { c->rax = (uint32_t)(7u + n); c->rsp += 8; return; }
     }
-    L_000180A94700(c);
+    (prey_edition()->originals.format_job_name)(c);
 }
 
 /* 0x1810826D0: CryEngine's cryMemcpy(dst=rcx, src=rdx, n=r8), the copy of constant-buffer and
@@ -95,15 +122,15 @@ static void native_1810826D0(CPU *c) {
     const uint64_t dst = c->rcx, src = c->rdx, n = c->r8;
     if (!(((uint8_t)dst | (uint8_t)src | (uint8_t)n) & 15u)) {
         const uint64_t bytes = (n >> 4) << 4;
-        if (bytes && ((dst < src && dst + bytes > src) || (src < dst && src + bytes > dst))) { L_0001810826D0(c); return; }
+        if (bytes && ((dst < src && dst + bytes > src) || (src < dst && src + bytes > dst))) { (prey_edition()->originals.vector_copy)(c); return; }
         if (bytes) memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, (size_t)bytes);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* the sfence after the streaming stores */
         c->rax &= ~UINT64_C(0xFF);
     } else {
         const int32_t len = (int32_t)(uint32_t)n;
-        if (len < 0) { L_0001810826D0(c); return; }
+        if (len < 0) { (prey_edition()->originals.vector_copy)(c); return; }
         const uint64_t bytes = (uint64_t)(uint32_t)len;
-        if (bytes && ((dst < src && dst + bytes > src) || (src < dst && src + bytes > dst))) { L_0001810826D0(c); return; }
+        if (bytes && ((dst < src && dst + bytes > src) || (src < dst && src + bytes > dst))) { (prey_edition()->originals.vector_copy)(c); return; }
         if (bytes) memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, (size_t)bytes);
         /* The 16 KB blocks advance r10 (the destination) before the CRT memcpy of the rest, whose
          * return value is that pointer; then `mov al, 1`. */
@@ -194,8 +221,8 @@ static void native_region_1802413A0(CPU *c) {
     } while (esi < rd32(r10 + 0x60u));
     c->rsi = esi; c->r15 = (uint64_t)r15; c->rax = rax; c->rdx = rdx; c->r8 = r8; c->r9 = r9; c->r11 = r11;
     xmm_set(&c->xmm[0], x0); xmm_set(&c->xmm[1], x1); xmm_set(&c->xmm[2], x2); xmm_set(&c->xmm[3], x3);
-    c->r10 = rd64(GVA(0x18245AEC0));
-    c->rip = 0x18024144Dull;
+    c->r10 = rd64(GVA(prey_edition()->addresses.occlusion_context));
+    c->rip = prey_edition()->addresses.native_merge_rip;
 }
 
 /* 0x1802423CD, the loop fragment of the coverage-buffer reprojection 0x180242150 (JobSystem workers:
@@ -216,9 +243,9 @@ static void native_1802423CD(CPU *c) {
     const uint64_t rsp = c->rsp, rbp = c->rbp, dst = c->rsi;
     int32_t row = (int32_t)c->r10;
     const int32_t end = (int32_t)c->rbx;
-    if (!(row < end)) { L_0001802423CD(c); return; }         /* the original only falls through with rows */
+    if (!(row < end)) { (prey_edition()->originals.raster_rows)(c); return; }         /* the original only falls through with rows */
     const float a7 = rdss(rbp + 0x110u), a5 = c->xmm[8].f32[0], a4 = c->xmm[9].f32[0], near_z = c->xmm[7].f32[0];
-    const float one = rdss(GVA(0x181C7EB28));
+    const float one = rdss(GVA(prey_edition()->addresses.float_one));
     float v52[4], v54[4], v55[4], m0[4], m1[4], m2[4], m3[4], eps[4];
     memcpy(v52, (const void *)(uintptr_t)(rsp + 0x60u), 16);
     memcpy(v54, (const void *)(uintptr_t)(rbp - 0x80u), 16);
@@ -228,7 +255,7 @@ static void native_1802423CD(CPU *c) {
     memcpy(m2, (const void *)(uintptr_t)(rbp - 0x30u), 16);
     memcpy(m3, (const void *)(uintptr_t)(rbp - 0x20u), 16);
     memcpy(eps, c->xmm[6].f32, 16);
-    const float32x4_t v53 = ldq(rsp + 0x70u), xreset = ldq(GVA(0x181C9C820)), xstep = ldq(GVA(0x181C9C830));
+    const float32x4_t v53 = ldq(rsp + 0x70u), xreset = ldq(GVA(prey_edition()->addresses.raster_x_start)), xstep = ldq(GVA(prey_edition()->addresses.raster_x_step));
     const float32x4_t a7q = vdupq_n_f32(a7), a5q = vdupq_n_f32(a5);
     float32x4_t xv = xmmq(&c->xmm[4]);
     float rowf = c->xmm[0].f32[0];
@@ -274,7 +301,7 @@ static void native_1802423CD(CPU *c) {
         ++row;
         xv = xreset;
     } while (row < end);
-    L_000180242615(c);
+    (prey_edition()->originals.raster_rows_epilogue)(c);
 }
 
 /* 0x18023CFC8, the scan fragment of the coverage-buffer triangle test 0x18023CE80 (called per occluder
@@ -287,8 +314,6 @@ static void native_1802423CD(CPU *c) {
  * and the triangle is visible (al = 1) as soon as a row leaves a lane of m without its sign bit;
  * al = 0 when every row is covered.  The kernel writes a9 as the original does, sets al (the upper
  * rax bits as the original leaves them) and runs the lifted tail 0x18023D154 (xmm6, epilogue). */
-void L_00018023CFC8(CPU *c);
-void L_00018023D154(CPU *c);
 static void native_18023CFC8(CPU *c) {
     const uint64_t a9 = c->rax;
     const float32x4_t E = xmmq(&c->xmm[2]), one = xmmq(&c->xmm[12]), zero = vdupq_n_f32(0.0f);
@@ -298,8 +323,8 @@ static void native_18023CFC8(CPU *c) {
     const uint64_t buf = rd64(c->rbx + 0x68u);
     const float32x4_t E0 = vdupq_laneq_f32(E, 0), E1 = vdupq_laneq_f32(E, 1), E3 = vdupq_laneq_f32(E, 3);
     const float32x4_t nE2 = vsubq_f32(zero, vdupq_laneq_f32(E, 2));
-    const float32x4_t x0 = vaddq_f32(vdupq_laneq_f32(v28, 0), ldq(GVA(0x181C9C820)));
-    const float32x4_t zmin = vdupq_laneq_f32(vmin, 2), four = ldq(GVA(0x181C9C830));
+    const float32x4_t x0 = vaddq_f32(vdupq_laneq_f32(v28, 0), ldq(GVA(prey_edition()->addresses.raster_x_start)));
+    const float32x4_t zmin = vdupq_laneq_f32(vmin, 2), four = ldq(GVA(prey_edition()->addresses.raster_x_step));
     const float32x4_t v38 = vmulq_f32(x0, E3), v40 = vsubq_f32(zero, vmulq_f32(x0, E1));
     const float32x4_t v42 = vsubq_f32(zero, vmulq_f32(four, E1)), v41 = vmulq_f32(four, E3);
     const float32x4_t v44 = vaddq_f32(v42, v41);
@@ -325,7 +350,7 @@ static void native_18023CFC8(CPU *c) {
         y = vaddq_f32(y, one);
         if (!((uint32_t)row < y_end)) { c->rax = (uint32_t)row & 0xFFFFFF00u; break; }
     }
-    L_00018023D154(c);
+    (prey_edition()->originals.paint_spans_epilogue)(c);
 }
 
 /* 0x1802426E5, the loop fragment of 0x180242640: the coverage buffer's 3x3 dilation into the output
@@ -371,15 +396,15 @@ static inline float32x4_t dil_group(float32x4_t Vp, float32x4_t V, float32x4_t V
 static inline uint32x4_t dil_mask(uint32x4_t raw) { return vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(raw), 31)); }
 static void native_1802426E5(CPU *c) {
     int64_t rows = (int64_t)c->rbp - (int64_t)c->rdx;
-    if (rows <= 0) { L_0001802426E5(c); return; }            /* the original only falls through with rows */
+    if (rows <= 0) { (prey_edition()->originals.dilate_coverage)(c); return; }            /* the original only falls through with rows */
     struct dil_k k;
-    k.m7D0 = dil_mask(vld1q_u32((const uint32_t *)(uintptr_t)GVA(0x181C9C7D0)));
-    k.m7F0 = dil_mask(vld1q_u32((const uint32_t *)(uintptr_t)GVA(0x181C9C7F0)));
-    k.m890 = dil_mask(vld1q_u32((const uint32_t *)(uintptr_t)GVA(0x181C9C890)));
-    k.m860 = dil_mask(vld1q_u32((const uint32_t *)(uintptr_t)GVA(0x181C9C860)));
-    k.m7E0 = dil_mask(vld1q_u32((const uint32_t *)(uintptr_t)GVA(0x181C9C7E0)));
-    k.m7B0 = dil_mask(vld1q_u32((const uint32_t *)(uintptr_t)GVA(0x181C9C7B0)));
-    k.m880 = dil_mask(vld1q_u32((const uint32_t *)(uintptr_t)GVA(0x181C9C880)));
+    k.m7D0 = dil_mask(vld1q_u32((const uint32_t *)(uintptr_t)GVA(prey_edition()->addresses.dilation_mask_first)));
+    k.m7F0 = dil_mask(vld1q_u32((const uint32_t *)(uintptr_t)GVA(prey_edition()->addresses.dilation_mask_second)));
+    k.m890 = dil_mask(vld1q_u32((const uint32_t *)(uintptr_t)GVA(prey_edition()->addresses.dilation_mask_third)));
+    k.m860 = dil_mask(vld1q_u32((const uint32_t *)(uintptr_t)GVA(prey_edition()->addresses.dilation_mask_fourth)));
+    k.m7E0 = dil_mask(vld1q_u32((const uint32_t *)(uintptr_t)GVA(prey_edition()->addresses.dilation_mask_fifth)));
+    k.m7B0 = dil_mask(vld1q_u32((const uint32_t *)(uintptr_t)GVA(prey_edition()->addresses.dilation_mask_sixth)));
+    k.m880 = dil_mask(vld1q_u32((const uint32_t *)(uintptr_t)GVA(prey_edition()->addresses.dilation_mask_seventh)));
     k.m7C0 = dil_mask(vld1q_u32(c->xmm[3].u32));
     k.z6 = xmmq(&c->xmm[6]);
     k.z158 = f_andnot(k.m7D0, k.z6); k.z148 = f_andnot(k.m7F0, k.z6); k.z138 = f_andnot(k.m890, k.z6);
@@ -411,7 +436,7 @@ static void native_1802426E5(CPU *c) {
         }
         ++r9d; ++rdi; rbx += 0x400u; rsi += 0x40u;
     } while (--rows);
-    L_000180242BA6(c);
+    (prey_edition()->originals.dilate_coverage_epilogue)(c);
 }
 
 /* 0x181AD10CC, the sample loop of Wwise's look-ahead peak limiter 0x181AD1040 (AK::EventManager: ~27%
@@ -494,11 +519,11 @@ static inline float lim_clamp(float x, float hi, float lo) {
 }
 static void native_181AD10CC(CPU *c) {
     const uint32_t am = c->xmm[3].u32[0];
-    if (am != 0x7FFFFFFFu) { L_000181AD10CC(c); return; }    /* xmm3 is always the abs mask of 0x181C7EB60 */
+    if (am != 0x7FFFFFFFu) { (prey_edition()->originals.audio_limiter)(c); return; }    /* xmm3 is always the abs mask of 0x181C7EB60 */
     const uint64_t a1 = c->rbx, S = a1 + 8u, T = a1 + 0xF10u, B = a1 + 0xF08u, rsp = c->rsp;
-    const float one = rdss(GVA(0x181C7EB28)), mone = rdss(GVA(0x181C7EB40)), K = rdss(GVA(0x181EEA8F8));
-    const float two = rdss(GVA(0x181C80790)), k599 = rdss(GVA(0x181EEA920));
-    const uint64_t dmask = rd64(GVA(0x181C8B730));
+    const float one = rdss(GVA(prey_edition()->addresses.float_one)), mone = rdss(GVA(prey_edition()->addresses.float_negative_one)), K = rdss(GVA(prey_edition()->addresses.limiter_coefficient));
+    const float two = rdss(GVA(prey_edition()->addresses.float_two)), k599 = rdss(GVA(prey_edition()->addresses.limiter_secondary_coefficient));
+    const uint64_t dmask = rd64(GVA(prey_edition()->addresses.limiter_double_mask));
     const int64_t v89 = (int64_t)(int32_t)c->r10, v15 = (int64_t)(int32_t)c->rbp, v90 = (int64_t)(int32_t)c->rax;
     const uint32_t v87 = (uint32_t)c->rax + 1u;
     const uint64_t delta = c->r8 - c->r14;
@@ -607,7 +632,7 @@ static void native_181AD10CC(CPU *c) {
         widx = next; widx64 = (int64_t)next64;
     } while (count);
     c->rdi = (uint32_t)hold; c->r9 = widx; c->r12 = fidx; c->rdx = T;
-    L_000181AD1719(c);
+    (prey_edition()->originals.audio_limiter_epilogue)(c);
 }
 
 /* ---- self test: lifted body and kernel on the same synthetic state ---- */
@@ -687,7 +712,7 @@ static int test_18036FA20_case(unsigned vectors, float x, unsigned *floats_check
     unsigned char *headers = malloc((size_t)vectors * HDR + 1u);
     if (headers) memcpy(headers, b + OBJ, (size_t)vectors * HDR);
 
-    L_00018036FA20(ca);
+    (prey_edition()->originals.subtract_vector_elements)(ca);
     native_18036FA20(cb);
 
     /* Floats: compare the bits of every slot; headers must be unchanged in both. */
@@ -747,7 +772,7 @@ static int test_1810826D0_case(unsigned *bytes_checked) {
     ca->rsp = (uintptr_t)&stack_a[20]; cb->rsp = (uintptr_t)&stack_b[20];
     CPU before;
     memcpy(&before, cb, sizeof(CPU));
-    L_0001810826D0(ca);
+    (prey_edition()->originals.vector_copy)(ca);
     native_1810826D0(cb);
     if (memcmp((void *)(uintptr_t)a0, (void *)(uintptr_t)b0, CAP)) ok = 0;
     if ((uint8_t)ca->rax != (uint8_t)cb->rax) ok = 0;
@@ -822,9 +847,9 @@ static int test_region_1802413A0_case(unsigned *vectors) {
     c0->r10 = (uintptr_t)obj; c0->rsi = 0; c0->r12 = (uint64_t)(int64_t)start;
     c0->r8 = ((uint64_t)test_next() << 32) | (uint32_t)count; c0->r13 = (uint32_t)count;
     memset(&c0->xmm[4], 0, sizeof(XMM));
-    c0->rip = 0x180241360ull;
+    c0->rip = prey_edition()->addresses.native_merge_entry;
     memcpy(save, obj, OBJ);
-    *ca = *c0; R_0001802413A0(ca); memcpy(res, obj, OBJ);
+    *ca = *c0; (prey_edition()->originals.raster_region)(ca); memcpy(res, obj, OBJ);
     memcpy(obj, save, OBJ);
     *cb = *c0; native_region_1802413A0(cb);
     if (memcmp(res, obj, OBJ)) ok = 0;
@@ -874,11 +899,11 @@ static int test_1802423CD_case(unsigned *pixels) {
     c0->r11 = (uintptr_t)(srcb + (size_t)start * 256u); c0->rsi = (uintptr_t)dstb;
     test_set_lane0(&c0->xmm[0], (float)start);
     memcpy(c0->xmm[3].f32, m1, 16);
-    memcpy(c0->xmm[4].f32, (const void *)(uintptr_t)GVA(0x181C9C820), 16);
-    memcpy(c0->xmm[6].f32, (const void *)(uintptr_t)GVA(0x181C9C810), 16);
+    memcpy(c0->xmm[4].f32, (const void *)(uintptr_t)GVA(prey_edition()->addresses.raster_x_start), 16);
+    memcpy(c0->xmm[6].f32, (const void *)(uintptr_t)GVA(prey_edition()->addresses.raster_test_increment), 16);
     c0->xmm[7].f32[0] = near_z; test_set_lane0(&c0->xmm[8], a5); c0->xmm[9].f32[0] = a4;
     memcpy(stack_save, stack, TSTACK); memcpy(dsave, dstb, GRID);
-    *ca = *c0; L_0001802423CD(ca); memcpy(dres, dstb, GRID);
+    *ca = *c0; (prey_edition()->originals.raster_rows)(ca); memcpy(dres, dstb, GRID);
     memcpy(stack, stack_save, TSTACK); memcpy(dstb, dsave, GRID);
     *cb = *c0; native_1802423CD(cb);
     if (memcmp(dres, dstb, GRID) || !test_same_exit(ca, cb) || ca->rbx != 0x1111 || ca->rsi != 0x3333 || ca->rsp != E + 8u) ok = 0;
@@ -934,7 +959,7 @@ static int test_18023CFC8_case(unsigned *visible) {
     memset(&c0->xmm[6], 0, sizeof(XMM));
     float vec_save[24];
     memcpy(stack_save, stack, TSTACK); memcpy(vec_save, vec, sizeof vec_save);
-    *ca = *c0; L_00018023CFC8(ca);
+    *ca = *c0; (prey_edition()->originals.paint_spans)(ca);
     float a9_lifted[4];
     memcpy(a9_lifted, a9, 16);
     memcpy(stack, stack_save, TSTACK); memcpy(vec, vec_save, sizeof vec_save);
@@ -972,9 +997,9 @@ static int test_1802426E5_case(unsigned *groups) {
     c0->r11 = (uintptr_t)grid; c0->r12 = (uintptr_t)(outb + (size_t)start * 256u);
     test_bcast(&c0->xmm[10], a4); test_bcast(&c0->xmm[11], off); test_bcast(&c0->xmm[9], scale);
     memset(&c0->xmm[6], 0, sizeof(XMM));
-    memcpy(c0->xmm[3].f32, (const void *)(uintptr_t)GVA(0x181C9C7C0), 16);
+    memcpy(c0->xmm[3].f32, (const void *)(uintptr_t)GVA(prey_edition()->addresses.dilation_test_mask), 16);
     memcpy(stack_save, stack, TSTACK); memcpy(osave, outb, GRID);
-    *ca = *c0; L_0001802426E5(ca); memcpy(ores, outb, GRID);
+    *ca = *c0; (prey_edition()->originals.dilate_coverage)(ca); memcpy(ores, outb, GRID);
     memcpy(stack, stack_save, TSTACK); memcpy(outb, osave, GRID);
     *cb = *c0; native_1802426E5(cb);
     if (memcmp(ores, outb, GRID) || !test_same_exit(ca, cb) || ca->r12 != 0x5555 || ca->rbp != 0x2222 || ca->rsp != E + 8u) ok = 0;
@@ -1042,7 +1067,7 @@ static int test_181AD10CC_case(unsigned *frames) {
     memset(&c0->xmm[3], 0, sizeof(XMM)); c0->xmm[3].u32[0] = 0x7FFFFFFFu;
     /* a2 = in[0..count) (channel A), a3 = in[MAXN..MAXN+count) (channel B) */
     memcpy(osave, obj, OBJ); memcpy(stack_save, stack, TSTACK); memcpy(out_save, out, 2 * MAXN * 4);
-    *ca = *c0; L_000181AD10CC(ca); memcpy(ores, obj, OBJ); memcpy(out_res, out, 2 * MAXN * 4);
+    *ca = *c0; (prey_edition()->originals.audio_limiter)(ca); memcpy(ores, obj, OBJ); memcpy(out_res, out, 2 * MAXN * 4);
     memcpy(obj, osave, OBJ); memcpy(stack, stack_save, TSTACK); memcpy(out, out_save, 2 * MAXN * 4);
     *cb = *c0; native_181AD10CC(cb);
     if (memcmp(ores, obj, OBJ) || memcmp(out_res, out, 2 * MAXN * 4) || !test_same_exit(ca, cb) || ca->rbx != 0x1111 ||
@@ -1076,16 +1101,21 @@ static int test_lim_fir(unsigned *sums) {
 
 #include "prey_pak_kernels.inc"
 #include "prey_pak_tests.inc"
+#include "prey_native_hot.inc"
+#include "prey_native_nav.inc"
 
 /* Kernels, in the order of kernel_va[]; each is used only when its own self-test passes. */
-enum { K_18036FA20, K_1810826D0, K_180A94700, K_1802413A0, K_1802423CD, K_1802426E5, K_181AD10CC, K_18023CFC8, K_181B68450, K_180E68A40, K_180F373B0, K_180C4FEE0, K_180661C2E, K_COUNT };
+enum { K_18036FA20, K_1810826D0, K_180A94700, K_1802413A0, K_1802423CD, K_1802426E5, K_181AD10CC, K_18023CFC8, K_181B68450, K_180E68A40, K_180F373B0, K_180C4FEE0, K_180661C2E, K_HOT_SPAN, K_HOT_VOXEL, K_HOT_DSP, K_COUNT };
 static const uint64_t kernel_va[K_COUNT] = {
     0x18036FA20ull, 0x1810826D0ull, 0x180A94700ull, 0x1802413A0ull, 0x1802423CDull, 0x1802426E5ull, 0x181AD10CCull,
     0x18023CFC8ull, 0x181B68450ull, 0x180E68A40ull, 0x180F373B0ull, 0x180C4FEE0ull, 0x180661C2Eull,
+    0x180638F50ull, 0x180661AB0ull, 0x181AC1500ull,
 };
 static int kernel_on[K_COUNT];
+/* Wrapped raw oracles can call another wrapped function. During initialization
+ * those calls must stay raw instead of reentering the same pthread_once. */
+static _Thread_local int native_testing;
 
-void L_000180F373B0(CPU *c);
 static inline int native_use(unsigned k);
 /* 0 for production, -1 for the reference lift, 1 for the candidate. */
 static _Thread_local int depth_test_mode;
@@ -1162,7 +1192,7 @@ static int test_180F373B0(void) {
             flag = 0xdeadbeef;
             memset(state + 0xad80, 0, 64);
             depth_test_mode = run ? 1 : -1;
-            L_000180F373B0(&c);
+            (prey_edition()->originals.render_depth)(&c);
             if (!run) {
                 ref = c; expected_flag = flag;
                 memcpy(expected, plane, sizeof plane); memcpy(metadata, state + 0xad80, 64);
@@ -1180,7 +1210,6 @@ static int test_180F373B0(void) {
     return !bad;
 }
 
-void L_000180C4FEE0(CPU *c);
 static _Thread_local int fit_test_mode;
 static _Thread_local unsigned fit_test_calls;
 
@@ -1201,7 +1230,7 @@ static int test_180C4FEE0(void) {
     uint64_t id[] = {(uintptr_t)indices, sizeof indices[0]};
     double axes[9] = {1,0,0, 0,1,0, 0,0,1}, center[3] = {0,0,0};
     uint64_t output, expected_output = 0;
-    uint8_t *globals = (void *)(uintptr_t)GVA(0x182889728);
+    uint8_t *globals = (void *)(uintptr_t)GVA(prey_edition()->addresses.primitive_fit_globals);
     uint8_t saved[128], expected[128];
     memcpy(saved, globals, sizeof saved);
     unsigned bad = 0, cases = 0;
@@ -1231,7 +1260,7 @@ static int test_180C4FEE0(void) {
                 wrss(c.rsp+0x38, shape == 2 ? 10.f : 0.1f);
                 output = 0; wr64(c.rsp+0x40, (uintptr_t)&output);
                 fit_test_mode = run ? 1 : -1;
-                L_000180C4FEE0(&c);
+                (prey_edition()->originals.fit_primitives)(&c);
                 if (!run) {
                     ref = c; expected_output = output;
                     memcpy(expected_stack, stack, sizeof stack);
@@ -1251,7 +1280,6 @@ static int test_180C4FEE0(void) {
     return !bad;
 }
 
-void L_000180661AB0(CPU *c);
 static _Thread_local int voxel_test_mode;
 static _Thread_local unsigned voxel_test_calls;
 
@@ -1304,7 +1332,7 @@ static int test_180661C2E(void) {
             c.r9 = (uintptr_t)mem.v[2];
             wr64(c.rsp+0x28, (uintptr_t)mem.dest);
             voxel_test_mode = run ? 1 : -1;
-            L_000180661AB0(&c);
+            (prey_edition()->originals.voxelize_geometry)(&c);
             if (!run) { ref = c; memcpy(&expected, &mem, sizeof mem); }
             else if (memcmp(&ref, &c, offsetof(CPU, mxcsr) + sizeof(c.mxcsr)) ||
                      memcmp(&expected, &mem, sizeof mem)) ++bad;
@@ -1317,13 +1345,18 @@ static int test_180661C2E(void) {
     return !bad;
 }
 
+#include "prey_native_hot_tests.inc"
+
 static unsigned native_self_test(void) {
     unsigned passed = 0;
-    if (test_180661C2E()) passed |= 1u << K_180661C2E;
-    if (test_180C4FEE0()) passed |= 1u << K_180C4FEE0;
-    if (test_180F373B0()) passed |= 1u << K_180F373B0;
+    unsigned hot_passed = hot_self_test();
+    if (!(hot_passed & 1u)) hot_passed &= ~2u; /* Voxelizer inlines the span kernel. */
+    passed |= hot_passed << K_HOT_SPAN;
+    if (prey_edition()->originals.voxelize_geometry && test_180661C2E()) passed |= 1u << K_180661C2E;
+    if (prey_edition()->originals.fit_primitives && test_180C4FEE0()) passed |= 1u << K_180C4FEE0;
+    if (prey_edition()->originals.render_depth && test_180F373B0()) passed |= 1u << K_180F373B0;
     unsigned cases = 0, floats = 0, failed = 0;
-    for (unsigned vectors = 0; vectors <= 9; ++vectors)
+    for (unsigned vectors = 0; prey_edition()->originals.subtract_vector_elements && vectors <= 9; ++vectors)
         for (unsigned rep = 0; rep < 40; ++rep) {
             float x = rep % 3 == 0 ? test_float() : (float)((int)(test_next() % 2001u) - 1000) / 7.0f;
             if (!test_18036FA20_case(vectors, x, &floats)) ++failed;
@@ -1331,12 +1364,12 @@ static unsigned native_self_test(void) {
         }
     fprintf(stderr, "PREY_NATIVE_SELF_TEST kernel=0x18036FA20 cases=%u floats=%u failed=%u %s\n",
             cases, floats, failed, failed ? "FAILED" : "passed");
-    if (!failed) passed |= 1u << K_18036FA20;
+    if (!failed && cases) passed |= 1u << K_18036FA20;
     {
         /* AddJob_%s: names of 0..248 characters and NULL; eax and RSP must match the lifted body. */
         unsigned jcases = 0, jfailed = 0;
         static const char fmt_expected[] = "AddJob_%s";
-        if (memcmp((const void *)(uintptr_t)GVA(0x181D992E8), fmt_expected, sizeof fmt_expected)) ++jfailed;
+        if (memcmp((const void *)(uintptr_t)GVA(prey_edition()->addresses.job_name_format), fmt_expected, sizeof fmt_expected)) ++jfailed;
         /* Only the lengths the kernel answers itself: a longer name runs the lifted body in both
          * (and its truncation warning goes through the game's logger, which needs a real stack). */
         char *name = malloc(320);
@@ -1351,12 +1384,12 @@ static unsigned native_self_test(void) {
                 memset(stack_a, 0, TEST_STACK); memset(stack_b, 0, TEST_STACK);
                 CPU *ca = calloc(1, sizeof(CPU)), *cb = calloc(1, sizeof(CPU));
                 if (!ca || !cb) { free(ca); free(cb); ++jfailed; continue; }
-                ca->rcx = cb->rcx = GVA(0x181D992E8);
+                ca->rcx = cb->rcx = GVA(prey_edition()->addresses.job_name_format);
                 ca->rdx = cb->rdx = null_name ? 0 : (uintptr_t)name;
                 ca->rbx = cb->rbx = 0x1111; ca->rsi = cb->rsi = 0x3333; ca->rdi = cb->rdi = 0x4444;
                 stack_a[top] = stack_b[top] = UINT64_C(0x180DD4EFF);
                 ca->rsp = (uintptr_t)&stack_a[top]; cb->rsp = (uintptr_t)&stack_b[top];
-                L_000180A94700(ca);
+                (prey_edition()->originals.format_job_name)(ca);
                 native_180A94700(cb);
                 if ((uint32_t)ca->rax != (uint32_t)cb->rax || ca->rsp != (uintptr_t)&stack_a[top + 1] || cb->rsp != (uintptr_t)&stack_b[top + 1] ||
                     ca->rbx != 0x1111 || ca->rsi != 0x3333 || ca->rdi != 0x4444) {
@@ -1377,7 +1410,7 @@ static unsigned native_self_test(void) {
     fprintf(stderr, "PREY_NATIVE_SELF_TEST kernel=0x1810826D0 cases=%u bytes=%u failed=%u %s\n",
             mcases, mbytes, mfailed, mfailed ? "FAILED" : "passed");
     if (!mfailed) passed |= 1u << K_1810826D0;
-    if (R_0001802413A0) {
+    if ((prey_edition()->originals.raster_region)) {
         unsigned n = 0, vectors = 0, bad = 0;
         for (; n < 24; ++n) if (!test_region_1802413A0_case(&vectors)) ++bad;
         fprintf(stderr, "PREY_NATIVE_SELF_TEST kernel=0x1802413A0 cases=%u vectors=%u failed=%u %s\n", n, vectors, bad, bad ? "FAILED" : "passed");
@@ -1411,8 +1444,8 @@ static unsigned native_self_test(void) {
         fprintf(stderr, "PREY_NATIVE_SELF_TEST kernel=0x18023CFC8 cases=%u visible=%u failed=%u %s\n", n, visible, bad, bad ? "FAILED" : "passed");
         if (!bad) passed |= 1u << K_18023CFC8;
     }
-    if (test_pak_twofish()) passed |= 1u << K_181B68450;
-    if (test_pak_inflate()) passed |= 1u << K_180E68A40;
+    if (prey_edition()->originals.twofish_schedule && test_pak_twofish()) passed |= 1u << K_181B68450;
+    if (prey_edition()->originals.inflate && prey_edition()->originals.inflate_reset && test_pak_inflate()) passed |= 1u << K_180E68A40;
     return passed;
 }
 
@@ -1425,20 +1458,61 @@ static void native_init(void) {
     const int wanted = !(__system_property_get("debug.prey.native", value) > 0 && value[0] == '0');
     __system_property_get("debug.prey.native_off", off);
     for (char *p = off; *p; ++p) if (*p >= 'a' && *p <= 'f') *p = (char)(*p - 'a' + 'A');
+    native_testing = 1;
     const unsigned passed = native_self_test();
-    char line[256];
+    native_testing = 0;
+    /* No scalar job gain against the installed lift shape on the host. Keep
+     * those candidates opt-in; enable the separately verified DSP kernel.
+     * Placement is also opt-in pending the owner's matched phone A/B. */
+    char hot_jobs[PROP_VALUE_MAX] = {0}, nav_little[PROP_VALUE_MAX] = {0};
+    int jobs_wanted = __system_property_get("debug.prey.native_hot_jobs", hot_jobs) > 0 && !strcmp(hot_jobs,"1");
+    if (wanted && __system_property_get("debug.prey.native_nav_little", nav_little) > 0 && !strcmp(nav_little,"1"))
+        hot_nav_little_mask = prey_sched_warm_little(0);
+    char nav_nice[PROP_VALUE_MAX] = {0};
+    /* Default nice 5 for the navigation jobs (t5, 2026-12-13, Mooncrash Continue, 4 runs per arm):
+     * +6..15 s 36.9 -> 42.7 FPS, +7..22 s p95 43 -> 34 ms, steady FPS unchanged. 0 disables. */
+    int nice_value = __system_property_get("debug.prey.native_nav_nice", nav_nice) > 0 ? atoi(nav_nice) : 5;
+    hot_nav_nice = wanted && hot_nav_nice_allowed(nice_value) ? nice_value : 0;
+    fprintf(stderr,"PREY_NATIVE_NAV job_kernels=%d little_mask=0x%" PRIx64 " nice=%d\n", wanted && jobs_wanted, hot_nav_little_mask, hot_nav_nice);
+    char line[384];
     size_t at = 0;
     for (unsigned k = 0; k < K_COUNT; ++k) {
         char hex[24];
-        snprintf(hex, sizeof hex, "%" PRIX64, kernel_va[k]);
+        uint64_t va = k == K_HOT_SPAN ? HOT_SPAN_ENTRY : k == K_HOT_VOXEL ? HOT_VOXEL_ENTRY :
+                      k == K_HOT_DSP ? HOT_DSP_WRAPPER_ENTRY : kernel_va[k];
+        snprintf(hex, sizeof hex, "%" PRIX64, va);
         const int disabled = off[0] && strstr(off, hex) != NULL;
         kernel_on[k] = wanted && !disabled && ((passed >> k) & 1u);
+        if ((k == K_HOT_SPAN || k == K_HOT_VOXEL) && !jobs_wanted) kernel_on[k] = 0;
+        if (k == K_HOT_VOXEL && !kernel_on[K_HOT_SPAN]) kernel_on[k] = 0;
         at += (size_t)snprintf(line + at, at < sizeof line ? sizeof line - at : 0, " %s=%d", hex, kernel_on[k]);
     }
     fprintf(stderr, "PREY_NATIVE wanted=%d off=\"%s\" self_test=0x%X%s\n", wanted, off, passed, line);
 }
 
+void prey_native_hot_entry(CPU *, unsigned);
+/* Stable dispatch targets: lookup/site caches must never retain a test-only raw
+ * body. The entry's TLS guard bypasses pthread_once during recursive self-tests,
+ * just as the link wrappers do for already-compiled direct-call objects. */
+static void hot_dispatch_span(CPU *c) { prey_native_hot_entry(c, 0); }
+static void hot_dispatch_voxel(CPU *c) { prey_native_hot_entry(c, 1); }
+static void hot_dispatch_dsp(CPU *c) { prey_native_hot_entry(c, 2); }
+static void hot_dispatch_wrapper(CPU *c) { prey_native_hot_entry(c, 3); }
+static void hot_dispatch_nav(CPU *c) { prey_native_hot_entry(c, 4); }
 void (*prey_native_block(uint64_t target))(CPU *) {
+    if (target == HOT_SPAN_ENTRY) return hot_dispatch_span;
+    if (target == HOT_VOXEL_ENTRY) return hot_dispatch_voxel;
+    if (target == HOT_DSP_ENTRY) return hot_dispatch_dsp;
+    if (target == HOT_DSP_WRAPPER_ENTRY) return hot_dispatch_wrapper;
+    if (target == HOT_NAV_JOB_ENTRY) return hot_dispatch_nav;
+    if (!prey_edition_is_base()) {
+        const PreyEditionAddresses *a = &prey_edition()->addresses;
+        if (target == a->native_vector_copy) target = UINT64_C(0x1810826D0);
+        else if (target == a->native_format_job_name) target = UINT64_C(0x180A94700);
+        else if (target == a->native_subtract_vector_elements) target = UINT64_C(0x18036FA20);
+        else if (target == a->native_twofish_block) target = UINT64_C(0x181B68450);
+        else return NULL;
+    }
     switch (target) {
     case 0x18036FA20ull: case 0x1810826D0ull: case 0x180A94700ull: case 0x181B68450ull: break;
     default: return NULL;
@@ -1464,18 +1538,34 @@ static inline int native_use(unsigned k) {
     }
     return kernel_on[k];
 }
-void prey_native_call_1810826D0(CPU *c) { if (native_use(K_1810826D0)) native_1810826D0(c); else L_0001810826D0(c); }
-void prey_native_call_180A94700(CPU *c) { if (native_use(K_180A94700)) native_180A94700(c); else L_000180A94700(c); }
-void prey_native_call_1802423CD(CPU *c) { if (native_use(K_1802423CD)) native_1802423CD(c); else L_0001802423CD(c); }
-void prey_native_call_1802426E5(CPU *c) { if (native_use(K_1802426E5)) native_1802426E5(c); else L_0001802426E5(c); }
-void prey_native_call_181AD10CC(CPU *c) { if (native_use(K_181AD10CC)) native_181AD10CC(c); else L_000181AD10CC(c); }
-void prey_native_call_18023CFC8(CPU *c) { if (native_use(K_18023CFC8)) native_18023CFC8(c); else L_00018023CFC8(c); }
-void prey_native_region_1802413A0(CPU *c) { if (native_use(K_1802413A0)) native_region_1802413A0(c); else R_0001802413A0(c); }
+void prey_native_hot_entry(CPU *c, unsigned kind) {
+    if (native_testing) {
+        uint64_t va = kind == 0 ? HOT_SPAN_ENTRY : kind == 1 ? HOT_VOXEL_ENTRY :
+                      kind == 2 ? HOT_DSP_ENTRY : kind == 3 ? HOT_DSP_WRAPPER_ENTRY : HOT_NAV_JOB_ENTRY;
+        hot_raw(va)(c);
+        return;
+    }
+    switch (kind) {
+    case 0: if (native_use(K_HOT_SPAN)) hot_span(c); else hot_raw(HOT_SPAN_ENTRY)(c); break;
+    case 1: if (native_use(K_HOT_VOXEL)) hot_voxel(c); else hot_raw(HOT_VOXEL_ENTRY)(c); break;
+    case 2: if (native_use(K_HOT_DSP)) hot_dsp(c); else hot_raw(HOT_DSP_ENTRY)(c); break;
+    case 3: if (native_use(K_HOT_DSP)) hot_dsp_wrapper(c); else hot_raw(HOT_DSP_WRAPPER_ENTRY)(c); break;
+    case 4: (void)native_use(K_HOT_DSP); hot_nav_job(c); break;
+    default: abort();
+    }
+}
+void prey_native_call_1810826D0(CPU *c) { if (native_use(K_1810826D0)) native_1810826D0(c); else (prey_edition()->originals.vector_copy)(c); }
+void prey_native_call_180A94700(CPU *c) { if (native_use(K_180A94700)) native_180A94700(c); else (prey_edition()->originals.format_job_name)(c); }
+void prey_native_call_1802423CD(CPU *c) { if (native_use(K_1802423CD)) native_1802423CD(c); else (prey_edition()->originals.raster_rows)(c); }
+void prey_native_call_1802426E5(CPU *c) { if (native_use(K_1802426E5)) native_1802426E5(c); else (prey_edition()->originals.dilate_coverage)(c); }
+void prey_native_call_181AD10CC(CPU *c) { if (native_use(K_181AD10CC)) native_181AD10CC(c); else (prey_edition()->originals.audio_limiter)(c); }
+void prey_native_call_18023CFC8(CPU *c) { if (native_use(K_18023CFC8)) native_18023CFC8(c); else (prey_edition()->originals.paint_spans)(c); }
+void prey_native_region_1802413A0(CPU *c) { if (native_use(K_1802413A0)) native_region_1802413A0(c); else (prey_edition()->originals.raster_region)(c); }
 
 /* The caller and fallback share a lifted translation unit. lld wraps the
  * function-section relocation without modifying that unit or its PGO object. */
-void __wrap_L_000180E68A40(CPU *c) {
+void prey_native_inflate_fast(CPU *c) {
     if (__builtin_expect(pak_test_active != NULL, 0)) pak_test_compare(c);
     else if (native_use(K_180E68A40)) native_180E68A40(c);
-    else __real_L_000180E68A40(c);
+    else (prey_edition()->originals.inflate_fast)(c);
 }

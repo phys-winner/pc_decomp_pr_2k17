@@ -1,0 +1,14 @@
+{
+  "base": {
+    "fit": "000180C4FEE0", "voxel": "000180661C2E",
+    "voxel_callee": "000180638F50", "voxel_epilogue": "00018066283D",
+    "depth": "000180F373B0", "depth_loops": ["000180F374F7", "000180F37640"],
+    "guard_loops": ["00018023BF20", "00018023C9F0", "00018023CD90"]
+  },
+  "whiplash": {
+    "fit": "000180C6E210", "voxel": "00018067CE5E",
+    "voxel_callee": "0001806542F0", "voxel_epilogue": "00018067DA6D",
+    "depth": "000180F5A760", "depth_loops": ["000180F5A8A7", "000180F5A9F0"],
+    "guard_loops": ["000180255430", "000180255F00", "0001802562A0"]
+  }
+}

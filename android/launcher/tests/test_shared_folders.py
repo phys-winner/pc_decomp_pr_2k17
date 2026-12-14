@@ -21,8 +21,13 @@ def check(root, folder):
         methods = "\n".join(method(source, declaration) for declaration in (
             "static String key(", "static List<File> legacyFolders(", "static boolean ambiguous(",
             "static File folder(", "static void choose(", "static File child(", "static List<String> missing(", "static String mount(",
-            "static String relative(", "static boolean present(", "static boolean isLink(",
-            "static void createUserFolders(", "static void ensureUserFolders("))
+            "static Spec.Part editionPart(", "static boolean editionPresent(", "static String relative(", "static boolean present(", "static boolean isLink(",
+            "static void createUserFolders(", "static void ensureUserFolders(",
+            "static String selectedEdition(", "static String editionKey(", "static final class Resolution",
+            "static String resolutionKey(", "static Resolution resolve(", "static void rememberResolution(", "private static Resolution resolveUncached(",
+            "static String rawMount(", "static String editionSubfolder(", "static boolean editionAvailable(", "static File archiveIndex(",
+            "static boolean mountedPresent(", "static File existingChild(", "static File standaloneTarget(",
+            "static File standaloneParent(", "static File defaultImportTarget(", "static java.util.Set<String> editionSubfolders(", "private static boolean managedUserdata(", "static File target(", "static File editionRoot(", "static File textureCacheRoot(", "static File legacyArchiveIndex(", "static File registrationIndex(", "static void freezeLegacyMount(", "static void registerMount("))
         activity = (root / "android/src/port/launcher/LauncherActivity.java").read_text(encoding="utf-8")
         initialize = method(activity, "private void initialize(")
         worker = initialize[initialize.index("background(() -> {"):initialize.index("}, interrupted -> {")]
@@ -33,19 +38,27 @@ def check(root, folder):
         files = {
             "android/content/Context.java": """package android.content;import java.io.File;
 public class Context {private final File files;public Context(File files){this.files=files;}public File getFilesDir(){return files;}}""",
+            "android/os/Environment.java": """package android.os;import java.io.File;public class Environment {public static boolean isExternalStorageRemovable(File path){return false;}}""",
             "port/launcher/State.java": (root / "android/src/port/launcher/State.java").read_text(encoding="utf-8"),
             "port/launcher/SharedFoldersCheck.java": """package port.launcher;
 import java.io.*;import java.util.*;import android.content.Context;
 class Work {static int warnings;static void warn(String text,Throwable error){warnings++;}}
 class Storage {static boolean access=true;static boolean own(Context c,File path){return false;}static boolean allFiles(Context c){return access;}}
 class Spec {
-    static class Part {String id="game",folder,folderGroup="";Object title="game";boolean fixed;List<String> required=new ArrayList<>();Map<String,Object> userFolders=new LinkedHashMap<>();}
+    static Spec latest;Spec(){latest=this;} static Spec get(Context c){return latest;}
+    static class Part {boolean mount;String marker,importSubfolder="",importEdition="";List<Glob> needed=new ArrayList<>();Map<String,List<String>> requiredByEdition=new LinkedHashMap<>();String id="game",folder,folderGroup="",fallbackFolder="";Object title="game";boolean fixed;List<String> required=new ArrayList<>();Map<String,Object> userFolders=new LinkedHashMap<>();}
     static class Distribution {String id;List<Part> parts=new ArrayList<>();}
-    List<Distribution> distributions=new ArrayList<>();String downloadArchivePrefix="";File resolve(Context c,String path){return new File(path);}
+    List<Distribution> distributions=new ArrayList<>();boolean separateTextureCache=true;String downloadArchivePrefix="";File resolve(Context c,String path){return new File(path);}
 }
+class Glob {Glob(String path){}}
+class StoredArchive {static final int SIDECAR=1;}
+class GameAccess {static String boundRoot(Context c,String p){return null;}static String boundEdition(Context c){return null;}static Properties snapshot(Context c){return new Properties();}}
 class Install {
-    static boolean archiveAvailable(Context c,Spec.Distribution d,Spec.Part p,String source){return false;}
+    private static final java.util.Map<String, Resolution> resolutions = new java.util.concurrent.ConcurrentHashMap<>();
+    static boolean archiveAvailable(Context c,String source,File index){return archiveOk;}
+    static boolean archiveOk;static boolean archiveAvailable(Context c,Spec.Distribution d,Spec.Part p,String source){return archiveOk;}
     static List<File> downloadArchives(File folder,String prefix){return Collections.emptyList();}
+    private static final String NO_MEDIA=".nomedia";
 """ + methods + """
 }
 class Texts {
@@ -68,6 +81,132 @@ class TestLauncher extends Context {
 public class SharedFoldersCheck {
     static Spec.Distribution add(Spec spec,String id,String group,String folder){
         Spec.Distribution d=new Spec.Distribution();d.id=id;Spec.Part p=new Spec.Part();p.folderGroup=group;p.folder=folder;d.parts.add(p);spec.distributions.add(d);return d;
+    }
+    static void put(File root,String path)throws Exception {
+        File file=new File(root,path);file.getParentFile().mkdirs();java.nio.file.Files.write(file.toPath(),new byte[]{1});
+    }
+    static void index(File file,String... paths)throws Exception {
+        try(DataOutputStream out=new DataOutputStream(new FileOutputStream(file))){
+            out.writeInt(0x5a4d4931);out.writeInt(Integer.reverseBytes(paths.length));
+            out.writeLong(Long.reverseBytes(100000));out.write(new byte[32]);
+            for(String path:paths){byte[] name=path.getBytes("UTF-8");out.writeLong(0);out.writeLong(Long.reverseBytes(1));
+                out.writeInt(0);out.writeInt(0);out.writeLong(0);out.writeByte(name.length);out.writeByte(0);out.write(name);}
+        }
+    }
+    static void importTarget(Context c,File work)throws Exception {
+        Spec spec=new Spec();File root=new File(work,"Prey_2017");
+        Spec.Part p=new Spec.Part();p.folder=root.getAbsolutePath();p.fallbackFolder=new File(work,"private").getAbsolutePath();
+        p.required.add("base.dat");p.requiredByEdition.put("base",Arrays.asList("base.dat"));
+        p.requiredByEdition.put("whiplash",Arrays.asList("Whiplash/game.dll"));
+        put(root,"Whiplash/game.dll");put(root,"userdata/.storage-v1");put(root,".nomedia");
+        assert Install.defaultImportTarget(c,spec,p).equals(root) : "the launcher's .nomedia, managed userdata and Mooncrash keep the shared folder as the base import target";
+        put(root,"notes.txt");
+        assert Install.defaultImportTarget(c,spec,p).equals(new File(work,"Prey_2017-2")) : "a foreign file still moves the import beside it";
+    }
+    static void combinedSelection(Context c,File work)throws Exception {
+        Spec spec=new Spec();File root=new File(work,"steam/common/Prey");
+        Spec.Distribution d=add(spec,"prey","",root.getAbsolutePath());Spec.Part p=d.parts.get(0);
+        p.required.add("base.dat");p.requiredByEdition.put("base",Arrays.asList("base.dat"));
+        p.requiredByEdition.put("whiplash",Arrays.asList("Whiplash/game.dll"));
+        put(root,"base.dat");put(root,"Whiplash/game.dll");
+        State.put(c,State.CHOICES,Install.editionKey(d,p,"whiplash"),new File(work,"old-mc").getAbsolutePath());
+        Install.choose(c,d,p,root);
+        for(String edition:Arrays.asList("base","whiplash")) {
+            State.put(c,State.CHOICES,"option.edition",edition);
+            assert Install.editionAvailable(c,spec,d,p,edition);
+            assert Install.folder(c,spec,d,p).equals(root) : "one selected Steam folder registers both editions";
+        }
+        assert root.list().length==2 : "registration does not copy or mutate game content";
+        File dlcOnly=new File(work,"dlc-only");put(dlcOnly,"Whiplash/game.dll");
+        State.put(c,State.CHOICES,"option.edition","whiplash");
+        State.put(c,State.CHOICES,Install.key(d,p)+".mount","content://base-kept");
+        Install.choose(c,d,p,dlcOnly);
+        assert State.get(c,State.CHOICES,Install.key(d,p),"").equals(root.getAbsolutePath());
+        assert State.get(c,State.CHOICES,Install.key(d,p)+".mount","").equals("content://base-kept") : "DLC-only selection cannot unmount base";
+        State.put(c,State.CHOICES,Install.key(d,p)+".mount",null);
+        State.put(c,State.CHOICES,"option.edition","base");
+        Install.choose(c,d,p,root);
+        assert State.get(c,State.CHOICES,Install.editionKey(d,p,"whiplash"),"").equals(dlcOnly.getAbsolutePath()) : "base selection keeps valid explicit DLC";
+        State.put(c,State.CHOICES,"option.edition","whiplash");Install.choose(c,d,p,root);
+        assert State.get(c,State.CHOICES,Install.editionKey(d,p,"whiplash"),"").equals(root.getAbsolutePath()) : "selected DLC can be deliberately replaced";
+        System.out.println("PASS shared Steam selection registers both editions without copying");
+    }
+    static void editionFlows(Context c,File work)throws Exception {
+        Spec spec=new Spec();
+        File custom=new File(work,"custom-base"),standard=new File(work,"standard");
+        Spec.Distribution d=add(spec,"game","",standard.getAbsolutePath());Spec.Part p=d.parts.get(0);
+        p.required.add("base.dat");p.requiredByEdition.put("base",new ArrayList<>(p.required));
+        p.requiredByEdition.put("extra",Arrays.asList("Addon/game.dll","Addon/level.pak"));
+        put(custom,"base.dat");put(standard,"Addon/game.dll");put(standard,"Addon/level.pak");
+        Install.choose(c,d,p,custom);
+        assert Install.editionAvailable(c,spec,d,p,"extra");
+        State.put(c,State.CHOICES,"option.edition","extra");
+        assert Install.folder(c,spec,d,p).equals(standard) : "4: availability and Play resolve the same standard installation";
+        java.lang.reflect.Field cacheField=Install.class.getDeclaredField("resolutions");cacheField.setAccessible(true);
+        ((Map<?,?>)cacheField.get(null)).clear();
+        assert Install.folder(c,spec,d,p).equals(standard) : "4: a fresh game process reads the worker's same concrete root";
+        assert Install.editionRoot(c,p,Install.folder(c,spec,d,p)).equals(new File(standard,"Addon"));
+        State.put(c,State.CHOICES,"option.edition","base");
+        assert Install.folder(c,spec,d,p).equals(custom) : "4: custom base choice survives edition selection";
+        File sidecar=new File(work,"mount-sidecar");sidecar.mkdirs();
+        State.put(c,State.CHOICES,Install.key(d,p),sidecar.getAbsolutePath());
+        State.put(c,State.CHOICES,Install.key(d,p)+".mount","content://base-zip");
+        // Make the standard alternate unavailable so import must use durable storage outside the sidecar.
+        new File(standard,"Addon/game.dll").delete();
+        index(Install.archiveIndex(c,d,p),"base.dat");Install.archiveOk=true;
+        assert !Install.editionAvailable(c,spec,d,p,"extra");
+        Spec.Part standalone=Install.editionPart(p,"extra",true);
+        File parent=Install.standaloneParent(c,spec,d,p,standalone);
+        assert !parent.toPath().startsWith(sidecar.toPath()) : "5: extracted edition is outside disposable mount sidecar";
+        assert parent.getAbsoluteFile().equals(standard.getAbsoluteFile()) : "5: extracted edition lands in the part's shared folder, not app-private storage";
+        File destination=Install.standaloneTarget(parent,standalone);
+        put(destination,"game.dll");put(destination,"level.pak");Install.choose(c,d,standalone,destination);
+        assert Install.editionAvailable(c,spec,d,p,"extra");
+        State.put(c,State.CHOICES,"option.edition","extra");
+        assert Install.folder(c,spec,d,p).equals(destination.getParentFile())&&Install.mount(c,d,p).isEmpty();
+        State.put(c,State.CHOICES,"option.edition","base");
+        assert Install.folder(c,spec,d,p).equals(sidecar)&&Install.mount(c,d,p).equals("content://base-zip");
+        assert State.get(c,State.CHOICES,Install.key(d,p)+".mount","").equals("content://base-zip") : "5: standalone import retains mounted base";
+        // Remount changes only the base's source and sidecar, leaving extracted alternate data available.
+        File remount=new File(work,"remounted-sidecar");remount.mkdirs();
+        State.put(c,State.CHOICES,Install.key(d,p),remount.getAbsolutePath());
+        State.put(c,State.CHOICES,Install.key(d,p)+".mount","content://remounted-zip");
+        assert Install.editionAvailable(c,spec,d,p,"extra")&&new File(destination,"game.dll").isFile();
+        // Combined mounted archive: directory creation must never change texture-cache placement.
+        State.update(c,State.CHOICES,v->v.remove(Install.editionKey(d,p,"extra")));
+        index(Install.archiveIndex(c,d,p),"base.dat","Addon/game.dll","Addon/level.pak");
+        assert Install.editionAvailable(c,spec,d,p,"extra");
+        State.put(c,State.CHOICES,"option.edition","extra");
+        File game=Install.editionRoot(c,p,Install.folder(c,spec,d,p));
+        assert !game.exists();File cache=Install.textureCacheRoot(c,spec,d,game);
+        game.mkdirs();assert Install.editionAvailable(c,spec,d,p,"extra");
+        assert cache.equals(Install.textureCacheRoot(c,spec,d,Install.editionRoot(c,p,Install.folder(c,spec,d,p)))) : "11: mount cache survives child creation";
+        assert !cache.toPath().startsWith(remount.toPath());
+        State.put(c,State.CHOICES,"option.edition","base");
+        System.out.println("PASS edition flows: concrete fallback, preserved custom base, independent extracted source, remount and stable mounted cache");
+    }
+    static void mounts(Context c,File work)throws Exception {
+        Spec spec=new Spec();Spec.Distribution d=add(spec,"mounts","",new File(work,"default").getAbsolutePath());Spec.Part p=d.parts.get(0);
+        p.required.add("base.dat");p.requiredByEdition.put("base",Arrays.asList("base.dat"));p.requiredByEdition.put("extra",Arrays.asList("Addon/dlc.dat"));
+        File old=new File(work,"legacy-sidecar");old.mkdirs();File legacy=Install.legacyArchiveIndex(c,d,p);index(legacy,"base.dat","Addon/dlc.dat");
+        State.put(c,State.CHOICES,Install.key(d,p),old.getAbsolutePath());State.put(c,State.CHOICES,Install.key(d,p)+".mount","legacy.zip");Install.archiveOk=true;
+        assert Install.editionAvailable(c,spec,d,p,"base")&&Install.editionAvailable(c,spec,d,p,"extra"):"old single-index install still launches";
+        File custom=new File(work,"folder-choice");put(custom,"base.dat");Install.choose(c,d,p,custom);
+        assert Install.registrationIndex(c,d,p,"extra").equals(legacy):"legacy DLC index frozen before replacing base";
+        File base=new File(work,"new-base"),bi=new File(work,"base.zmi");base.mkdirs();index(bi,"base.dat");
+        Install.registerMount(c,d,p,base,bi,"base.zip");
+        assert Install.folder(c,spec,d,p).equals(base)&&Install.mount(c,d,p).equals("base.zip"):"mount replaces selected folder override";
+        State.put(c,State.CHOICES,"option.edition","extra");
+        assert Install.folder(c,spec,d,p).equals(old)&&Install.mount(c,d,p).equals("legacy.zip");
+        File dlc=new File(work,"new-dlc"),di=new File(work,"dlc.zmi");dlc.mkdirs();index(di,"Addon/dlc.dat");
+        Install.registerMount(c,d,p,dlc,di,"dlc.zip");
+        assert Install.folder(c,spec,d,p).equals(dlc)&&Install.registrationIndex(c,d,p,"extra").equals(di);
+        State.put(c,State.CHOICES,"option.edition","base");
+        assert Install.folder(c,spec,d,p).equals(base)&&Install.registrationIndex(c,d,p,"base").equals(bi);
+        assert legacy.isFile():"migration never overwrites old index";
+        Install.archiveOk=false;try{Install.registerMount(c,d,p,old,legacy,"changed.zip");throw new AssertionError("stale archive accepted");}catch(IOException expected){}
+        assert Install.mount(c,d,p).equals("base.zip");Install.archiveOk=true;
+        System.out.println("PASS legacy single-index migration, independent per-edition source/sidecar/index, selected folder override replaced, stale archive rejected without registration change");
     }
     public static void main(String[] args)throws Exception{
         Context c=new Context(new File(args[0]));Spec spec=new Spec();
@@ -141,6 +280,10 @@ public class SharedFoldersCheck {
         Install.createUserFolders(game,Arrays.asList("Linked/new"));
         assert Work.warnings==warned+9&&!new File(outside,"new").exists();
         assert link.delete()&&outside.isDirectory();
+        combinedSelection(new Context(new File(args[0],"combined-state")),new File(args[0],"combined"));
+        importTarget(new Context(new File(args[0],"import-state")),new File(args[0],"import"));
+        mounts(new Context(new File(args[0],"mount-state")),new File(args[0],"mounts"));
+        editionFlows(new Context(new File(args[0],"editions-state")),new File(args[0],"editions"));
         System.out.println("PASS shared folders: two logical roots, legacy ambiguity, same-path migration, choice from either edition, real persisted reload, no file moves or old setting loss");
         System.out.println("PASS user folders: both roots, case preservation, idempotence, access/mount/ambiguity guards, missing game, occupied file and real link containment");
     }

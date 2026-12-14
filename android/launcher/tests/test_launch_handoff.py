@@ -15,20 +15,21 @@ def method(source, declaration):
 def check(root, folder):
     source = (root / "android/src/port/launcher/LauncherActivity.java").read_text(encoding="utf-8")
     methods = "\n".join(method(source, name) for name in (
-        "private boolean autoLaunch(", "private void play(", "private boolean startEdition(", "private void playRequested(", "private boolean launchWhenReady(",
+        "private boolean resumeGame(", "private boolean autoLaunch(", "private void play(", "private boolean startEdition(", "private void playRequested(", "private boolean launchWhenReady(",
         "@Override protected void onPause(", "@Override protected void onResume(", "@Override protected void onStop(",
         "@Override public void onUserInteraction("))
     gates = "\n".join(re.search(r"^    private boolean " + name + r"\(\).*", source, re.M).group()
                       for name in ("idle", "playReady"))
     program = r'''
 import java.util.*;
+class Install {static String edition="base";static String selectedEdition(Object c){return edition;}}
 class Intent {boolean getBooleanExtra(String key,boolean fallback){return fallback;}}
 class ActivityNotFoundException extends RuntimeException {}
 class Spec {boolean autoLaunch=true,allFilesAccess=true,localNetwork;static class Distribution {String id="game";}static class Option{}}
 class Work {static Object current;static boolean busy(){return current!=null;}static boolean blocksPlay(){return false;}}
 class Ui {boolean wide(){return false;}}
 class Storage {static String LOCAL_NETWORK="lan";static boolean allFiles(Object c){return true;}static void requestAllFiles(Object c,int id){throw new AssertionError();}}
-class Texts {static final int PLAY=1,R_CHECKING=2,GAME_FILES=3,RENDERER=4,OPTIONS=5,TEXTURES=6,SPACE=7,NOT_IN_BUILD=8;static String t(Object c,int id){return "notice";}}
+class Texts {static final int PLAY=1,R_CHECKING=2,GAME_FILES=3,RENDERER=4,OPTIONS=5,TEXTURES=6,SPACE=7,NOT_IN_BUILD=8,EDITION_RUNNING=263,SWITCH_SLOW=271;static String t(Object c,int id){return id==EDITION_RUNNING?"Exit the game":"notice";}}
 class State {
     static final String CHOICES="choices";
     static String get(Object c,String file,String key,String fallback){return fallback;}
@@ -36,7 +37,10 @@ class State {
     static String launch(String id){return id;}
     static Properties read(Object c,String file){Properties p=new Properties();p.setProperty("reached","1");p.setProperty("build","current");return p;}
 }
-class Launch {static String lastExit(Object c,Spec.Distribution d){return null;}
+class Launch {
+    static boolean switchWaiting(Object c){return false;}
+    /* EDITION MISMATCH */
+    static String lastExit(Object c,Spec.Distribution d){return null;}
     static boolean reachedFrame(Object c,Spec.Distribution d,Properties p){return "1".equals(p.getProperty("reached"));}
     static boolean running,fail;
     static boolean running(Object c,Spec.Distribution d){return running;}
@@ -66,6 +70,9 @@ class Activity {
     boolean isDestroyed(){return false;}
 }
 public class HandoffCheck extends Activity {
+    boolean foreground=true;boolean launchForeground(){return foreground;}
+    boolean pendingEditionSwitch(){return false;} void resumeEditionSwitch(){} void pauseEditionSwitch(){}
+    boolean awaitEditionExit(){return false;}
     static final String EXTRA_SHOW="show";static final int ASK_PERMISSION=1,PROBE_POLL_MS=100;
     boolean initializing,scanningFiles,autoLaunchPending,playRequestedPending,finishAfterLaunch,touching,visible=true,gameReady=true,gpuNeeded;
     final Set<Integer> refreshPending=new LinkedHashSet<>();
@@ -77,6 +84,7 @@ public class HandoffCheck extends Activity {
     Spec.Distribution texturePlay;
     String effectiveRenderer(Spec.Distribution d){return "gles";}
     String rendererProblem(Spec.Distribution d,String id){return null;}
+    void error(String text){assert text.contains("Exit the game");events.add("exit-first");}
     void note(int section,String text,boolean error){}void refresh(int... sections){}
     boolean unasked(String permission,String key){return false;}void explainLan(Spec.Distribution d){throw new AssertionError();}
     Spec.Option offerDue(Spec.Distribution d){return null;}void offerOption(Spec.Distribution d,Spec.Option o){throw new AssertionError();}
@@ -96,6 +104,11 @@ public class HandoffCheck extends Activity {
         assert c.events.equals(Arrays.asList("start","super.pause","super.stop","finish"));
     }
     public static void main(String[] args){
+        HandoffCheck hiddenProbe=new HandoffCheck();hiddenProbe.foreground=false;hiddenProbe.play(hiddenProbe.selected);
+        assert hiddenProbe.playRequestedPending&&hiddenProbe.events.isEmpty();
+        assert !hiddenProbe.launchWhenReady()&&hiddenProbe.playRequestedPending&&hiddenProbe.events.isEmpty();
+        assert !hiddenProbe.startEdition(hiddenProbe.selected)&&hiddenProbe.playRequestedPending;
+        hiddenProbe.foreground=true;assert hiddenProbe.launchWhenReady();heldUntilHidden(hiddenProbe);
         HandoffCheck auto=new HandoffCheck();assert auto.autoLaunch();heldUntilHidden(auto);
         HandoffCheck early=new HandoffCheck();early.initializing=true;
         Spec.Distribution chosen=new Spec.Distribution();early.play(chosen);
@@ -128,7 +141,14 @@ public class HandoffCheck extends Activity {
         Launch.fail=false;Launch.running=true;
         HandoffCheck running=new HandoffCheck();assert running.autoLaunch();
         assert running.finished&&!running.finishAfterLaunch&&running.events.equals(Arrays.asList("resume","finish"));
-        Launch.running=false;
+        Install.edition="whiplash";
+        HandoffCheck mismatch=new HandoffCheck();mismatch.play(mismatch.selected);
+        assert !mismatch.finished&&mismatch.events.equals(Arrays.asList("exit-first"));
+        HandoffCheck requestedOther=new HandoffCheck();requestedOther.playRequested();
+        assert !requestedOther.finished&&requestedOther.events.equals(Arrays.asList("exit-first"));
+        HandoffCheck autoOther=new HandoffCheck();assert autoOther.autoLaunch();
+        assert !autoOther.finished&&autoOther.events.equals(Arrays.asList("exit-first"));
+        Install.edition="base";Launch.running=false;
         HandoffCheck returned=new HandoffCheck();returned.play(returned.selected);returned.onPause();returned.onResume();
         assert !returned.finishAfterLaunch&&returned.idle()&&returned.visible&&!returned.finished;
         returned.onStop();assert !returned.finished : "an uncovered source remains usable if a translucent game returns without stopping it";
@@ -136,6 +156,8 @@ public class HandoffCheck extends Activity {
     }
 }
 '''
+    launch = (root / "android/src/port/launcher/Launch.java").read_text(encoding="utf-8")
+    program = program.replace("/* EDITION MISMATCH */", method(launch, "static boolean editionMismatch("))
     with tempfile.TemporaryDirectory(prefix="launcher-handoff-", dir=folder) as temporary:
         work = Path(temporary)
         path = work / "HandoffCheck.java"

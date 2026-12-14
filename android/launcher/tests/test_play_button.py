@@ -141,7 +141,8 @@ def run(folder, body):
 
 def check(root, folder):
     source = (root / "android/src/port/launcher/Ui.java").read_text(encoding="utf-8")
-    drawing = source[source.index("@Override protected void onDraw(Canvas canvas)"):source.index("            super.onDraw(canvas);")]
+    action = source[source.index("private final class ActionButton"):]
+    drawing = action[action.index("@Override protected void onDraw(Canvas canvas)"):action.index("            super.onDraw(canvas);")]
     assert "nextFloat" not in drawing and "ThreadLocalRandom" not in drawing and "new " not in drawing
     signatures = ["private static int colour(", "static int parse(", "static float waterLevel(",
                   "TextView button(String value, int kind, Runnable action)",
@@ -281,6 +282,22 @@ public class ButtonEffectCheck {
     }
 }
 '''
+    prey_spec = root.parent / "port.json"
+    if prey_spec.is_file():
+        data = json.loads(prey_spec.read_text(encoding="utf-8"))
+        styles = data.get("editionStyles", {})
+        if "whiplash" in styles:
+            base, moon = styles["base"]["theme"], styles["whiplash"]["theme"]
+            assert base["accent"] != moon["accent"] and base["background"] != moon["background"]
+            assert styles["base"]["title"] != styles["whiplash"]["title"]
+            assert set(styles["whiplash"]["subtitle"]) == {"en", "ru", "de", "pl", "fr", "it", "es", "cs"}
+            assert moon["playParticleStyle"] == "embers"
+            colours = "new JSONObject()" + "".join('.putColour(' + json.dumps(k) + ',' + json.dumps(v) + ')' for k,v in moon.items() if isinstance(v,str) and v.startswith("#"))
+            exercise = 'JSONObject moonTheme=' + colours + ';moonTheme.put("playParticleStyle","embers");'
+            exercise += 'TextView moonButton=ui.button("Mooncrash",Ui.PRIMARY,moonTheme,()->{});ui.attention(moonButton,true);'
+            exercise += 'assert ((RippleDrawable)moonButton.background).content.fill==0xff' + moon["primaryFill"][1:] + ';'
+            exercise += 'motion(moonButton,0xff' + moon["playGlow"][1:] + ',0xff' + moon["playParticles"][1:] + ',6);'
+            body = body.replace('independentStarts(ui);', exercise + 'independentStarts(ui);')
     run(folder / "play-button", body)
     module = importlib.util.spec_from_file_location("play_button_launcher", root / "tools/launcher.py")
     launcher = importlib.util.module_from_spec(module)

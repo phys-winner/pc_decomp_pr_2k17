@@ -16,6 +16,28 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static zm_mount *mount;
 static int archive_fd;
 static char canonical_root[PATH_MAX];
+static char mount_prefix[PATH_MAX];
+static int normalize_path(const char *path, char out[PATH_MAX]) {
+    char prefix[PATH_MAX], tail[PATH_MAX] = "";
+    if (!path || snprintf(prefix, sizeof prefix, "%s", path) >= PATH_MAX) return 0;
+    while (!realpath(prefix, out)) {
+        char *slash = strrchr(prefix, '/');
+        if (!slash) return 0;
+        char next[PATH_MAX];
+        if (snprintf(next, sizeof next, "/%s%s", slash + 1, tail) >= PATH_MAX) return 0;
+        strcpy(tail, next);
+        if (slash == prefix) { prefix[1] = 0; if (!realpath(prefix, out)) return 0; break; }
+        *slash = 0;
+    }
+    if (strlen(out) + strlen(tail) >= PATH_MAX) return 0;
+    strcat(out, tail);
+    return 1;
+}
+static const char *mount_path(const char *relative, char buffer[PATH_MAX]) {
+    if (!mount_prefix[0]) return relative;
+    if (snprintf(buffer,PATH_MAX,"%s%s%s",mount_prefix,*relative ? "/" : "",relative)>=PATH_MAX) return "";
+    return buffer;
+}
 
 static int count_sidecars(const zm_entry *entry, void *count) {
     if (entry->flags & ZM_SIDECAR) ++*(size_t *)count;
@@ -36,9 +58,19 @@ static void initialize(void) {
     }
 }
 
+void fp_data_set_subroot(const char *relative) {
+    pthread_once(&once,initialize);
+    if (mount_prefix[0] || !relative || strcasecmp(relative,"Whiplash")) abort();
+    snprintf(mount_prefix,sizeof mount_prefix,"%s",relative);
+    if (mount && canonical_root[0]) {
+        size_t n=strlen(canonical_root);
+        if (snprintf(canonical_root+n,sizeof(canonical_root)-n,"/%s",relative)>=(int)(sizeof(canonical_root)-n)) abort();
+    }
+}
 int fp_data_root_matches(const char *path) {
     pthread_once(&once, initialize);
-    return mount && path && !strcmp(path, canonical_root);
+    char normalized[PATH_MAX];
+    return mount && normalize_path(path, normalized) && !strcmp(normalized, canonical_root);
 }
 
 static void entry_stat(const zm_entry *e, int directory, struct stat *st) {
@@ -55,13 +87,17 @@ static void entry_stat(const zm_entry *e, int directory, struct stat *st) {
 
 int fp_data_open(const char *relative, fp_data_file *file) {
     pthread_once(&once, initialize);
-    const zm_entry *e = zm_find(mount, relative);
+    char key[PATH_MAX];
+    const zm_entry *e = zm_find(mount, mount_path(relative,key));
     if (!e || (e->flags & ZM_SIDECAR)) { errno = ENOENT; return 0; }
     file->fd = fcntl(archive_fd, F_DUPFD_CLOEXEC, 0);
     if (file->fd < 0) return 0;
     file->size = e->size;
     file->offset = e->offset;
     entry_stat(e, 0, &file->stat);
+    char resolved[PATH_MAX];
+    if (snprintf(resolved,sizeof resolved,"%s/%s",canonical_root,relative)<(int)sizeof resolved)
+        prey_file_trace(resolved,file->size,0);
     return 1;
 }
 
@@ -84,6 +120,7 @@ static int directory_stat(const zm_entry *entry, void *st) { entry_stat(entry, 1
 
 int fp_data_stat(const char *relative, struct stat *st) {
     pthread_once(&once, initialize);
+    char key[PATH_MAX]; relative=mount_path(relative,key);
     const zm_entry *entry = zm_find(mount, relative);
     if (!entry) return zm_list(mount, relative, directory_stat, st);
     if (entry->flags & ZM_SIDECAR) return 0;
@@ -121,6 +158,7 @@ static int visit(const zm_entry *e, void *opaque) {
 
 int fp_data_next(const char *folder, size_t *cursor, char *name, size_t capacity, struct stat *st) {
     pthread_once(&once, initialize);
+    char key[PATH_MAX]; folder=mount_path(folder,key);
     listing l = {strlen(folder) + (*folder != 0), *cursor, 0, capacity, name, st, 0};
     zm_list(mount, folder, visit, &l);
     *cursor = l.seen;
@@ -163,9 +201,14 @@ FILE *fp_data_stream(const fp_data_file *file) {
 
 FILE *fp_data_fopen(const char *path, const char *mode) {
     FILE *physical = fopen(path, mode);
-    if (physical || errno != ENOENT || strcmp(mode, "rb")) return physical;
-    const char *base = getenv("PORT_PART_GAME");
-    size_t n = base ? strlen(base) : 0;
+    if (physical) { prey_file_trace_fd(fileno(physical),strpbrk(mode,"wa+")!=NULL); return physical; }
+    if (errno != ENOENT || strcmp(mode, "rb")) return NULL;
+    pthread_once(&once,initialize);
+    char normalized[PATH_MAX];
+    if (!normalize_path(path, normalized)) return NULL;
+    path = normalized;
+    const char *base = canonical_root;
+    size_t n = strlen(base);
     if (!n || strncmp(path, base, n) || path[n] != '/') return NULL;
     fp_data_file file;
     if (!fp_data_open(path + n + 1, &file)) return NULL;

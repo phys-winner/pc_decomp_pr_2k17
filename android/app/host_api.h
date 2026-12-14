@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 typedef struct ANativeWindow ANativeWindow;
-enum { FP_ANDROID_WINDOW=1,FP_ANDROID_FOCUS=2,FP_ANDROID_MOTION=3,FP_ANDROID_KEY=4,FP_ANDROID_DESTROY=5,FP_ANDROID_TEXT=6,FP_ANDROID_RELATIVE=7,FP_ANDROID_CANCEL_INPUT=8 };
+enum { FP_ANDROID_WINDOW=1,FP_ANDROID_FOCUS=2,FP_ANDROID_MOTION=3,FP_ANDROID_KEY=4,FP_ANDROID_DESTROY=5,FP_ANDROID_TEXT=6,FP_ANDROID_RELATIVE=7,FP_ANDROID_CANCEL_INPUT=8,FP_ANDROID_PAD_RESTORE=9 };
 typedef struct {
     /* repeat is the cumulative key repeat, or a synthetic pointer acknowledgement ticket. */
     uint32_t type,action,source,keycode,scancode,meta,buttons,repeat;

@@ -361,6 +361,8 @@ class Builder {
 }
 class Ui {final List<Builder> shown=new ArrayList<>();Builder dialog(){return new Builder();}Object show(Builder b){shown.add(b);return b;}}
 public class FailureOfferCheck {
+    boolean launchForeground(){return true;}
+    boolean awaitEditionExit(){return false;}
     boolean initializing,scanningFiles,autoLaunchPending=true,playRequestedPending,finishAfterLaunch,hyperosPending,rendererFailureShowing,focus=true;
     Object gpu=new Object(),hooks;String busy;Spec spec=new Spec();Spec.Distribution selected=new Spec.Distribution();Ui ui=new Ui();
     int autoCalls,requestedCalls;final List<String> played=new ArrayList<>();final List<Integer> refreshed=new ArrayList<>();

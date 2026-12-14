@@ -3,6 +3,7 @@ the RSA public key comes from the player's PreyDll.dll, the key table and CDR IV
 "signed" blocks (decrypted with the public key, CryEngine's custom_rsa_decrypt_key_ex), the CDR and
 each file are Twofish-CTR (libtomcrypt little-endian counter), files are raw DEFLATE after it."""
 import hashlib
+import json
 import struct
 import zlib
 from pathlib import Path
@@ -12,15 +13,40 @@ from prey_twofish import Twofish128, ctr_xor
 RSA_DER = b'\x30\x81\x89\x02\x81\x81\x00'
 
 
+class PakKey(tuple):
+    """The legacy public key plus hash-pinned edition-specific alternatives."""
+    def __new__(cls, primary, alternatives=()):
+        value = super().__new__(cls, primary)
+        value.alternatives = tuple(alternatives)
+        return value
+
+
 def rsa_key(dll: Path):
     data = dll.read_bytes()
+    # Whiplash also contains this short prefix in executable instructions.
+    # Require the complete DER INTEGER exponent rather than a prefix hit.
+    candidates = []
     off = data.find(RSA_DER)
-    assert off >= 0 and data.find(RSA_DER, off + 1) < 0
+    while off >= 0:
+        if data[off + 135:off + 140] == b'\x02\x03\x01\x00\x01':
+            candidates.append(off)
+        off = data.find(RSA_DER, off + 1)
+    assert len(candidates) == 1, 'expected one complete RSA public key'
+    off = candidates[0]
     n = int.from_bytes(data[off + 7:off + 7 + 128], 'big')
     e_field = data[off + 7 + 128:off + 7 + 128 + 5]
     assert e_field[:2] == b'\x02\x03'
     e = int.from_bytes(e_field[2:5], 'big')
-    return n, e
+    alternatives = []
+    recipes = Path(__file__).resolve().parents[1] / 'config/prey_pak_key_recipes.json'
+    digest = hashlib.sha256(data).hexdigest()
+    for recipe in json.loads(recipes.read_text(encoding='utf-8')):
+        if recipe['dll_sha256'] != digest:
+            continue
+        der = b''.join(data[off:off+length] for off,length in recipe['fragments'])
+        assert len(der) == 140 and der[:7] == RSA_DER and der[135:] == bytes.fromhex('0203010001')
+        alternatives.append((int.from_bytes(der[7:135], 'big'), 65537))
+    return PakKey((n, e), alternatives)
 
 
 def _mgf1(seed, length, h):
@@ -85,8 +111,19 @@ class Pak:
         p += signed_size
         enc_size, = struct.unpack_from('<I', comment, p)
         enc_hdr = comment[p + 4:p + enc_size]
-        self.cdr_iv = rsa_open(enc_hdr[0:128], key)
-        self.keys = [rsa_open(enc_hdr[128 + 128 * i:256 + 128 * i], key) for i in range(16)]
+        for index,candidate in enumerate((key, *getattr(key, 'alternatives', ()))):
+            try:
+                iv = rsa_open(enc_hdr[0:128], candidate)
+                keys = [rsa_open(enc_hdr[128 + 128 * i:256 + 128 * i], candidate) for i in range(16)]
+                if len(iv) != 16 or any(len(k) != 16 for k in keys):
+                    continue
+                self.cdr_iv, self.keys, self.rsa_key_index = iv, keys, index
+                break
+            except ValueError:
+                continue
+        else:
+            self.f.close()
+            raise ValueError('PAK RSA key candidates did not decode all 17 key blocks')
         assert len(self.cdr_iv) == 16 and all(len(k) == 16 for k in self.keys)
         self.ciphers = [Twofish128(k) for k in self.keys]
         self.f.seek(cd_off)

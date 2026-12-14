@@ -1,3 +1,4 @@
+#include "prey_edition.h"
 /* Native Wwise output sink on AAudio.
  *
  * Wwise (CryAudioImplWwise, linked into PreyDll) mixes everything itself and
@@ -30,11 +31,15 @@
 #define _GNU_SOURCE
 #include "prey_platform.h"
 #include "prey_aasink_buffer.h"
+#include "prey_audio_retry.h"
+#include "prey_aasink_entry.h"
+#include <jni.h>
 #include "win64.h"
 #include "win64_kernel.h"
 
 #include <aaudio/AAudio.h>
 #include <errno.h>
+#include <dirent.h>
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
@@ -51,12 +56,12 @@
 
 #define AAS_BASE  UINT64_C(0xE5EEA000)
 #define AAS_SLOTS 32u
-#define AK_SINK_BASE_VT   UINT64_C(0x181ECAA80)
-#define AK_FRAMES         UINT64_C(0x182293AC4) /* uint16 uNumSamplesPerFrame */
-#define AK_RATE           UINT64_C(0x182293AB8) /* uint32 output sample rate */
-#define AK_REFILLS        UINT64_C(0x182C36A54) /* uint16 uNumRefillsInVoice */
-#define AK_PROCESS_EVENT  UINT64_C(0x182C36AE0) /* HANDLE of the audio thread */
-#define AK_LAST_API       UINT64_C(0x182293D24) /* factory's remembered AkAudioAPI */
+#define AK_SINK_BASE_VT   (prey_edition()->addresses.audio_sink_vtable)
+#define AK_FRAMES         (prey_edition()->addresses.audio_frames) /* uint16 uNumSamplesPerFrame */
+#define AK_RATE           (prey_edition()->addresses.audio_rate) /* uint32 output sample rate */
+#define AK_REFILLS        (prey_edition()->addresses.audio_refills) /* uint16 uNumRefillsInVoice */
+#define AK_PROCESS_EVENT  (prey_edition()->addresses.audio_process_event) /* HANDLE of the audio thread */
+#define AK_LAST_API       (prey_edition()->addresses.audio_last_api) /* factory's remembered AkAudioAPI */
 #define AK_DATA_NEEDED    43u                   /* AKRESULT AK_DataNeeded */
 #define AK_STEREO_CONFIG  0x3102u               /* 2 channels, standard, FL|FR */
 #define AAS_CHANNELS      2u
@@ -87,14 +92,23 @@ typedef struct aas_sink {
     float *ring;
     uint32_t cap, fpb, rate, refills;
     _Atomic uint32_t target;
+    uint32_t steady_target;
+    int entry_enabled;
+    aas_entry_state entry;
+    uint64_t entry_generation;
+    aas_gap_fade fade; /* callback only */
+    _Atomic int mixer_tid;
+    cpu_set_t mixer_normal;
+    int mixer_saved, mixer_placed;
     int lowlat, buffer_high, seen_xruns, burst, capacity;
     uint64_t event;
     AAudioStream *stream;
-    int started;
+    _Atomic int started;
     _Atomic int starved, primed, disconnected, wake_pending, quit, paused, dead;
     _Atomic uint64_t underrun_frames, played_frames, callbacks, overflow_frames;
     _Atomic uint32_t peak_bits;
-    uint64_t passes, silences, wakes, reopens;
+    _Atomic uint64_t passes, silences;
+    uint64_t wakes, reopens;
     sem_t wake;
     pthread_t waker;
     int waker_running;
@@ -104,6 +118,13 @@ typedef struct aas_sink {
 } aas_sink;
 
 static _Atomic int aas_tee_claimed;
+static _Atomic unsigned aas_route_generation;
+static _Atomic int aas_load_tid, aas_world_tid;
+
+JNIEXPORT void JNICALL Java_com_prey_staticrecomp_AudioRoutes_changed(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    atomic_fetch_add_explicit(&aas_route_generation, 1, memory_order_relaxed);
+}
 
 static unsigned prop_uint(const char *name, unsigned fallback, unsigned limit) {
     char value[PROP_VALUE_MAX] = {0};
@@ -113,29 +134,90 @@ static unsigned prop_uint(const char *name, unsigned fallback, unsigned limit) {
     return end == value ? fallback : n > limit ? limit : (unsigned)n;
 }
 
-/* Keep the process cpuset restrictions and include both big and prime cores. */
-static void configure_mixer_affinity(void) {
-    if (!prop_uint("debug.prey.ak_prio", 0, 1)) return;
-    cpu_set_t allowed, big;
-    if (sched_getaffinity(0, sizeof allowed, &allowed)) return;
-    int capacity[CPU_SETSIZE] = {0}, best = 0;
-    for (int i = 0; i < CPU_SETSIZE; ++i) {
-        if (!CPU_ISSET(i, &allowed)) continue;
+/* /proc stat's processor field samples where a role last ran. Keep this work
+ * on the waker, never on Wwise or the realtime callback. */
+static uint64_t mixer_busy_cpus(void) {
+    uint64_t busy = 0;
+    DIR *dir = opendir("/proc/self/task");
+    if (!dir) return 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir))) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+        char path[128], line[1024];
+        snprintf(path, sizeof path, "/proc/self/task/%s/stat", ent->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        char *ok = fgets(line, sizeof line, f); fclose(f);
+        if (!ok) continue;
+        char *name = strchr(line, '('), *end = strrchr(line, ')');
+        if (!name || !end) continue;
+        *end = 0;
+        int tid = atoi(ent->d_name);
+        if (tid != atomic_load(&aas_load_tid) && tid != atomic_load(&aas_world_tid) &&
+            strcmp(name+1, "Main") && strcmp(name+1, "RenderThread") &&
+            strncmp(name+1, "RenderLoading", 13)) continue;
+        char *p = end + 2; /* field 3 is the single-letter state */
+        if (!*p) continue;
+        p += 2;
+        long cpu = -1;
+        for (int field = 4; field <= 39; ++field) {
+            char *next;
+            cpu = strtol(p, &next, 10);
+            if (next == p) { cpu = -1; break; }
+            p = next;
+        }
+        if (cpu >= 0 && cpu < 64) busy |= UINT64_C(1) << cpu;
+    }
+    closedir(dir);
+    return busy;
+}
+
+/* Preserve the mixer's inherited policy, including launcher cpuset limits.
+ * Explicit ak_prio=0 or affinity=0 disables automatic entry placement;
+ * ak_prio=1 retains the existing always-fast override. */
+static void configure_mixer_affinity(aas_sink *k, int entry) {
+    int tid = atomic_load(&k->mixer_tid);
+    if (!tid) return;
+    unsigned option = prop_uint("debug.prey.ak_prio", 2, 2);
+    int boosted = option == 1 || (option == 2 && entry && prop_uint("debug.prey.affinity", 3, 3));
+    if (!k->mixer_saved) {
+        if (sched_getaffinity(tid, sizeof k->mixer_normal, &k->mixer_normal)) return;
+        k->mixer_saved = 1;
+    }
+    if (!boosted) {
+        if (k->mixer_placed && !sched_setaffinity(tid, sizeof k->mixer_normal, &k->mixer_normal))
+            k->mixer_placed = 0;
+        return;
+    }
+    int capacity[64] = {0}, best = 0;
+    uint64_t allowed = 0;
+    cpu_set_t big;
+    for (int i = 0; i < 64; ++i) {
+        if (!CPU_ISSET(i, &k->mixer_normal)) continue;
+        allowed |= UINT64_C(1) << i;
         char path[96];
         snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
         FILE *f = fopen(path, "r");
-        if (!f) return;
-        int ok = fscanf(f, "%d", &capacity[i]);
-        fclose(f);
-        if (ok != 1 || capacity[i] <= 0) return;
+        int ok = f ? fscanf(f, "%d", &capacity[i]) : 0;
+        if (f) fclose(f);
+        if (ok != 1 || capacity[i] <= 0) {
+            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+            f = fopen(path, "r");
+            ok = f ? fscanf(f, "%d", &capacity[i]) : 0;
+            if (f) fclose(f);
+            if (ok != 1 || capacity[i] <= 0) return;
+        }
         if (capacity[i] > best) best = capacity[i];
     }
     CPU_ZERO(&big);
-    for (int i = 0; i < CPU_SETSIZE; ++i)
-        if (capacity[i] && capacity[i] * 4 >= best * 3) CPU_SET(i, &big);
+    uint64_t fast = aas_entry_cpus(capacity, 64, allowed, entry ? mixer_busy_cpus() : 0);
+    for (int i = 0; i < 64; ++i)
+        if (entry ? (fast & (UINT64_C(1) << i)) : (capacity[i] && capacity[i] * 4 >= best * 3)) CPU_SET(i, &big);
     if (CPU_COUNT(&big)) {
-        int rc = sched_setaffinity(0, sizeof big, &big);
-        fprintf(stderr, "PREY_AK_AFFINITY tid=%d cores=%d result=%d\n", gettid(), CPU_COUNT(&big), rc);
+        int rc = sched_setaffinity(tid, sizeof big, &big);
+        if (!k->mixer_placed || rc)
+            fprintf(stderr, "PREY_AK_AFFINITY tid=%d cores=%d result=%d entry=%d\n", tid, CPU_COUNT(&big), rc, entry);
+        if (!rc) k->mixer_placed = 1;
     }
 }
 
@@ -154,8 +236,97 @@ static uint64_t aas_vt[AAS_SLOTS];
 static pthread_once_t aas_vt_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t aas_mu = PTHREAD_MUTEX_INITIALIZER;
 static aas_sink *aas_active;
-static int aas_app_paused;
+static _Atomic int aas_app_paused;
 static uint8_t aas_seen[AAS_SLOTS];
+static uint64_t aas_load_started, aas_world_shown;
+static int aas_load_active;
+static int aas_load_confirmed;
+static uint64_t aas_load_generation;
+static void request_wake(aas_sink *k);
+
+static uint64_t aas_now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* Shared PREY_PT signal, before memory sampling or the actual load. */
+void prey_aasink_load_event(const char *kind, const char *detail) {
+    int start = !strcmp(kind, "load_start") ||
+        (!strcmp(kind, "MainMenuSelect") && (!strcasecmp(detail, "Continue") ||
+         !strcasecmp(detail, "LoadGame") || !strcasecmp(detail, "Load Game") ||
+         !strcasecmp(detail, "Load") || !strcasecmp(detail, "New") ||
+         !strcasecmp(detail, "NewGame") || !strcasecmp(detail, "New Game")));
+    int end = !strcmp(kind, "load_end");
+    int cancel = !strcmp(kind, "shell_return");
+    if (!start && !end && !cancel) return;
+    uint64_t now = aas_now_ms();
+    pthread_mutex_lock(&aas_mu);
+    if (start) {
+        aas_load_started = now; aas_world_shown = 0; aas_load_active = 1;
+        aas_load_confirmed = !strcmp(kind, "load_start");
+        ++aas_load_generation;
+        atomic_store(&aas_load_tid, gettid());
+    }
+    else if (end && aas_load_active && !aas_world_shown) aas_world_shown = now;
+    if (cancel) aas_load_active = 0;
+    if (end && !strcmp(detail, "world_draws")) atomic_store(&aas_world_tid, gettid());
+    aas_sink *k = aas_active;
+    if (k && !atomic_load(&k->dead)) {
+        if (start) {
+            aas_entry_begin(&k->entry, now, atomic_load(&k->underrun_frames));
+            k->entry_generation = aas_load_generation;
+            if (k->entry_enabled && atomic_load(&k->target) < 6*k->fpb)
+                atomic_store(&k->target, 6*k->fpb);
+        }
+        if (cancel) {
+            memset(&k->entry, 0, sizeof k->entry);
+            atomic_store(&k->target, k->steady_target);
+        }
+        request_wake(k);
+    }
+    pthread_mutex_unlock(&aas_mu);
+}
+
+/* Waker only, with the phase state protected against concurrent UI signals. */
+static void aas_entry_update(aas_sink *k, const struct timespec *time, int ending) {
+    extern int prey_pt_in_gameplay(void);
+    uint64_t now = (uint64_t)time->tv_sec * 1000 + time->tv_nsec / 1000000;
+    pthread_mutex_lock(&aas_mu);
+    uint64_t deficits = atomic_load(&k->underrun_frames);
+    uint32_t target = atomic_load(&k->target);
+    int owns_phase = aas_active == k && k->entry_generation == aas_load_generation;
+    if (aas_world_shown && prey_pt_in_gameplay()) aas_entry_world(&k->entry, now);
+    int expired = owns_phase && aas_entry_expired(&k->entry, now, aas_load_confirmed, aas_world_shown);
+    if (expired) target = k->steady_target;
+    target = aas_entry_tick(&k->entry, now, deficits, target, k->steady_target, k->fpb);
+    if (k->entry.active) {
+        atomic_store(&k->target, target);
+        if (ending || expired || (k->entry.decay_ms && target == k->steady_target)) {
+            fprintf(stderr, "PREY_AASINK_ENTRY deficit_frames=%llu target=%u final_target=%u decay_ms=%llu total_ms=%llu complete=%d\n",
+                (unsigned long long)(deficits - k->entry.baseline),
+                k->entry_enabled ? 6*k->fpb : k->steady_target, target,
+                (unsigned long long)(k->entry.decay_ms ? now-k->entry.decay_ms : 0),
+                (unsigned long long)(now-k->entry.start_ms), !ending);
+            k->entry.active = 0;
+            k->entry.last_deficit_ms = 0;
+            if (owns_phase) aas_load_active = 0;
+        }
+    }
+    /* A deficit extends fast placement for a clean interval after the hold. */
+    int placement = (k->entry.active && (!k->entry.world || now-k->entry.world_ms < 20000)) ||
+                    (k->entry.last_deficit_ms && now-k->entry.last_deficit_ms < 5000);
+    pthread_mutex_unlock(&aas_mu);
+    if (ending) {
+        /* Term must undo even the explicit always-fast override. */
+        if (k->mixer_saved && k->mixer_placed) {
+            int rc;
+            do { rc = sched_setaffinity(atomic_load(&k->mixer_tid), sizeof k->mixer_normal,
+                                       &k->mixer_normal); } while (rc && errno == EINTR);
+            if (!rc) k->mixer_placed = 0;
+        }
+    } else configure_mixer_affinity(k, placement);
+}
 
 static void build_vtable(void) {
     for (unsigned i = 0; i < AAS_SLOTS; ++i) aas_vt[i] = AAS_BASE + (uint64_t)i * 8;
@@ -244,6 +415,7 @@ static uint32_t ring_read(aas_sink *k, float *out, uint32_t frames) {
         memcpy(out, k->ring + (size_t)at * AAS_CHANNELS, (size_t)first * frame_bytes);
         memcpy(out + (size_t)first * AAS_CHANNELS, k->ring, (size_t)(n - first) * frame_bytes);
         if (n < frames) memset(out + (size_t)n * AAS_CHANNELS, 0, (size_t)(frames - n) * frame_bytes);
+        aas_gap_apply(&k->fade, out, n, frames, k->rate);
     }
     atomic_store_explicit(&k->rpos, r + n, memory_order_release);
     return n;
@@ -260,7 +432,7 @@ static aaudio_data_callback_result_t aas_data(AAudioStream *stream, void *user, 
     (void)stream;
     if (frames <= 0) return AAUDIO_CALLBACK_RESULT_CONTINUE;
     /* While paused the waker owns the read side (virtual clock); stay silent. */
-    if (atomic_load_explicit(&k->paused, memory_order_acquire)) {
+    if (atomic_load_explicit(&k->paused, memory_order_acquire) || atomic_load(&aas_app_paused)) {
         memset(audio, 0, (size_t)frames * AAS_CHANNELS * sizeof(float));
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
@@ -284,7 +456,7 @@ static void aas_error(AAudioStream *stream, void *user, aaudio_result_t error) {
     request_wake(k);
 }
 
-/* Open and service run under aas_mu, outside the realtime callback. */
+/* Stream lifecycle and all HAL calls belong exclusively to the waker. */
 static int tune_buffer(aas_sink *k, int opening, int xruns) {
     int before = AAudioStream_getBufferSizeInFrames(k->stream);
     int want = aas_buffer_request(opening ? k->buffer_high : before, k->burst, k->capacity, opening);
@@ -330,7 +502,6 @@ static aaudio_result_t open_stream(aas_sink *k) {
         k->seen_xruns = AAudioStream_getXRunCount(stream);
         tune_buffer(k, 1, k->seen_xruns);
     }
-    atomic_store(&k->disconnected, 0);
     fprintf(stderr, "PREY_AASINK_STREAM rate=%d channels=%d burst=%d buffer=%d capacity=%d perf=%d sharing=%d\n",
             (int)AAudioStream_getSampleRate(stream), (int)AAudioStream_getChannelCount(stream),
             (int)AAudioStream_getFramesPerBurst(stream), (int)AAudioStream_getBufferSizeInFrames(stream),
@@ -339,23 +510,25 @@ static aaudio_result_t open_stream(aas_sink *k) {
     return AAUDIO_OK;
 }
 
-/* Caller holds aas_mu. */
+/* Waker only. Close waits for the callback before virtual-clock ring reads. */
 static void close_stream(aas_sink *k) {
     if (!k->stream) return;
     AAudioStream_requestStop(k->stream);
     AAudioStream_close(k->stream);   /* waits for a running callback */
     k->stream = NULL;
+    memset(&k->fade, 0, sizeof k->fade);
 }
 
-/* Caller holds aas_mu. Playing while the app is paused would be audible in the background. */
-static void apply_run_state(aas_sink *k) {
-    if (!k->stream) return;
-    int run = k->started && !aas_app_paused;
-    if (!run) atomic_store(&k->paused, 1);
-    aaudio_result_t rc = run ? AAudioStream_requestStart(k->stream) : AAudioStream_requestPause(k->stream);
-    if (run && rc == AAUDIO_OK) atomic_store(&k->paused, 0);
-    if (rc != AAUDIO_OK)
-        fprintf(stderr, "PREY_AASINK_%s %s\n", run ? "START" : "PAUSE", AAudio_convertResultToText(rc));
+static aaudio_result_t start_stream(aas_sink *k) {
+    aaudio_result_t rc = AAudioStream_requestStart(k->stream);
+    if (rc == AAUDIO_OK) atomic_store(&k->paused, 0);
+    else {
+        atomic_store(&k->paused, 1);
+        atomic_store(&k->disconnected, 1);
+        fprintf(stderr, "PREY_AASINK_START %s\n", AAudio_convertResultToText(rc));
+        close_stream(k);
+    }
+    return rc;
 }
 
 /* ---- waker thread ---- */
@@ -393,18 +566,23 @@ static void log_stats(aas_sink *k, const char *why) {
     fprintf(stderr, "PREY_AASINK_STATS %s played=%llu callbacks=%llu passes=%llu silences=%llu wakes=%llu "
             "underrun=%llu overflow=%llu xruns=%d fill=%u peak=%g reopens=%llu paused=%d\n", why,
             (unsigned long long)atomic_load(&k->played_frames), (unsigned long long)atomic_load(&k->callbacks),
-            (unsigned long long)k->passes, (unsigned long long)k->silences, (unsigned long long)k->wakes,
+            (unsigned long long)atomic_load_explicit(&k->passes, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&k->silences, memory_order_relaxed), (unsigned long long)k->wakes,
             (unsigned long long)atomic_load(&k->underrun_frames), (unsigned long long)atomic_load(&k->overflow_frames),
             k->stream ? (int)AAudioStream_getXRunCount(k->stream) : -1, k->cap - ring_free(k), (double)peak,
             (unsigned long long)k->reopens, atomic_load(&k->paused));
 }
 
 static void *aas_waker(void *argument) {
+    extern void prey_sched_native_worker(const char *, int);
+    prey_sched_native_worker("audio-wake", 1);
     aas_sink *k = argument;
     struct timespec last_stats, last_open;
+    unsigned route = atomic_load(&aas_route_generation), retry_ms = 20;
     int last_xruns = -1;
     uint64_t last_underrun = 0;
     time_t last_tune = -1;
+    time_t entry_tune = -1;
     unsigned stats_period = prop_uint("debug.prey.aasink_lat", 0, 60) ? 5 : 10;
     clock_gettime(CLOCK_MONOTONIC, &last_stats);
     last_open = last_stats;
@@ -422,28 +600,54 @@ static void *aas_waker(void *argument) {
         if (woke) atomic_store_explicit(&k->wake_pending, 0, memory_order_release);
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
-        /* A lost stream reopens at once; one that failed to open retries every 2 s. */
-        pthread_mutex_lock(&aas_mu);
-        int retry = !k->stream && now.tv_sec - last_open.tv_sec >= 2;
-        if ((atomic_load(&k->disconnected) || retry) && !atomic_load(&k->quit)) {
+        /* Device notifications and AAudio errors share the same bounded reopen path. */
+        unsigned generation = atomic_load_explicit(&aas_route_generation, memory_order_relaxed);
+        if (generation != route) {
+            route = generation;
+            atomic_store(&k->disconnected, 1);
+        }
+        int64_t elapsed_ms = (int64_t)(now.tv_sec - last_open.tv_sec) * 1000
+                           + (now.tv_nsec - last_open.tv_nsec) / 1000000;
+        int run = atomic_load(&k->started) && !atomic_load(&aas_app_paused);
+        if (!run || atomic_load(&k->disconnected)) {
+            atomic_store(&k->paused, 1);
+            close_stream(k); /* A dead HAL stream must not block virtual consumption during cooldown. */
+        }
+        if (!run) { retry_ms = 20; last_open.tv_sec = 0; last_open.tv_nsec = 0; }
+        if (run && (atomic_load(&k->disconnected) || !k->stream) && elapsed_ms >= retry_ms && !atomic_load(&k->quit)) {
+            atomic_store(&k->paused, 1);
             close_stream(k);
+            // Consume this request before opening: an error during open must survive.
+            atomic_store(&k->disconnected, 0);
+            int cancelled_open = 0;
             aaudio_result_t rc = open_stream(k);
+            if (rc == AAUDIO_OK) {
+                if (atomic_load(&k->quit) || atomic_load(&aas_app_paused) || !atomic_load(&k->started)) {
+                    close_stream(k);
+                    cancelled_open = 1;
+                    rc = AAUDIO_ERROR_INVALID_STATE;
+                } else rc = start_stream(k);
+            }
+            if (atomic_load(&k->quit) || atomic_load(&aas_app_paused) || !atomic_load(&k->started)) {
+                close_stream(k);
+                cancelled_open = 1;
+                rc = AAUDIO_ERROR_INVALID_STATE;
+            }
             last_open = now;
+            retry_ms = cancelled_open ? 20 : prey_audio_retry_ms(retry_ms, rc == AAUDIO_OK);
+            if (cancelled_open) { last_open.tv_sec = 0; last_open.tv_nsec = 0; }
             last_xruns = -1;
             if (++k->reopens <= 16 || rc == AAUDIO_OK)
-                fprintf(stderr, "PREY_AASINK_REOPEN %s\n", AAudio_convertResultToText(rc));
-            if (rc == AAUDIO_OK) apply_run_state(k);
-            else atomic_store(&k->paused, 1);   /* keep the virtual clock running */
+                fprintf(stderr, "PREY_AASINK_REOPEN %s retry_ms=%u route=%u\n", AAudio_convertResultToText(rc), retry_ms, route);
+            if (rc != AAUDIO_OK) atomic_store(&k->paused, 1); /* virtual clock */
         }
-        pthread_mutex_unlock(&aas_mu);
-        if (!woke && atomic_load(&k->paused) && ring_free(k) < k->cap) ring_read(k, NULL, k->fpb);
+        if (!woke && !k->stream && ring_free(k) < k->cap) ring_read(k, NULL, k->fpb);
         if (woke || atomic_load(&k->paused)) {
             ++k->wakes;
             win64_kernel_set_event(k->event);
         }
         if (k->lowlat && now.tv_sec != last_tune) {
             last_tune = now.tv_sec;
-            pthread_mutex_lock(&aas_mu);
             if (k->stream) {
                 int xruns = AAudioStream_getXRunCount(k->stream);
                 if (k->seen_xruns >= 0) {
@@ -452,9 +656,9 @@ static void *aas_waker(void *argument) {
                 }
                 k->seen_xruns = xruns;
             }
-            pthread_mutex_unlock(&aas_mu);
             /* A late Wwise mix is separate from a HAL xrun. Restore producer
              * headroom progressively when the callback actually missed PCM. */
+            pthread_mutex_lock(&aas_mu);
             uint64_t underrun = atomic_load(&k->underrun_frames);
             uint32_t target = atomic_load(&k->target);
             if (underrun != last_underrun && target < k->cap) {
@@ -465,16 +669,22 @@ static void *aas_waker(void *argument) {
                         target, (unsigned long long)underrun);
             }
             last_underrun = underrun;
+            pthread_mutex_unlock(&aas_mu);
         }
+        /* The callback normally wakes at buffer cadence; policy needs only 1 Hz. */
+        if (entry_tune != now.tv_sec) { entry_tune = now.tv_sec; aas_entry_update(k, &now, 0); }
         if (now.tv_sec - last_stats.tv_sec >= stats_period) {
             last_stats = now;
-            pthread_mutex_lock(&aas_mu);
             log_stats(k, "periodic");
             if (stats_period == 5) log_latency(k, last_xruns);
             if (k->stream) last_xruns = AAudioStream_getXRunCount(k->stream);
-            pthread_mutex_unlock(&aas_mu);
         }
     }
+    atomic_store(&k->paused, 1);
+    close_stream(k);
+    struct timespec finished;
+    clock_gettime(CLOCK_MONOTONIC, &finished);
+    aas_entry_update(k, &finished, 1);
     return NULL;
 }
 
@@ -485,7 +695,6 @@ static void destroy(aas_sink *k, int free_object) {
     if (aas_active == k) aas_active = NULL;
     if (!atomic_exchange(&k->dead, 1)) {
         atomic_store(&k->quit, 1);
-        close_stream(k);
     }
     pthread_mutex_unlock(&aas_mu);
     if (k->waker_running) {
@@ -509,6 +718,7 @@ static void destroy(aas_sink *k, int free_object) {
  * memory or the Wwise globals are missing) runs the original, which then
  * fails cleanly because no XAudio2 class is registered. */
 int prey_aasink_create(CPU *c) {
+    if (!AK_SINK_BASE_VT || !AK_FRAMES || !AK_RATE || !AK_REFILLS || !AK_PROCESS_EVENT || !AK_LAST_API) return 0;
     pthread_once(&aas_vt_once, build_vtable);
     uint32_t requested = c->rcx ? rd32(c->rcx + 4) >> 12 : 0;
     aas_sink *k = (aas_sink *)(uintptr_t)win64_alloc(sizeof *k, 1);
@@ -539,6 +749,9 @@ int prey_aasink_create(CPU *c) {
         k->cap += k->fpb;
         atomic_fetch_add(&k->target, k->fpb);
     }
+    k->steady_target = atomic_load(&k->target);
+    k->entry_enabled = k->lowlat && !(refills_override >= 2 && refills_override <= 8);
+    if (k->entry_enabled && k->cap < 6*k->fpb) k->cap = 6*k->fpb;
     unsigned tee_seconds = prop_uint("debug.prey.aasink_tee", 0, 240);
     if (tee_seconds && !atomic_exchange(&aas_tee_claimed, 1)) {
         k->tee_capacity = (uint64_t)k->rate * tee_seconds;
@@ -555,22 +768,25 @@ int prey_aasink_create(CPU *c) {
     k->out_state = AK_DATA_NEEDED;
     k->out_max = (uint16_t)k->fpb;
     k->out_valid = 0;
-    pthread_mutex_lock(&aas_mu);
-    aaudio_result_t rc = open_stream(k);
-    pthread_mutex_unlock(&aas_mu);
-    if (rc != AAUDIO_OK)
-        fprintf(stderr, "PREY_AASINK_FAIL open %s; silent until AAudio opens\n", AAudio_convertResultToText(rc));
     atomic_store(&k->paused, 1);
+    pthread_mutex_lock(&aas_mu);
+    if (aas_load_active) {
+        aas_entry_begin(&k->entry, aas_load_started, 0);
+        k->entry_generation = aas_load_generation;
+        if (k->entry_enabled) atomic_store(&k->target, 6*k->fpb);
+    }
+    aas_active = k;
+    pthread_mutex_unlock(&aas_mu);
     if (pthread_create(&k->waker, NULL, aas_waker, k)) {
+        pthread_mutex_lock(&aas_mu);
+        if (aas_active == k) aas_active = NULL;
+        pthread_mutex_unlock(&aas_mu);
         sem_destroy(&k->wake);
         destroy(k, 1);
         return 0;
     }
     k->waker_running = 1;
     pthread_setname_np(k->waker, "PreyAudioWake");
-    pthread_mutex_lock(&aas_mu);
-    aas_active = k;
-    pthread_mutex_unlock(&aas_mu);
     wr32(GVA(AK_LAST_API), 1);
     fprintf(stderr, "PREY_AASINK create sink=0x%llx rate=%u frames=%u refills=%u requested_mask=0x%x flags=0x%x lowlat=%d target=%u\n",
             (unsigned long long)(uintptr_t)k, k->rate, k->fpb, k->refills, requested, (unsigned)c->rdx, k->lowlat, atomic_load(&k->target));
@@ -580,9 +796,9 @@ int prey_aasink_create(CPU *c) {
 
 void prey_aasink_pause(int paused) {
     pthread_mutex_lock(&aas_mu);
-    aas_app_paused = paused != 0;
+    atomic_store(&aas_app_paused, paused != 0);
     int active = aas_active && !atomic_load(&aas_active->dead);
-    if (active) apply_run_state(aas_active);
+    if (active) request_wake(aas_active);
     pthread_mutex_unlock(&aas_mu);
     fprintf(stderr, "PREY_AASINK_APP_PAUSE paused=%d active=%d\n", paused != 0, active);
 }
@@ -642,8 +858,9 @@ static void pass_data(aas_sink *k) {
     if (bits > atomic_load_explicit(&k->peak_bits, memory_order_relaxed))
         atomic_store_explicit(&k->peak_bits, bits, memory_order_relaxed);
     atomic_store_explicit(&k->primed, 1, memory_order_relaxed);
-    if (++k->passes == 1 || (peak > 0.f && k->passes < 4096 && !(k->passes & (k->passes - 1))))
-        fprintf(stderr, "PREY_AASINK_PCM pass=%llu frames=%u peak=%g\n", (unsigned long long)k->passes, frames,
+    uint64_t passes = atomic_fetch_add_explicit(&k->passes, 1, memory_order_relaxed) + 1;
+    if (passes == 1 || (peak > 0.f && passes < 4096 && !(passes & (passes - 1))))
+        fprintf(stderr, "PREY_AASINK_PCM pass=%llu frames=%u peak=%g\n", (unsigned long long)passes, frames,
                 (double)peak);
 }
 
@@ -683,11 +900,9 @@ int prey_aasink_dispatch(CPU *c, uint64_t target) {
         c->rax = 1;
         break;
     case SLOT_RESET:
-        pthread_mutex_lock(&aas_mu);
-        k->started = 1;
-        apply_run_state(k);
-        pthread_mutex_unlock(&aas_mu);
-        fprintf(stderr, "PREY_AASINK_RESET started app_paused=%d\n", aas_app_paused);
+        atomic_store(&k->started, 1);
+        request_wake(k);
+        fprintf(stderr, "PREY_AASINK_RESET started app_paused=%d\n", atomic_load(&aas_app_paused));
         c->rax = 1;
         break;
     case SLOT_DATA_NEEDED: {
@@ -704,18 +919,15 @@ int prey_aasink_dispatch(CPU *c, uint64_t target) {
         break;
     case SLOT_PASS_DATA:
         {
-            static _Thread_local int configured;
-            if (!configured) {
-                configured = 1;
-                configure_mixer_affinity();
-            }
+            if (!atomic_load_explicit(&k->mixer_tid, memory_order_relaxed))
+                atomic_store(&k->mixer_tid, gettid());
         }
         pass_data(k);
         break;
     case SLOT_PASS_SILENCE:
         ring_write(k, NULL, k->fpb);
         finish_tee(k);
-        ++k->silences;
+        atomic_fetch_add_explicit(&k->silences, 1, memory_order_relaxed);
         break;
     case SLOT_WAIT_MS:
         /* Two buffer periods, as the WASAPI sink: the event normally comes first. */

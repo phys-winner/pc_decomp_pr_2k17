@@ -19,6 +19,7 @@ caches) unless their return address is hosted.  The rewrite is textual and idemp
 (tools/lift_prey.py) runs it at its end.
 """
 import re
+import json
 import sys
 from pathlib import Path
 
@@ -26,6 +27,17 @@ ROOT = Path(__file__).resolve().parents[1]
 GEN = ROOT / "generated" / "preydll"
 HOST_DIRS = [ROOT / "android" / "host", ROOT / "android" / "dxvk", ROOT / "android" / "vulkan"]
 SITE = re.compile(r"(push64\(c, 0x([0-9A-F]+)ull\); )?dispatch\(c, 0x([0-9A-F]+)ull\)")
+
+
+EDITION = "base"
+
+
+def configure(edition="base"):
+    global GEN, EDITION, RIP_READERS
+    from prey_editions import edition as get_edition
+    GEN = get_edition(edition)["generated"]
+    EDITION = edition
+    RIP_READERS = tuple('L_'+pc+':' for pc in json.loads((ROOT/'config/prey_native_shapes.json').read_text())[edition]['guard_loops'])
 
 
 def entries():
@@ -39,7 +51,7 @@ def entries():
 # the busiest callees on dispatch() (0x1800A8B20 alone: 35 141 sites).  Every other spelling of an
 # address (case labels, `target ==`, `saved_ret ==`, tables, GVA) still counts, and so do the names
 # of host functions that stand for an address (block_<VA>, L_<VA>).
-# Strings first, so "C:/Prey/Engine/*.pak" does not open a comment.
+# Strings first, so "Prey/Engine/*.pak" does not open a comment.
 HOST_TOKEN = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|/\*.*?\*/|//[^\n]*', re.S)
 
 
@@ -52,7 +64,7 @@ HOST_NAME = re.compile(r"\b(?:L_0{3}|block_)(1[89][0-9A-Fa-f]{7})\b")
 
 def host_addresses():
     found = set()
-    for folder in HOST_DIRS:
+    for folder in (HOST_DIRS if EDITION == 'base' else ()):
         for path in folder.rglob("*"):
             if path.suffix.lower() not in (".c", ".h", ".cpp", ".inc"):
                 continue
@@ -61,6 +73,24 @@ def host_addresses():
                 found.add(int(m.group(1), 16))
             for m in HOST_LITERAL.finditer(HOST_COPY_FORM.sub(" ", text)):
                 found.add(int(m.group(1), 16))
+    # Descriptor literals moved out of common host sources during the edition
+    # split. They still identify hosted targets and return-PC hooks. Read only
+    # the selected descriptor; another edition's PCs are unrelated code here.
+    descriptor = ROOT / 'android/editions' / (EDITION + '.c')
+    descriptors = [descriptor]
+    if EDITION == 'base':
+        descriptors.append(descriptor.with_name('base_addresses.inc'))
+    for path in descriptors:
+        if path.exists():
+            text = strip_comments(path.read_text(encoding='utf-8'))
+            found.update(int(m.group(1),16) for m in HOST_LITERAL.finditer(text))
+    # These addresses are macro arguments rather than C hex literals. Include
+    # the selected edition explicitly, so regeneration and --wrap objects both
+    # reach the same stable native dispatch entry.
+    bindings = ROOT / 'android/editions/native_hot_addresses.inc'
+    if bindings.exists():
+        for base, moon in re.findall(r'PREY_HOT_ENTRY\(\d+, ([0-9A-F]+), ([0-9A-F]+)\)', bindings.read_text()):
+            found.add(int(base if EDITION == 'base' else moon, 16))
     return found
 
 
@@ -87,7 +117,7 @@ JUMP_SITE = "default: { static uint64_t _site; dispatch_site(c, _ind, &_site); }
 
 # A site rewritten earlier whose target or return address the host now names (a new native kernel,
 # a new hook) goes back to dispatch(), so the host sees every call again.
-DIRECT_SITE = re.compile(r"(push64\(c, 0x([0-9A-F]+)ull\); )L_0*([0-9A-F]+)\(c\)")
+DIRECT_SITE = re.compile(r"(?<![\w])(push64\(c, 0x([0-9A-F]+)ull\); )?L_0*([0-9A-F]+)\(c\)")
 CACHED_SITE = re.compile(r"push64\(c, 0x([0-9A-F]+)ull\); \{ static uint64_t _site; dispatch_site\(c, _ct, &_site\); \}")
 
 
@@ -157,7 +187,8 @@ def norip(text, stats):
     return text
 
 
-def transform(check=False):
+def transform(check=False, paths=None):
+    """Rewrite all units, or only explicit paths during incremental replay."""
     known = entries()
     hosted = host_addresses()
     write_hosted_header(hosted)
@@ -186,9 +217,9 @@ def transform(check=False):
         return "push64(c, 0x%Xull); { static uint64_t _site; dispatch_site(c, _ct, &_site); }" % ret
 
     def revert_direct(m):
-        if int(m.group(3), 16) in hosted or int(m.group(2), 16) in hosted:
+        if int(m.group(3), 16) in hosted or (m.group(2) and int(m.group(2), 16) in hosted):
             stats["reverted"] += 1
-            return "%sdispatch(c, 0x%Xull)" % (m.group(1), int(m.group(3), 16))
+            return "%sdispatch(c, 0x%Xull)" % (m.group(1) or "", int(m.group(3), 16))
         return m.group(0)
 
     def revert_cached(m):
@@ -198,7 +229,7 @@ def transform(check=False):
         return m.group(0)
 
     stats["sites"] = stats["sites_hosted"] = stats["jumps"] = stats["reverted"] = stats["todo"] = stats["rip"] = stats["rip_kept_units"] = 0
-    for path in sorted(GEN.glob("recomp_funcs_*.c")):
+    for path in sorted(GEN.glob("recomp_funcs_*.c") if paths is None else paths):
         text = path.read_text(encoding="utf-8", errors="replace")
         new = DIRECT_SITE.sub(revert_direct, text)
         new = CACHED_SITE.sub(revert_cached, new)
@@ -219,4 +250,10 @@ def transform(check=False):
 
 
 if __name__ == "__main__":
-    transform(check="--check" in sys.argv[1:])
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--edition", choices=("base", "whiplash"), default="base")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    configure(args.edition)
+    transform(check=args.check)

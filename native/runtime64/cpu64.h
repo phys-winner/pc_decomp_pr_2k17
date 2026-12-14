@@ -592,6 +592,7 @@ static inline uint64_t op_bsr(CPU *c, uint64_t old, uint64_t v, int sz) {
 extern volatile int prey_occl_depth;
 extern _Thread_local CPU *prey_cpu;
 void prey_occl_note(uint64_t addr);
+extern uint64_t prey_zbuf_bounds[5]; /* selected edition: lower/upper bound and three loop PCs */
 
 static inline int prey_zbuf_oob(uint64_t a) {
 #if !defined(PREY_ZBUF_GUARD)
@@ -608,11 +609,23 @@ static inline int prey_zbuf_oob(uint64_t a) {
      * bad Y reaches up to ~64 MB past the grid and a long span further: c1-162 (render scale 50 %,
      * Y=0xFFE9) walked off the old end 0x1864B0000 into unmapped memory.  256 MB covers both and
      * stays far below the host heap. */
+    #if defined(PREY_ZBUF_DYNAMIC)
+    if (a < prey_zbuf_bounds[0] || a >= prey_zbuf_bounds[1]) return 0;
+#elif defined(PREY_EDITION_WHIPLASH)
+    if (a < 0x1825F4680ull || a >= 0x1925D4680ull) return 0;
+#else
     if (a < 0x18247AF00ull || a >= 0x19245AF00ull) return 0;
+#endif
     c = prey_cpu;
     if (!c) return 0;
     rip = c->rip;
+    #if defined(PREY_ZBUF_DYNAMIC)
+    if (rip != prey_zbuf_bounds[2] && rip != prey_zbuf_bounds[3] && rip != prey_zbuf_bounds[4])
+#elif defined(PREY_EDITION_WHIPLASH)
+    if (rip != 0x180255430ull && rip != 0x180255F00ull && rip != 0x1802562A0ull)
+#else
     if (rip != 0x18023BF20ull && rip != 0x18023C9F0ull && rip != 0x18023CD90ull)
+#endif
         return 0;
     prey_occl_note(a);
     return 1;

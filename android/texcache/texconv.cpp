@@ -74,30 +74,40 @@ std::string lower(std::string s) {
     for (char& c : s) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
     return s;
 }
-/* Relative paths of the game's PAKs (Mooncrash's Whiplash tree is not part of the port). */
+/* Relative PAK paths, including Mooncrash Precache and level packs. */
 std::vector<std::string> game_paks(const std::string& game, const prey_pak::Archive* archive) {
     std::vector<std::string> out;
     auto add = [&](const std::string& rel) {
         const std::string l = lower(rel);
+        if (l.compare(0, 9, "whiplash/") == 0) return; // scanned separately as the selected edition root
         const char* only = std::getenv("PREY_TEXCONV_ONLY");   /* checks: a substring of the PAKs to convert */
         if (only && l.find(lower(only)) == std::string::npos) return;
-        if (l.size() > 4 && l.compare(l.size() - 4, 4, ".pak") == 0 && l.find("whiplash") == std::string::npos) out.push_back(rel);
+        if (l.size() > 4 && l.compare(l.size() - 4, 4, ".pak") == 0) out.push_back(rel);
     };
     std::error_code ec;
     for (auto it = fs::recursive_directory_iterator(game, fs::directory_options::skip_permission_denied, ec);
          it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (ec) break;
+        // The launcher scans the selected edition's root separately. Do not mix caches.
+        if (it->is_directory(ec) && lower(it->path().lexically_relative(game).generic_string()) == "whiplash") {
+            it.disable_recursion_pending();
+            continue;
+        }
         if (!it->is_regular_file(ec)) continue;
         std::string rel = it->path().lexically_relative(game).generic_string();
         add(rel);
     }
 #ifdef __ANDROID__
     if (archive) {
-        zm_list(archive->mount, "", [](const zm_entry* e, void* context) {
+        auto selected = [&](const std::string& path) {
+            if (path.size() >= archive->prefix.size() && lower(path.substr(0, archive->prefix.size())) == lower(archive->prefix))
+                add(path.substr(archive->prefix.size()));
+        };
+        zm_list(archive->mount, archive->prefix.empty() ? "" : archive->prefix.substr(0, archive->prefix.size() - 1).c_str(), [](const zm_entry* e, void* context) {
             if (!(e->flags & ZM_SIDECAR))
-                (*static_cast<decltype(add)*>(context))(std::string(e->path, e->length));
+                (*static_cast<decltype(selected)*>(context))(std::string(e->path, e->length));
             return 0;
-        }, &add);
+        }, &selected);
     }
 #endif
     std::sort(out.begin(), out.end());
@@ -880,7 +890,7 @@ JNIEXPORT jstring JNICALL Java_com_prey_staticrecomp_launcher_PreyTextures_nativ
     std::string root = jstr(env, game);
     std::unique_ptr<zm_mount, decltype(&zm_close)> mount(index ? zm_open(fd, jstr(env, index).c_str(), root.c_str()) : nullptr, zm_close);
     if (index && !mount) return env->NewStringUTF("{\"error\":\"Cannot open game archive index\"}");
-    prey_pak::Archive archive{mount.get(), fd, root + "/"};
+    prey_pak::Archive archive{mount.get(), fd, root + "/", texconv::lower(fs::path(root).filename().string()) == "whiplash" ? "Whiplash/" : ""};
 
     std::string error;
     std::string json = texconv::inspect(root, jstr(env, cache), uint32_t(std::max(0, int(skip))), error, mount ? &archive : nullptr);
@@ -892,7 +902,7 @@ JNIEXPORT jstring JNICALL Java_com_prey_staticrecomp_launcher_PreyTextures_nativ
     std::string root = jstr(env, game);
     std::unique_ptr<zm_mount, decltype(&zm_close)> mount(index ? zm_open(fd, jstr(env, index).c_str(), root.c_str()) : nullptr, zm_close);
     if (index && !mount) return env->NewStringUTF("Cannot open game archive index");
-    prey_pak::Archive archive{mount.get(), fd, root + "/"};
+    prey_pak::Archive archive{mount.get(), fd, root + "/", texconv::lower(fs::path(root).filename().string()) == "whiplash" ? "Whiplash/" : ""};
 
     g_progress.cancel = false;
     g_progress.bytes_done = 0; g_progress.bytes_total = 0;

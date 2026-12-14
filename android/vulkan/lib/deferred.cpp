@@ -21,10 +21,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include "context.h"
 #include "rdvk.h"
+#include "ui_scope.h"
 
 namespace rdvk {
 bool immediate_call(CPU* c, unsigned slot);   /* com.cpp: one ID3D11DeviceContext method of the immediate context */
@@ -41,6 +43,17 @@ struct Command {
 }  // namespace
 
 struct CommandStream {
+    struct ScopeChange { size_t command; PreyUiScope scope; };
+    std::vector<ScopeChange> scopes;
+    PreyUiScope last_scope{};
+    void capture_scope() {
+        bool enabled = ui_enabled.load(std::memory_order_relaxed);
+        if (!enabled && !last_scope.flags) return;
+        PreyUiScope scope = enabled ? ui_scope_get() : PreyUiScope{};
+        if (memcmp(&scope,&last_scope,sizeof scope)) {
+            scopes.push_back({commands.size(),scope}); last_scope = scope;
+        }
+    }
     std::vector<Command> commands;
     std::vector<std::unique_ptr<uint8_t[]>> chunks;
     size_t used = 0, capacity = 0;
@@ -237,6 +250,7 @@ bool deferred_call(CPU* c, DeferredContextObject* self, unsigned slot) {
         CommandStream::Block& b = found->second;
         b.open = false;
         Command cmd{};
+        s->capture_scope();
         cmd.slot = UPLOAD;
         s->ref(arg(c, 1));
         cmd.args[1] = arg(c, 1);
@@ -332,6 +346,7 @@ bool deferred_call(CPU* c, DeferredContextObject* self, unsigned slot) {
     default:
         return false;
     }
+    s->capture_scope();
     s->commands.push_back(cmd);
     return true;
 }
@@ -343,7 +358,14 @@ void execute_list(CommandListObject* list, bool restore) {
     if (restore) g_ctx.save_state(saved);
     g_ctx.clear_state();
     alignas(16) uint64_t frame[24] = {};
+    std::optional<UiReplayScope> list_scope;
+    const bool replay_ui = ui_enabled.load(std::memory_order_relaxed);
+    if (replay_ui) list_scope.emplace(PreyUiScope{});
+    size_t index = 0, change = 0;
     for (const Command& cmd : list->stream->commands) {
+        while (replay_ui && change < list->stream->scopes.size() && list->stream->scopes[change].command == index)
+            ui_scope_set(list->stream->scopes[change++].scope);
+        ++index;
         if (cmd.slot == UPLOAD) { replay_upload(cmd); continue; }
         if (cmd.slot == 58) {   /* a command list executed inside a command list */
             execute_list(static_cast<CommandListObject*>(object_of(cmd.args[1])), cmd.args[2] != 0);

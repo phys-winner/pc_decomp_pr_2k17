@@ -53,13 +53,14 @@ class ComponentName {String name;ComponentName(String name){this.name=name;}Stri
 class Spec {
     boolean allFilesAccess=true;static Spec get(Context c){return new Spec();}
     static class Distribution {String id="game",activity="GameActivity";}
+    List<Distribution> distributions=Arrays.asList(new Distribution());
 }
 class Storage {static boolean allowed;static boolean allFiles(Context c){return allowed;}}
 class PortHooks {int calls;void migrate(Context c){calls++;}}
 class State {static String exit;static String launch(String id){return id;}static void put(Context c,String f,String k,String v){exit=v;}}
 class LauncherActivity {static final String EXTRA_SHOW="show";}
 class Intent {
-    static final int FLAG_ACTIVITY_NEW_TASK=0x10000000,FLAG_ACTIVITY_CLEAR_TASK=0x8000;
+    static final int FLAG_ACTIVITY_NEW_TASK=0x10000000,FLAG_ACTIVITY_MULTIPLE_TASK=0x08000000;
     final Map<String,Object> values=new HashMap<>();int flags;
     Intent(Context context,Class<?> target){assert target==LauncherActivity.class;}
     Intent putExtra(String key,Object value){values.put(key,value);return this;}
@@ -75,6 +76,9 @@ class android {
 public class RecentsCheck {
     static final String EXTRA_DISTRIBUTION="distribution",EXTRA_PLAY="play";
     static boolean migrated;
+    static boolean gameAlive;
+    static String process(Context c,Spec.Distribution d){return "game";}
+    static boolean alive(ActivityManager manager,String process){return gameAlive;}
     Activity activity=new Activity();Spec.Distribution distribution=new Spec.Distribution();
     static void openLauncher(Activity a,String d){openLauncher(a,d,false);}
 /* ACTUAL */
@@ -100,7 +104,7 @@ public class RecentsCheck {
         game.exited(0);
         assert "0".equals(State.exit)&&game.activity.finished&&android.os.Process.killed==1;
         Intent intent=game.activity.launched;
-        assert intent.flags==(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        assert intent.flags==(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
         assert "game".equals(intent.values.get(EXTRA_DISTRIBUTION));
         assert Boolean.TRUE.equals(intent.values.get(LauncherActivity.EXTRA_SHOW));
         assert Boolean.FALSE.equals(intent.values.get(EXTRA_PLAY));
@@ -111,6 +115,17 @@ public class RecentsCheck {
             assert task.moved&&launcher.finished==(id==7) : "a launcher covering the game's shared task must finish to reveal the game";
         }
         Activity absent=new Activity();resume(absent,new Spec.Distribution());assert !absent.finished;
+        Activity race=new Activity();ActivityManager.AppTask vanished=new ActivityManager.AppTask(21),survivor=new ActivityManager.AppTask(22);
+        vanished.gone=true;survivor.base="GameActivity";race.manager.tasks.addAll(Arrays.asList(vanished,survivor));
+        resume(race,new Spec.Distribution());assert survivor.moved : "a vanished task must not block resuming the live game";
+
+        for(boolean base:new boolean[]{false,true}){
+            Activity launcher=new Activity();ActivityManager.AppTask live=new ActivityManager.AppTask(12);
+            if(base)live.base="GameActivity";else live.top="GameActivity";
+            launcher.manager.tasks.add(live);gameAlive=true;keepCurrentTask(launcher);
+            assert !live.removed : "opening launcher must preserve a running edition";
+            gameAlive=false;keepCurrentTask(launcher);assert live.removed : "dead game tasks are still cleaned";
+        }
         System.out.println("PASS recents: preserve current task, remove stale tasks despite races, obsolete owners, permission/migration independence, clean exit and same-task resume");
     }
 }

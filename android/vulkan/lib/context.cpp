@@ -1,5 +1,6 @@
 #include "stability.h"
 #include "context.h"
+#include "present.h"
 #include <sys/stat.h>
 #include <algorithm>
 #include <atomic>
@@ -146,6 +147,12 @@ void layout_access(VkImageLayout layout, bool source, VkPipelineStageFlags& stag
         stage = DEPTH_STAGES;
         access = source ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
                         : (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        break;
+    case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+    case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+        stage = DEPTH_STAGES | SHADERS;
+        access = source ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT :
+            (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
         break;
     case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
         stage = DEPTH_STAGES | SHADERS;
@@ -525,6 +532,7 @@ void Context::save_state(SavedState& out) const {
     out.viewport_set = viewport_set_;
     out.scissor = scissor_;
     out.scissor_set = scissor_set_;
+    out.viewport_scope = viewport_scope_; out.scissor_scope = scissor_scope_;
     for (uint32_t i = 0; i < MAX_UAV; ++i) { out.uav[i] = uav_[i]; out.uav_gfx[i] = uav_gfx_[i]; }
     for (uint32_t i = 0; i < MAX_VB; ++i) { out.vb[i].buffer = vb_[i].buffer; out.vb[i].offset = vb_[i].offset; out.vb[i].stride = vb_[i].stride; }
     out.ib = ib_;
@@ -546,6 +554,7 @@ void Context::restore_state(const SavedState& in) {
     viewport_set_ = in.viewport_set;
     scissor_ = in.scissor;
     scissor_set_ = in.scissor_set;
+    viewport_scope_ = in.viewport_scope; scissor_scope_ = in.scissor_scope;
     for (uint32_t i = 0; i < MAX_UAV; ++i) { uav_[i] = in.uav[i]; uav_gfx_[i] = in.uav_gfx[i]; }
     for (uint32_t i = 0; i < MAX_VB; ++i) vb_[i] = VertexBinding{in.vb[i].buffer, in.vb[i].offset, in.vb[i].stride};
     ib_ = in.ib;
@@ -581,6 +590,7 @@ void Context::set_constant_buffer(Stage stage, uint32_t slot, Buffer* b) {
     }
 }
 void Context::set_srv(Stage stage, uint32_t slot, View* v) {
+    if (v) ui_trace("srv_bind",v->resource);
     if (slot >= MAX_SRV) return;
     View*& old = stage_[stage].srv[slot];
     if (old == v) return;
@@ -597,12 +607,14 @@ void Context::set_sampler(Stage stage, uint32_t slot, Sampler* s) {
     }
 }
 void Context::set_uav(uint32_t slot, View* v) {
+    if (v) ui_trace("uav_bind",v->resource,true);
     if (slot < MAX_UAV && uav_[slot] != v) {
         changed_spaces |= descriptor_bit(CS, 3);
         uav_[slot] = v; dirty_ |= D_DESCRIPTORS;
     }
 }
 void Context::set_uav_gfx(uint32_t slot, View* v) {
+    if (v) ui_trace("uav_gfx_bind",v->resource,true);
     if (slot >= MAX_UAV || uav_gfx_[slot] == v) return;
     if ((uav_gfx_[slot] && uav_gfx_[slot]->ssbo_texel_count) || (v && v->ssbo_texel_count))
         dirty_ |= D_PIPELINE | D_LAYOUT;
@@ -645,10 +657,12 @@ void Context::set_raster(RasterState* s) {
     }
 }
 void Context::set_viewport(const d3d::VIEWPORT& v) {
+    viewport_scope_ = ui_enabled.load(std::memory_order_relaxed) ? ui_scope_get() : PreyUiScope{};
     if (gpu.statecache && viewport_set_ && !memcmp(&viewport_, &v, sizeof(v))) return;
     viewport_ = v; viewport_set_ = true; dirty_ |= D_VIEWPORT;
 }
 void Context::set_scissor(const d3d::RECT& r) {
+    scissor_scope_ = ui_enabled.load(std::memory_order_relaxed) ? ui_scope_get() : PreyUiScope{};
     if (gpu.statecache && scissor_set_ && !memcmp(&scissor_, &r, sizeof(r))) return;
     scissor_ = r; scissor_set_ = true; dirty_ |= D_SCISSOR;
 }
@@ -701,7 +715,8 @@ void Context::transition(Texture* t, const VkImageSubresourceRange& range, VkIma
             changed_spaces |= all_stage_cb << 2;
             current = layout;
             if (!gpu.caps.defer_attachment_transitions &&
-                (layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)) {
+                (layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+                 layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL || layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL)) {
                 if (std::find(attachment_layouts_.begin(), attachment_layouts_.end(), t) == attachment_layouts_.end())
                     attachment_layouts_.push_back(t);
             }
@@ -727,27 +742,42 @@ bool Context::viewport_rect(uint32_t width, uint32_t height, VkRect2D& out) cons
     return true;
 }
 
-void Context::sweep_attachments() {
+void Context::sweep_attachments(Texture* present_source) {
     if (gpu.caps.defer_attachment_transitions) return;
     for (size_t i = 0; i < attachment_layouts_.size();) {
         Texture* t = attachment_layouts_[i];
         bool current = false;
         for (uint32_t r = 0; r < rt_count_; ++r) current |= rtv_[r] && rtv_[r]->texture == t;
         if (dsv_ && dsv_->texture == t) current = true;
-        if (current) { ++i; continue; }
+        if (current || t == present_source) { ++i; continue; }
         VkImageLayout target = is_depth_texture(t) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         attachment_layouts_.erase(attachment_layouts_.begin() + long(i));
         for (uint32_t layer = 0; layer < t->layers; ++layer)
             for (uint32_t mip = 0; mip < t->mips; ++mip) {
                 VkImageLayout l = t->layout(mip, layer);
-                if (l == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || l == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                if (l == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || l == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+                    l == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL || l == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL)
                     transition(t, VkImageSubresourceRange{t->aspect, mip, 1, layer, 1}, target);
             }
     }
 }
 
 /* ------------------------------------------------------------------ render passes */
+static VkImageLayout depth_attachment_layout(const View* view) {
+    /* Preserve the legacy path for guest attachments, including its layout
+     * choices. Mixed-aspect corrections belong to the physical UI aliases. */
+    if (!view->texture->ui_attachment)
+        return view->read_only_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if (!(view->texture->aspect & VK_IMAGE_ASPECT_STENCIL_BIT))
+        return view->read_only_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if (view->read_only_depth && view->read_only_stencil) return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    if (view->read_only_depth) return VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+    if (view->read_only_stencil) return VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+    return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+}
+
 void Context::begin_pass(bool clear_only) {
+    std::copy(rtv_,rtv_+MAX_RT,ui_pass_rt_); ui_pass_ds_ = dsv_;
     cmd_ = gpu.cmd();
     uint64_t fold_before = held_folded_;
     if (!held_.empty()) {
@@ -759,7 +789,9 @@ void Context::begin_pass(bool clear_only) {
     }
     sweep_attachments();
     /* A subsequent pass still needs to see writes to an attachment it reuses in place. */
-    bool rebind = gpu.caps.defer_attachment_transitions;
+    /* LOAD after a pass split needs attachment visibility on Mali too.
+     * Same-layout barriers are emitted only at this existing pass boundary. */
+    bool rebind = true;
     for (uint32_t i = 0; i < rt_count_; ++i)
         if (rtv_[i]) {
             transition(rtv_[i]->texture, rtv_[i]->range, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, rebind);
@@ -774,8 +806,8 @@ void Context::begin_pass(bool clear_only) {
             range.layerCount == 1 && range.baseMipLevel < dsv_->texture->mips &&
             range.baseArrayLayer < dsv_->texture->layers && dsv_->texture->layout(range.baseMipLevel, range.baseArrayLayer) ==
             VK_IMAGE_LAYOUT_UNDEFINED;
-        transition(dsv_->texture, dsv_->range, dsv_->read_only_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                   rebind && !dsv_->read_only_depth);
+        transition(dsv_->texture, dsv_->range, depth_attachment_layout(dsv_),
+                   rebind && (!dsv_->read_only_depth || (dsv_->texture->ui_attachment && (dsv_->texture->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) && !dsv_->read_only_stencil)));
         use(dsv_->texture);
     }
     barriers.flush(cmd_);
@@ -797,7 +829,7 @@ void Context::begin_pass(bool clear_only) {
     if (dsv_) {
         PendingClear& c = clear_[MAX_RT];
         depth.imageView = dsv_->view;
-        depth.imageLayout = dsv_->read_only_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        depth.imageLayout = depth_attachment_layout(dsv_);
         depth.loadOp = c.depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         depth.clearValue = c.value;
@@ -1439,7 +1471,7 @@ void Context::settle(Texture* t) {
     drop_held(t);
     if (in_pass_) { end_pass(PE_SPLIT); dirty_ |= D_ALL; }
     cmd_ = gpu.cmd();
-    transition(t, h.range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    transition(t, h.range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
     barriers.flush(cmd_);
     uint32_t q0 = transfer_begin(cmd_);
     if (h.color) {
@@ -1527,84 +1559,98 @@ void Context::end_pass(uint8_t why) {
 
 void Context::clear_rtv(View* v, const float color[4]) {
     if (!v) return;
-    if (tracing)
-        log("RDVK_TRACE clear_rtv tex=%p dxgi=%u current=%d in_pass=%d color=%g,%g,%g,%g", static_cast<void*>(v->texture), v->texture->dxgi,
-            int(std::any_of(rtv_, rtv_ + rt_count_, [&](View* r) { return r == v; })), int(in_pass_), double(color[0]), double(color[1]),
-            double(color[2]), double(color[3]));
-    for (uint32_t i = 0; i < rt_count_; ++i) {
-        if (rtv_[i] != v) continue;
-        if (in_pass_ && pass_area_limited_) { end_pass(PE_CLEAR_RTV); dirty_ |= D_ALL; }   /* the clear covers the whole view */
-        if (!in_pass_) {   /* folded into the load op of the coming pass */
-            clear_[i].color = true;
-            memcpy(clear_[i].value.color.float32, color, 16);
+    with_ui("clear",&v,[&] {
+        if (tracing)
+            log("RDVK_TRACE clear_rtv tex=%p dxgi=%u current=%d in_pass=%d color=%g,%g,%g,%g", static_cast<void*>(v->texture), v->texture->dxgi,
+                int(std::any_of(rtv_, rtv_ + rt_count_, [&](View* r) { return r == v; })), int(in_pass_), double(color[0]), double(color[1]),
+                double(color[2]), double(color[3]));
+        for (uint32_t i = 0; i < rt_count_; ++i) {
+            if (rtv_[i] != v) continue;
+            if (in_pass_ && pass_area_limited_) { end_pass(PE_CLEAR_RTV); dirty_ |= D_ALL; }   /* the clear covers the whole view */
+            if (!in_pass_) {   /* folded into the load op of the coming pass */
+                clear_[i].color = true;
+                memcpy(clear_[i].value.color.float32, color, 16);
+                return;
+            }
+            VkClearAttachment a{VK_IMAGE_ASPECT_COLOR_BIT, i, {}};
+            memcpy(a.clearValue.color.float32, color, 16);
+            VkClearRect rect{{{0, 0}, {v->width, v->height}}, 0, 1};
+            vk.vkCmdClearAttachments(cmd_, 1, &a, 1, &rect);
             return;
         }
-        VkClearAttachment a{VK_IMAGE_ASPECT_COLOR_BIT, i, {}};
-        memcpy(a.clearValue.color.float32, color, 16);
-        VkClearRect rect{{{0, 0}, {v->width, v->height}}, 0, 1};
-        vk.vkCmdClearAttachments(cmd_, 1, &a, 1, &rect);
-        return;
-    }
-    /* Not a current target: held for the pass that binds it, or cleared outside of a pass. */
-    {
-        VkClearValue held{};
-        memcpy(held.color.float32, color, 16);
-        if (hold_clear(v, true, false, false, held)) return;
-    }
-    end_pass(PE_CLEAR_RTV);
-    cmd_ = gpu.cmd();
-    settle(v->texture);
-    transition_view(v, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    barriers.flush(cmd_);
-    VkClearColorValue value;
-    memcpy(value.float32, color, 16);
-    uint32_t q0 = transfer_begin(cmd_);
-    vk.vkCmdClearColorImage(cmd_, v->texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &v->range);
-    transfer_end(q0, cmd_, "clear_rt", v->texture);
-    use(v->texture);
+        /* Not a current target: held for the pass that binds it, or cleared outside of a pass. */
+        {
+            VkClearValue held{};
+            memcpy(held.color.float32, color, 16);
+            if (hold_clear(v, true, false, false, held)) return;
+        }
+        end_pass(PE_CLEAR_RTV);
+        cmd_ = gpu.cmd();
+        settle(v->texture);
+        transition_view(v, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        barriers.flush(cmd_);
+        VkClearColorValue value;
+        memcpy(value.float32, color, 16);
+        uint32_t q0 = transfer_begin(cmd_);
+        vk.vkCmdClearColorImage(cmd_, v->texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &v->range);
+        transfer_end(q0, cmd_, "clear_rt", v->texture);
+        use(v->texture);
+    });
 }
 
 void Context::clear_dsv(View* v, uint32_t flags, float depth, uint8_t stencil) {
-    if (!v || !(flags & 3)) return;
-    bool clear_depth = flags & 1, clear_stencil = (flags & 2) && (v->texture->aspect & VK_IMAGE_ASPECT_STENCIL_BIT);
-    if (tracing)
-        log("RDVK_TRACE clear_dsv view=%p tex=%p current=%d in_pass=%d depth=%d(%g) stencil=%d(%u)", static_cast<void*>(v), static_cast<void*>(v->texture),
-            int(v == dsv_), int(in_pass_), int(clear_depth), double(depth), int(clear_stencil), unsigned(stencil));
-    if (v == dsv_) {
-        if (in_pass_ && pass_area_limited_) { end_pass(PE_CLEAR_DSV); dirty_ |= D_ALL; }   /* the clear covers the whole view */
-        if (!in_pass_) {
-            PendingClear& c = clear_[MAX_RT];
-            if (clear_depth) { c.depth = true; c.value.depthStencil.depth = depth; }
-            if (clear_stencil) { c.stencil = true; c.value.depthStencil.stencil = stencil; }
-            /* A pending clear of one aspect keeps the other's value. */
+    if (!v) return;
+    const auto aspects = v->range.aspectMask & v->texture->aspect;
+    flags &= ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? 1u : 0u) |
+             ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? 2u : 0u);
+    if (!flags) return;
+    ui_clear_depth_alias(v,flags,depth,stencil);
+    with_ui("clear_depth",&v,[&] {
+        bool clear_depth = flags & 1, clear_stencil = (flags & 2) && (v->texture->aspect & VK_IMAGE_ASPECT_STENCIL_BIT);
+        if (tracing)
+            log("RDVK_TRACE clear_dsv view=%p tex=%p current=%d in_pass=%d depth=%d(%g) stencil=%d(%u)", static_cast<void*>(v), static_cast<void*>(v->texture),
+                int(v == dsv_), int(in_pass_), int(clear_depth), double(depth), int(clear_stencil), unsigned(stencil));
+        /* A logical read-only-depth view still permits stencil clears. Issue
+         * those as transfers here, before a target change can flush a pending
+         * CLEAR with the legacy fully read-only attachment layout. */
+        bool transfer_clear = !v->texture->ui_attachment && v->read_only_depth && !v->read_only_stencil && clear_stencil;
+        if (v == dsv_ && !transfer_clear) {
+            if (in_pass_ && pass_area_limited_) { end_pass(PE_CLEAR_DSV); dirty_ |= D_ALL; }   /* the clear covers the whole view */
+            if (!in_pass_) {
+                PendingClear& c = clear_[MAX_RT];
+                if (clear_depth) { c.depth = true; c.value.depthStencil.depth = depth; }
+                if (clear_stencil) { c.stencil = true; c.value.depthStencil.stencil = stencil; }
+                /* A pending clear of one aspect keeps the other's value. */
+                return;
+            }
+            VkClearAttachment a{VkImageAspectFlags((clear_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (clear_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)), 0, {}};
+            a.clearValue.depthStencil = {depth, stencil};
+            VkClearRect rect{{{0, 0}, {v->width, v->height}}, 0, 1};
+            if (a.aspectMask) vk.vkCmdClearAttachments(cmd_, 1, &a, 1, &rect);
             return;
         }
-        VkClearAttachment a{VkImageAspectFlags((clear_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (clear_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)), 0, {}};
-        a.clearValue.depthStencil = {depth, stencil};
-        VkClearRect rect{{{0, 0}, {v->width, v->height}}, 0, 1};
-        if (a.aspectMask) vk.vkCmdClearAttachments(cmd_, 1, &a, 1, &rect);
-        return;
-    }
-    {
-        VkClearValue held{};
-        held.depthStencil = {depth, stencil};
-        if (hold_clear(v, false, clear_depth, clear_stencil, held)) return;
-    }
-    end_pass(PE_CLEAR_DSV);
-    cmd_ = gpu.cmd();
-    settle(v->texture);
-    transition_view(v, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    barriers.flush(cmd_);
-    VkClearDepthStencilValue value{depth, stencil};
-    VkImageSubresourceRange range = v->range;
-    range.aspectMask = (clear_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (clear_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
-    uint32_t q0 = transfer_begin(cmd_);
-    vk.vkCmdClearDepthStencilImage(cmd_, v->texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
-    transfer_end(q0, cmd_, "clear_ds", v->texture);
-    use(v->texture);
+        {
+            VkClearValue held{};
+            held.depthStencil = {depth, stencil};
+            if (!transfer_clear && hold_clear(v, false, clear_depth, clear_stencil, held)) return;
+        }
+        end_pass(PE_CLEAR_DSV);
+        cmd_ = gpu.cmd();
+        settle(v->texture);
+        transition(v->texture, v->range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
+        barriers.flush(cmd_);
+        VkClearDepthStencilValue value{depth, stencil};
+        VkImageSubresourceRange range = v->range;
+        range.aspectMask = (clear_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (clear_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+        uint32_t q0 = transfer_begin(cmd_);
+        vk.vkCmdClearDepthStencilImage(cmd_, v->texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
+        transfer_end(q0, cmd_, "clear_ds", v->texture);
+        use(v->texture);
+    },&flags);
 }
 
 void Context::clear_uav(View* v, const uint32_t values[4], bool floats) {
+    if (v) if (auto* chain = ui_chain(v->resource)) if (chain->ui_active) ui_fallback(chain,"uav_clear");
     if (!v) return;
     end_pass(PE_CLEAR_UAV);
     cmd_ = gpu.cmd();
@@ -1977,6 +2023,7 @@ void Context::prepare_draw() {
             if (b.space != 2 || b.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || b.slot >= MAX_SRV) continue;
             View* v = sb.srv[b.slot];
             if (!v || !v->texture) continue;
+            ui_read(v->texture);
             if (v->texture->holds_clear()) settle(v->texture);   /* ends an open pass */
             VkImageLayout want = srv_layout(v);
             if (srv_layout_matches(*v, want)) continue;
@@ -1997,6 +2044,7 @@ void Context::prepare_draw() {
         for (const Shader::BindingInfo& b : shader_[s]->bindings) {
             if (b.space != 3 || b.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || b.slot >= MAX_UAV) continue;
             View* v = uav_gfx_[b.slot];
+            if (v) if (auto* chain = ui_chain(v->resource)) ui_fallback(chain,"graphics_uav");
             if (v && v->texture && v->texture->holds_clear()) settle(v->texture);
             if (!v || !v->texture || srv_layout_matches(*v, VK_IMAGE_LAYOUT_GENERAL)) continue;
             if (in_pass_) { end_pass(PE_SPLIT); dirty_ |= D_ALL; }
@@ -2143,14 +2191,15 @@ void Context::prepare_draw() {
         if (stencil != dyn.stencil_test) { vk.vkCmdSetStencilTestEnable(cmd_, stencil); dyn.stencil_test = stencil; }
         uint32_t hash = d.FrontFace.StencilFailOp | d.FrontFace.StencilDepthFailOp << 4 | d.FrontFace.StencilPassOp << 8 | d.FrontFace.StencilFunc << 12 |
                         d.BackFace.StencilFailOp << 16 | d.BackFace.StencilDepthFailOp << 20 | d.BackFace.StencilPassOp << 24 | d.BackFace.StencilFunc << 28;
-        uint32_t masks = d.StencilReadMask | d.StencilWriteMask << 8;
+        uint32_t stencil_write = dsv_ && dsv_->texture->ui_attachment && dsv_->read_only_stencil ? 0 : d.StencilWriteMask;
+        uint32_t masks = d.StencilReadMask | stencil_write << 8;
         if (hash != dyn.stencil_hash || masks != (dyn.stencil_ref >> 8 & 0xFFFF) || stencil_ref_ != (dyn.stencil_ref & 0xFF)) {
             vk.vkCmdSetStencilOp(cmd_, VK_STENCIL_FACE_FRONT_BIT, stencil_op(d.FrontFace.StencilFailOp), stencil_op(d.FrontFace.StencilPassOp),
                                  stencil_op(d.FrontFace.StencilDepthFailOp), compare_of(d.FrontFace.StencilFunc));
             vk.vkCmdSetStencilOp(cmd_, VK_STENCIL_FACE_BACK_BIT, stencil_op(d.BackFace.StencilFailOp), stencil_op(d.BackFace.StencilPassOp),
                                  stencil_op(d.BackFace.StencilDepthFailOp), compare_of(d.BackFace.StencilFunc));
             vk.vkCmdSetStencilCompareMask(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, d.StencilReadMask);
-            vk.vkCmdSetStencilWriteMask(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, d.StencilWriteMask);
+            vk.vkCmdSetStencilWriteMask(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_write);
             vk.vkCmdSetStencilReference(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_ref_ & 0xFF);
             dyn.stencil_hash = hash; dyn.stencil_ref = (stencil_ref_ & 0xFF) | masks << 8;
         }
@@ -2209,12 +2258,14 @@ void Context::draw(uint32_t count, uint32_t first, uint32_t instances, uint32_t 
     if (!count || !instances || !shader_[VS]) return;
     if (skip_draw()) return;
     if (fp_skip_draw()) { if (tracing) trace_draw("draw", count, instances, true); return; }
-    prepare_draw();
-    if (tracing) trace_draw("draw", count, instances, false);
-    if (pass_big_) note_big_draw("draw", count, instances, first);
-    if (bound_pipeline_) { vk.vkCmdDraw(cmd_, count, instances, first, first_instance); ++pass_vk_draws_; }
-    record_draw("draw");
-    if (fp_lowres_) fp_finish_lowres();
+    with_ui_draw("draw",[&](auto emit) __attribute__((noinline)) {
+        prepare_draw();
+        if (tracing) trace_draw("draw", count, instances, false);
+        if (pass_big_) note_big_draw("draw", count, instances, first);
+        if (bound_pipeline_) { vk.vkCmdDraw(cmd_, count, instances, first, first_instance); ++pass_vk_draws_; emit(); }
+        record_draw("draw");
+        if (fp_lowres_) fp_finish_lowres();
+    });
 }
 
 void Context::sample_indices(uint32_t count, uint32_t first, int32_t base) {
@@ -2252,39 +2303,45 @@ void Context::draw_indexed(uint32_t count, uint32_t first, int32_t base, uint32_
     if (!count || !instances || !shader_[VS] || !ib_) return;
     if (skip_draw()) return;
     if (fp_skip_draw()) { if (tracing) trace_draw("indexed", count, instances, true); return; }
-    if ((diag_indexed_draws_++ & 4095) == 0) sample_indices(count, first, base);
-    Buffer* reduced = geometry::drawing.load(std::memory_order_relaxed) ? geometry::draw(count, first, base, instanced) : nullptr;
-    prepare_draw();
-    if (tracing) trace_draw("indexed", count, instances, false);
-    if (pass_big_) note_big_draw("indexed", count, instances, first);
-    if (bound_pipeline_) {
-        if (reduced) {
-            vk.vkCmdBindIndexBuffer(cmd_, reduced->buffer, reduced->offset, VK_INDEX_TYPE_UINT32);
-            use(reduced);
-            first = 0;
-            dirty_ |= D_IB;
+    with_ui_draw("indexed",[&](auto emit) __attribute__((noinline)) {
+        if ((diag_indexed_draws_++ & 4095) == 0) sample_indices(count, first, base);
+        Buffer* reduced = geometry::drawing.load(std::memory_order_relaxed) ? geometry::draw(count, first, base, instanced) : nullptr;
+        prepare_draw();
+        if (tracing) trace_draw("indexed", count, instances, false);
+        if (pass_big_) note_big_draw("indexed", count, instances, first);
+        if (bound_pipeline_) {
+            if (reduced) {
+                vk.vkCmdBindIndexBuffer(cmd_, reduced->buffer, reduced->offset, VK_INDEX_TYPE_UINT32);
+                use(reduced);
+                first = 0;
+                dirty_ |= D_IB;
+            }
+            vk.vkCmdDrawIndexed(cmd_, count, instances, first, base, first_instance);
+            ++pass_vk_draws_;
+            emit();
         }
-        vk.vkCmdDrawIndexed(cmd_, count, instances, first, base, first_instance);
-        ++pass_vk_draws_;
-    }
-    if (tracing) capture_after_draw();
-    record_draw("indexed");
-    if (fp_lowres_) fp_finish_lowres();
+        if (tracing) capture_after_draw();
+        record_draw("indexed");
+        if (fp_lowres_) fp_finish_lowres();
+    });
 }
 
 void Context::draw_indirect(Buffer* args, uint32_t offset, bool indexed) {
     if (!args || !args->buffer || !shader_[VS] || (indexed && !ib_)) return;
     if (skip_draw()) return;
-    prepare_draw();
-    if (tracing) trace_draw(indexed ? "indexed-indirect" : "indirect", 0, 0, false);
-    if (pass_big_) note_big_draw(indexed ? "indexed-indirect" : "indirect", 0, 0, offset);
-    if (bound_pipeline_) {
-        ++pass_vk_draws_;
-        if (indexed) vk.vkCmdDrawIndexedIndirect(cmd_, args->buffer, args->offset + offset, 1, 20);
-        else vk.vkCmdDrawIndirect(cmd_, args->buffer, args->offset + offset, 1, 16);
-    }
-    use(args);
-    record_draw("indirect");
+    with_ui_draw("indirect",[&](auto emit) __attribute__((noinline)) {
+        prepare_draw();
+        if (tracing) trace_draw(indexed ? "indexed-indirect" : "indirect", 0, 0, false);
+        if (pass_big_) note_big_draw(indexed ? "indexed-indirect" : "indirect", 0, 0, offset);
+        if (bound_pipeline_) {
+            ++pass_vk_draws_;
+            if (indexed) vk.vkCmdDrawIndexedIndirect(cmd_, args->buffer, args->offset + offset, 1, 20);
+            else vk.vkCmdDrawIndirect(cmd_, args->buffer, args->offset + offset, 1, 16);
+            emit();
+        }
+        use(args);
+        record_draw("indirect");
+    });
 }
 
 void Context::run_dispatch(uint32_t x, uint32_t y, uint32_t z, Buffer* indirect, uint32_t indirect_offset) {
@@ -2298,10 +2355,12 @@ void Context::run_dispatch(uint32_t x, uint32_t y, uint32_t z, Buffer* indirect,
     const StageBindings& sb = stage_[CS];
     for (const Shader::BindingInfo& b : cs->bindings) {
         if (b.space == 2 && b.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && b.slot < MAX_SRV && sb.srv[b.slot] && sb.srv[b.slot]->texture) {
+            ui_read(sb.srv[b.slot]->texture);
             settle(sb.srv[b.slot]->texture);
             transition_view(sb.srv[b.slot], srv_layout(sb.srv[b.slot]));
         }
         if (b.space == 3 && b.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && b.slot < MAX_UAV && uav_[b.slot] && uav_[b.slot]->texture) {
+            if (auto* chain = ui_chain(uav_[b.slot]->resource)) ui_fallback(chain,"compute_uav");
             settle(uav_[b.slot]->texture);
             transition_view(uav_[b.slot], VK_IMAGE_LAYOUT_GENERAL);
         }
@@ -2519,6 +2578,8 @@ void Context::timed_wait_for(Resource* r, uint32_t type, uint32_t flags) {
 }
 
 uint32_t Context::map(Resource* r, uint32_t sub, uint32_t type, uint32_t flags, d3d::MAPPED_SUBRESOURCE* out) {
+    if (ui_depth_chain(r)) { if (type == 1) ui_read(r); else ui_write(r); }
+    if (auto* chain = ui_chain(r)) if (chain->ui_active) ui_fallback(chain,"cpu_update_or_map");
     // Only staged CPU updates set last_write. DISCARD on a dynamic buffer gets fresh storage.
     if (r->last_write && !(r->kind == Kind::Buffer && static_cast<Buffer*>(r)->dynamic && type == d3d::MAP_WRITE_DISCARD)) {
         if (r->last_write == gpu.serial()) flush();
@@ -2802,6 +2863,7 @@ uint32_t guard_buffer_image(const char* site, const Texture* image, bool to_imag
 }  // namespace
 
 void Context::unmap(Resource* r, uint32_t sub) {
+    if (auto* chain = ui_chain(r)) if (chain->ui_active) ui_fallback(chain,"cpu_unmap");
     if (r->kind == Kind::Buffer) {
         auto* b = static_cast<Buffer*>(r);
         b->map_open = false;
@@ -2940,6 +3002,8 @@ void Context::upload_texture_initial(Texture* t, const d3d::SUBRESOURCE_DATA* da
 }
 
 void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box, const void* data, uint32_t row_pitch, uint32_t depth_pitch) {
+    if (ui_depth_chain(r)) ui_write(r);
+    if (auto* chain = ui_chain(r)) if (chain->ui_active) ui_fallback(chain,"cpu_update_or_map");
     if (!data) return;
     if (r->kind == Kind::Buffer) {
         auto* b = static_cast<Buffer*>(r);
@@ -3047,6 +3111,12 @@ void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box,
     }
     uint32_t pitch = row_bytes(storage, w), rows = row_count(storage, h);
     VkDeviceSize bytes = VkDeviceSize(pitch) * rows * d;
+    /* Explicit QA telemetry for the shared GFx A8 glyph atlas. Stable pages
+     * should stop uploading; log actual patch bytes, not allocation size. */
+    if (t->dxgi == 65 && t->width == 1024 && t->height == 1024 &&
+        property("debug.prey.ui_glyph_stats") == "1")
+        log("RDVK_UIATLAS_UPLOAD frame=%llu x=%u y=%u w=%u h=%u bytes=%llu",
+            (unsigned long long)frames,x,y,w,h,(unsigned long long)bytes);
     bool in_stream = t->last_use >= gpu.serial();
     std::unique_lock<std::mutex> lock;
     if (!in_stream) lock = gpu.upload_lock();
@@ -3064,7 +3134,7 @@ void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box,
     if (in_stream) {
         end_pass(PE_UPDATE_TEXTURE);
         cmd_ = gpu.cmd();
-        transition(t, range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        transition(t, range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, t->ui_transfer_serial == gpu.serial());
         barriers.flush(cmd_);
         vk.vkCmdCopyBufferToImage(cmd_, s.buffer, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         transition(t, range, final_layout);
@@ -3107,6 +3177,9 @@ VkDeviceSize linear_offset(const Texture* t, uint32_t sub, uint32_t x, uint32_t 
 
 void Context::copy_resource(Resource* dst, Resource* src) {
     if (!dst || !src) return;
+    ui_trace("copy_src",src); ui_trace("copy_dst",dst,true);
+    ui_read(src);
+    if (ui_copy(dst,0,0,0,0,src,0,nullptr)) return;
     end_pass(PE_COPY);
     cmd_ = gpu.cmd();
     if (dst->kind == Kind::Buffer && src->kind == Kind::Buffer) {
@@ -3220,6 +3293,9 @@ void Context::copy_resource(Resource* dst, Resource* src) {
 
 void Context::copy_region(Resource* dst, uint32_t dst_sub, uint32_t x, uint32_t y, uint32_t z, Resource* src, uint32_t src_sub, const d3d::BOX* box) {
     if (!dst || !src) return;
+    ui_trace("copy_region_src",src); ui_trace("copy_region_dst",dst,true);
+    ui_read(src);
+    if (ui_copy(dst,dst_sub,x,y,z,src,src_sub,box)) return;
     end_pass(PE_COPY_REGION);
     cmd_ = gpu.cmd();
     /* Earlier draws and dispatches read or write what this copy changes (D3D11 order). */
@@ -3460,4 +3536,5 @@ void Context::forget(Object* o) {
     }
     dirty_ = D_ALL;
 }
+#include "ui_composition.inc"
 }  // namespace rdvk

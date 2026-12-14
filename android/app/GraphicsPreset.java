@@ -15,6 +15,18 @@ final class GraphicsPreset {
             "(?im)^[\\t ]*(sys_spec(?:_\\w+)?)[\\t ]*=[\\t ]*([^\\s;]+)");
     private static final String PREVIOUS_DEFAULT = "2";
 
+    /** Resolution is a separate choice from quality, including profiles saved by older APKs.
+     * An explicit old 20% choice is intentional; only Auto/missing/invalid choices use 50%.
+     */
+    static int renderScale(String choice, int savedOverride) {
+        if (savedOverride >= 20 && savedOverride <= 100) return savedOverride;
+        if (choice != null) try {
+            int scale = Integer.parseInt(choice);
+            if (scale >= 20 && scale <= 100) return scale;
+        } catch (NumberFormatException ignored) { }
+        return 50;
+    }
+
     static String prepare(Path cfg, int defaultSpec, boolean migratePrevious) throws IOException {
         String original;
         try {

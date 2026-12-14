@@ -18,7 +18,8 @@ final class Diagnostics {
         return "Package: " + context.getPackageName() + "\nVersion: " + version + "\nGame: " + edition
             + "\nAndroid: " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")"
             + "\nABI: " + String.join(", ", Build.SUPPORTED_ABIS) + "\nGPU: " + gpu + "\nRenderer: " + renderer
-            + "\nTextures: " + textures + "\nLast error: " + (error == null || error.isEmpty() ? "none" : error);
+            + "\nTextures: " + textures + "\nLast error: " + CrashEvidence.redact(error == null || error.isEmpty() ? "none" : error)
+            + CrashEvidence.summary(context);
     }
 
     static boolean copy(Context context, String report) {

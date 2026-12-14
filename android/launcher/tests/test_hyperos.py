@@ -304,7 +304,7 @@ def tip_checks(root, folder):
     source = (root / "android/src/port/launcher/LauncherActivity.java").read_text(encoding="utf-8")
     on_create = method(source, "@Override protected void onCreate(")
     assert re.search(r"hyperosPending = state != null \? state\.getBoolean\(\"hyperosPending\"\)\s*: "
-                     r"!getIntent\(\)\.getBooleanExtra\(EXTRA_SHOW, false\) && !getIntent\(\)\.getBooleanExtra\(Launch\.EXTRA_PLAY, false\)"
+                     r"!\(this instanceof FrontendLaunch\) && !getIntent\(\)\.getBooleanExtra\(EXTRA_SHOW, false\) && !getIntent\(\)\.getBooleanExtra\(Launch\.EXTRA_PLAY, false\)"
                      r"\s*&& HyperOs\.due\(this, spec\);", on_create), "the tip is for a start from the icon only"
     assert 'state.putBoolean("hyperosPending", hyperosPending);' in method(source, "@Override protected void onSaveInstanceState(")
     shown = method(source, "private void showHyperOs(")
@@ -347,6 +347,10 @@ class Activity {
     boolean isFinishing(){return finishing;}boolean isDestroyed(){return false;}
 }
 public class HyperOsTipCheck extends Activity {
+    boolean launchForeground(){return true;}
+    boolean pendingFrontend(){return false;}
+    boolean pendingEditionSwitch(){return false;} void resumeEditionSwitch(){} void pauseEditionSwitch(){}
+    boolean awaitEditionExit(){return false;}
     boolean initializing,scanningFiles,autoLaunchPending,playRequestedPending,finishAfterLaunch,hyperosPending,autoResult,filesNeeded;
     Spec.Distribution texturePlay; int autoCalls,requestedCalls,tips,failed,renderers;final List<Integer> refreshed=new ArrayList<>();
     Object gpu=new Object(),ui=new Object(),hooks;Spec spec=new Spec();String busy;Spec.Distribution selected=new Spec.Distribution();

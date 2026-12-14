@@ -4,6 +4,7 @@
  */
 #define _GNU_SOURCE
 #include "prey_playtest.h"
+#include "prey_edition.h"
 #include "win64_threads.h"
 #include "win64_kernel.h"
 #include "win64_sync.h"
@@ -22,6 +23,9 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #define TLS_SLOTS 1088u
 #define STILL_ACTIVE 259u
@@ -35,6 +39,7 @@ struct thread_state {
     unsigned suspend_count;int published,started,attached,boundary,hidden_handle,registered,finishing;
     char guest_name[256];
     uint32_t exit_code;jmp_buf exit_boundary;
+    uint64_t priority_changes;
 };
 typedef struct critical_state {
     uint64_t address;pthread_mutex_t mutex;atomic_uint active;unsigned recursion;_Atomic pid_t owner;
@@ -61,6 +66,7 @@ static size_t default_stack_bytes=2*1024*1024;
 static size_t host_stack_bytes=16u*1024u*1024u;
 static int configured,process_ready;
 static _Thread_local thread_state *current;
+#include "win64_priority.inc"
 
 static _Noreturn void stop_thread(const char *what,int error) {
     fprintf(stderr,"STOP Win64 thread %s error=%d\n",what,error);fflush(stderr);_Exit(73);
@@ -183,10 +189,21 @@ static void *spin_sampler(void *unused) {
 }
 /* PREY_STALL (2026-11-21): two 5-minute soaks froze (presents stopped, main spinning, no STOP) and
  * the process was gone before a capture from outside.  When no frame was presented for 4 s, and
- * again at 8 s, dump every guest thread's stack (return addresses), the blocked kernel waits and
+ * again at 8 s and 16 s, dump every guest thread's stack (return addresses), the blocked kernel waits and
  * every native thread's state/wchan.  Locks are only tried: a stall inside one is itself the
- * answer.  A pause (HOME) or a long load shows the same way; the lines are diagnostics only. */
+ * answer. Known Android background pauses are excluded. Basic thread/return-PC,
+ * waiter and task evidence stays enabled; the bounded register/grid investigation is
+ * on by default and PREY_STALL_DETAIL=0 (or debug.prey.stall_detail=0) disables it. */
 extern int64_t prey_last_present_ns;
+extern int64_t prey_android_resumed_at_ns;
+static int stall_detail;
+/* Use the foreground epoch as a lower bound, even if HOME/resume happened
+ * entirely between watchdog ticks. This never requires another present. */
+static int64_t stall_idle_ns(int64_t now, int64_t last, int64_t resumed) {
+    if (!last || !resumed) return -1;
+    if (last < resumed) last = resumed;
+    return now >= last ? now - last : 0;
+}
 void win64_kernel_dump_waiters(const char *tag);
 static void stall_dump_tasks(const char *tag) {
     DIR *dir = opendir("/proc/self/task");
@@ -212,27 +229,29 @@ static void stall_dump_tasks(const char *tag) {
 }
 static void *stall_watch(void *unused) {
     (void)unused;
-    int64_t series = 0;
+    int64_t series = 0, foreground = 0;
     int dumps = 0;
     for (;;) {
         sleep(1);
         const int64_t last = __atomic_load_n(&prey_last_present_ns, __ATOMIC_RELAXED);
-        if (!last) continue;
+        const int64_t resumed = __atomic_load_n(&prey_android_resumed_at_ns, __ATOMIC_ACQUIRE);
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
-        const int64_t idle = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec - last;
-        if (last != series) { series = last; dumps = 0; }
-        if (dumps >= 2 || idle < (dumps ? 8000000000LL : 4000000000LL)) continue;
+        const int64_t idle = stall_idle_ns((int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec, last, resumed);
+        if (last != series || resumed != foreground || idle < 0) {
+            series = last; foreground = resumed; dumps = 0;
+        }
+        if (idle < 0) continue;
+        if (dumps >= 3 || idle < (4000000000LL << dumps)) continue;
         ++dumps;
-        prey_pt_flush_stall();
         char tag[16];
         snprintf(tag, sizeof tag, "stall%d", dumps);
         fprintf(stderr, "PREY_STALL %s idle_ms=%lld\n", tag, (long long)(idle / 1000000));
-        if (pthread_mutex_trylock(&threads_mutex)) fprintf(stderr, "PREY_STALL %s threads_mutex=busy\n", tag);
-        else { pthread_mutex_unlock(&threads_mutex); win64_threads_dump_guest(tag); }
+        win64_threads_dump_guest(tag);
         win64_kernel_dump_waiters(tag);
         stall_dump_tasks(tag);
         fflush(stderr);
+        prey_pt_flush_stall(); /* asynchronous; never waits on the writer */
     }
     return NULL;
 }
@@ -240,6 +259,14 @@ void win64_threads_watch_spins(void) {
     static int started;
     if (started) return;
     started = 1;
+    /* Detail is on by default (freezes in the field need the register/grid evidence);
+     * PREY_STALL_DETAIL=0 or debug.prey.stall_detail=0 turns it off. */
+    const char *detail = getenv("PREY_STALL_DETAIL");
+    stall_detail = !(detail && !strcmp(detail, "0"));
+#ifdef __ANDROID__
+    char value[PROP_VALUE_MAX];
+    if (__system_property_get("debug.prey.stall_detail", value) > 0) stall_detail = strcmp(value, "0") != 0;
+#endif
     pthread_t thread;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -252,35 +279,56 @@ void win64_threads_watch_spins(void) {
     if (created) fprintf(stderr, "PREY_STALL start_failed=%d\n", created);
     pthread_attr_destroy(&attr);
 }
-/* Diagnostic: one line per live guest thread with its rip and the first PreyDll .text values
- * found on its guest stack (likely return addresses, innermost first). The stack is read
- * while the thread runs, inside its own mapping only. */
+/* Snapshot CPU and bounds while the registry pins their owner. All safe
+ * stack reads, grid walks and output happen after releasing threads_mutex.
+ * A detached/unmapped stack simply makes process_vm_readv fail. */
+#include "prey_stall_grid.inc"
 void win64_threads_dump_guest(const char *tag) {
-    pthread_mutex_lock(&threads_mutex);
+    typedef struct { CPU cpu; pid_t tid; uint64_t low, bytes; char name[256]; } snapshot;
+    enum { SNAPSHOTS = 256 };
+    snapshot *snap = malloc(SNAPSHOTS * sizeof *snap);
+    if (!snap) { fprintf(stderr,"PREY_THREAD %s snapshot=oom\n",tag); return; }
+    int stall = !strncmp(tag,"stall",5), count = 0, truncated = 0;
+    if (stall) {
+        if (pthread_mutex_trylock(&threads_mutex)) {
+            free(snap); fprintf(stderr,"PREY_STALL %s threads_mutex=busy\n",tag); return;
+        }
+    } else pthread_mutex_lock(&threads_mutex);
     for (thread_state *state = states; state; state = state->next) {
         if (!state->published || state->finishing || !state->live || !state->tid) continue;
-        uint64_t rip = 0, rsp = 0;
-        memcpy(&rip, &state->live->rip, sizeof rip);
-        memcpy(&rsp, &state->live->rsp, sizeof rsp);
-        char line[1400];
-        int len = snprintf(line, sizeof line, "PREY_THREAD %s tid=%d name=%s rip=0x%" PRIx64 " rsp=0x%" PRIx64 " ret=",
-                           tag, (int)state->tid, state->guest_name[0] ? state->guest_name : "?", rip, rsp);
-        uint64_t top = state->stack_low + state->stack_bytes;
-        if (state->stack_low && state->stack_bytes && rsp >= state->stack_low && rsp < top) {
-            int found = 0;
-            for (uint64_t p = rsp; p + 8 <= top && p < rsp + 4096 && found < 16 && len < (int)sizeof line - 24; p += 8) {
-                uint64_t v = *(volatile uint64_t *)(uintptr_t)p;
-                if (v >= UINT64_C(0x180001000) && v < UINT64_C(0x181C72150)) {
-                    len += snprintf(line + len, sizeof line - (size_t)len, "%" PRIx64 ",", v);
-                    ++found;
-                }
-            }
-        } else {
-            len += snprintf(line + len, sizeof line - (size_t)len, "stack-unknown");
-        }
-        fprintf(stderr, "%s\n", line);
+        if (count == SNAPSHOTS) { truncated = 1; break; }
+        snapshot *item = &snap[count++];
+        memcpy(&item->cpu, state->live, sizeof item->cpu);
+        item->tid = state->tid; item->low = state->stack_low; item->bytes = state->stack_bytes;
+        memcpy(item->name, state->guest_name, sizeof item->name);
     }
     pthread_mutex_unlock(&threads_mutex);
+    if (truncated) fprintf(stderr,"PREY_THREAD %s snapshot_limit=%d\n",tag,SNAPSHOTS);
+    for (int i = 0; i < count; ++i) {
+        snapshot *item = &snap[i];
+        uint64_t rip = item->cpu.rip, rsp = item->cpu.rsp;
+        char line[1400];
+        int len = snprintf(line, sizeof line, "PREY_THREAD %s tid=%d name=%s rip=0x%" PRIx64 " rsp=0x%" PRIx64 " ret=",
+                           tag, (int)item->tid, item->name[0] ? item->name : "?", rip, rsp);
+        unsigned char stack[4096];
+        if (item->low && item->bytes && rsp >= item->low && rsp - item->low < item->bytes) {
+            uint64_t remaining = item->bytes - (rsp - item->low);
+            size_t bytes = remaining < sizeof stack ? (size_t)remaining : sizeof stack;
+            if (stall_grid_read(rsp, stack, bytes)) {
+                int found = 0;
+                for (size_t off = 0; off + 8 <= bytes && found < 16 && len < (int)sizeof line - 24; off += 8) {
+                    uint64_t v; memcpy(&v, stack + off, sizeof v);
+                    if (v >= UINT64_C(0x180001000) && v < UINT64_C(0x181C72150)) {
+                        len += snprintf(line + len, sizeof line - (size_t)len, "%" PRIx64 ",", v);
+                        ++found;
+                    }
+                }
+            } else len += snprintf(line + len, sizeof line - (size_t)len, "stack-unreadable");
+        } else len += snprintf(line + len, sizeof line - (size_t)len, "stack-unknown");
+        fprintf(stderr, "%s\n", line);
+        if (stall && stall_detail) stall_grid_dump(tag,(int)item->tid,&item->cpu);
+    }
+    free(snap);
 }
 static void prepare_tls(thread_state *state) {
     state->tls_first=(uint64_t *)((unsigned char *)host.teb_current()+0x1480);
@@ -499,7 +547,7 @@ void win64_critical_restore_depth(uint64_t address, int depth) {
 }
 static atomic_ullong bank_thread_parameter;
 void win64_threads_note_bank_thread(uint64_t start, uint64_t parameter) {
-    if(start==UINT64_C(0x181A20D60))
+    if(start==prey_edition()->addresses.bank_thread)
         atomic_store_explicit(&bank_thread_parameter,parameter,memory_order_release);
 }
 uint64_t win64_threads_bank_parameter(void) {
@@ -608,7 +656,7 @@ int win64_threads_call(CPU *c,const char *name) {
             int priority=(int32_t)c->rdx,nice_value;
             if(priority>=-2&&priority<=2)nice_value=-priority*2;else if(priority==-15)nice_value=19;else if(priority==15)nice_value=-20;
             else{pthread_mutex_unlock(&threads_mutex);win64_kernel_thread_release(token);c->rax=failure(87,0);return 1;}
-            int result=setpriority(PRIO_PROCESS,(id_t)tid,nice_value),saved_errno=errno;
+            int result=priority_set_locked(state,nice_value),saved_errno=errno;
             pthread_mutex_unlock(&threads_mutex);win64_kernel_thread_release(token);c->rax=result?failure(saved_errno==EACCES||saved_errno==EPERM?5:87,0):1;return 1;
         }
         uint64_t old=0;int status=apply_thread_affinity(c,state,tid,&old);

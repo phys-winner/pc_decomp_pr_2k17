@@ -1,8 +1,9 @@
 /* DXGI swap chain of the native device: the engine renders into a private back buffer texture,
  * Present copies it into an Android Vulkan swap chain image of the same size (the Android
- * compositor scales a smaller buffer to the window, as with DXVK).  With "Upscaling" = FSR the
- * swap chain has the window size and an AMD FSR 1 EASU pass draws the back buffer into it (FSR 3
+ * compositor scales a smaller buffer to the window, as with DXVK).  With "Upscaling" = FSR 1 or SGSR 1 the
+ * swap chain has the window size and a single spatial pass draws the back buffer into it (FSR 3
  * of the DXVK path is not available here and uses FSR 1). */
+#include "native_worker.h"
 #include <dlfcn.h>
 #include <cerrno>
 #include <cstdlib>
@@ -13,6 +14,9 @@
 #include <iterator>
 #include <atomic>
 #include <thread>
+#include <memory>
+#include <cmath>
+#include <chrono>
 #include "context.h"
 #include "geometry.h"
 #include "present.h"
@@ -29,11 +33,13 @@ extern "C" void frostpunk_frame_profile_present(const void* presenter, uint64_t 
 namespace rdvk {
 namespace {
 uint64_t now_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec); }
+#include "screenshot.inc"
 
-/* The Graphics row "Upscaling" (port_settings.c): 0 bilinear by the compositor, 1 FSR 1, 2 FSR 3. */
+/* Upscaling: 0 bilinear, 1 FSR 1, legacy 2 FSR 3 (FSR 1 fallback), 3 SGSR 1. */
 int upscaler_mode() {
     static int (*const get)() = reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "frostpunk_dxvk_upscaler"));
     int mode = get ? get() : 0;
+    if (mode == 3) return 3;  /* SGSR 1; keep legacy mode 2 mapped to FSR 1. */
     if (mode == 2) {
         static bool logged = false;
         if (!logged) { logged = true; log("RDVK_UPSCALER FSR 3 is not available on the native renderer; using FSR 1"); }
@@ -50,49 +56,64 @@ struct FsrPass {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t width = 0, height = 0;
-    bool half = false;   /* the FP16 EASU shader */
-} fsr;
+    bool ready = false;
+    bool half = false;   /* FP16 filter arithmetic */
+} fsr, sgsr, fsr_ui, sgsr_ui;
 
 VkShaderModule shader_module(const uint32_t* code, size_t bytes) {
     VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     info.codeSize = bytes;
     info.pCode = code;
     VkShaderModule module = VK_NULL_HANDLE;
-    vk_check(vk.vkCreateShaderModule(gpu.device, &info, nullptr, &module), "vkCreateShaderModule(present)");
+    if (vk.vkCreateShaderModule(gpu.device, &info, nullptr, &module) != VK_SUCCESS) return VK_NULL_HANDLE;
     return module;
 }
 
-/* The EASU pipeline for this output format and size (specialization constants 3 and 4). */
-bool fsr_ready(VkFormat format, uint32_t width, uint32_t height) {
+/* Spatial pipeline for this output format and size (specialization constants 3 and 4). */
+bool fsr_ready(VkFormat format, uint32_t width, uint32_t height, bool use_sgsr = false, bool composition = false) {
+    FsrPass& fsr = composition ? (use_sgsr ? sgsr_ui : fsr_ui) : (use_sgsr ? sgsr : rdvk::fsr);
     if (!gpu.caps.push_descriptor) return false;
-    if (!fsr.layout) {
+    if (!fsr.ready) {
+        auto initialize = [&]() -> bool {
         VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo set{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         set.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
         set.bindingCount = 1;
         set.pBindings = &binding;
-        vk_check(vk.vkCreateDescriptorSetLayout(gpu.device, &set, nullptr, &fsr.set_layout), "vkCreateDescriptorSetLayout(fsr)");
+        if (vk.vkCreateDescriptorSetLayout(gpu.device,&set,nullptr,&fsr.set_layout) != VK_SUCCESS) return false;
         VkPushConstantRange push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
         VkPipelineLayoutCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         info.setLayoutCount = 1; info.pSetLayouts = &fsr.set_layout;
         info.pushConstantRangeCount = 1; info.pPushConstantRanges = &push;
-        vk_check(vk.vkCreatePipelineLayout(gpu.device, &info, nullptr, &fsr.layout), "vkCreatePipelineLayout(fsr)");
+        if (vk.vkCreatePipelineLayout(gpu.device,&info,nullptr,&fsr.layout) != VK_SUCCESS) return false;
         VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sampler.magFilter = sampler.minFilter = VK_FILTER_LINEAR;
         sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         sampler.maxLod = 0.25f;
-        vk_check(vk.vkCreateSampler(gpu.device, &sampler, nullptr, &fsr.sampler), "vkCreateSampler(fsr)");
-        fsr.vs = shader_module(kFullscreenVert, sizeof(kFullscreenVert));
+        if (vk.vkCreateSampler(gpu.device,&sampler,nullptr,&fsr.sampler) != VK_SUCCESS) return false;
+        fsr.vs = use_sgsr ? shader_module(kSgsr1Vert, sizeof(kSgsr1Vert)) : shader_module(kFullscreenVert, sizeof(kFullscreenVert));
         /* FP16 EASU where the device has shaderFloat16. debug.prey.fsr_half=0, or the
          * fixed Adreno 8xx policy, keeps FP32. */
         fsr.half = a8xx_fsr_half(gpu.caps.shader_float16) != 0;
-        fsr.fs = fsr.half ? shader_module(kFsr1EasuHFrag, sizeof(kFsr1EasuHFrag)) : shader_module(kFsr1EasuFrag, sizeof(kFsr1EasuFrag));
+        fsr.fs = use_sgsr ? (fsr.half ? shader_module(kSgsr1HFrag, sizeof(kSgsr1HFrag)) : shader_module(kSgsr1Frag, sizeof(kSgsr1Frag))) : fsr.half ? shader_module(kFsr1EasuHFrag, sizeof(kFsr1EasuHFrag)) : shader_module(kFsr1EasuFrag, sizeof(kFsr1EasuFrag));
+        return fsr.vs && fsr.fs;
+        };
+        if (!initialize()) {
+            if (fsr.vs) vk.vkDestroyShaderModule(gpu.device,fsr.vs,nullptr);
+            if (fsr.fs) vk.vkDestroyShaderModule(gpu.device,fsr.fs,nullptr);
+            if (fsr.sampler) vk.vkDestroySampler(gpu.device,fsr.sampler,nullptr);
+            if (fsr.layout) vk.vkDestroyPipelineLayout(gpu.device,fsr.layout,nullptr);
+            if (fsr.set_layout) vk.vkDestroyDescriptorSetLayout(gpu.device,fsr.set_layout,nullptr);
+            fsr = FsrPass{};
+            return false;
+        }
+        fsr.ready = true;
     }
     if (fsr.pipeline && fsr.format == format && fsr.width == width && fsr.height == height) return true;
     if (fsr.pipeline) { VkPipeline old = fsr.pipeline; gpu.defer([old] { vk.vkDestroyPipeline(gpu.device, old, nullptr); }); fsr.pipeline = VK_NULL_HANDLE; }
-    uint32_t constants[2] = {width, height};
-    VkSpecializationMapEntry entries[2] = {{3, 0, 4}, {4, 4, 4}};
-    VkSpecializationInfo spec{2, entries, sizeof(constants), constants};
+    uint32_t constants[3] = {width, height, composition ? 1u : 0u};
+    VkSpecializationMapEntry entries[3] = {{3, 0, 4}, {4, 4, 4}, {5, 8, 4}};
+    VkSpecializationInfo spec{3, entries, sizeof(constants), constants};
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = fsr.vs; stages[0].pName = "main";
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = fsr.fs; stages[1].pName = "main"; stages[1].pSpecializationInfo = &spec;
@@ -124,18 +145,41 @@ bool fsr_ready(VkFormat format, uint32_t width, uint32_t height) {
         return false;
     }
     fsr.format = format; fsr.width = width; fsr.height = height;
-    log("RDVK_FSR1 EASU pipeline %ux%u format=%d precision=%s", width, height, int(format), fsr.half ? "fp16" : "fp32");
+    log("RDVK_UPSCALE %s pipeline %ux%u format=%d precision=%s", use_sgsr ? "sgsr1-edge" : "fsr1-easu", width, height, int(format), fsr.half ? "fp16" : "fp32");
     return true;
 }
 
+void spatial_draw(VkCommandBuffer cmd, const FsrPass& pass, VkImageView source_view,
+                  uint32_t sw, uint32_t sh, VkImageView output_view, uint32_t dw, uint32_t dh) {
+    VkRenderingAttachmentInfo target{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    target.imageView = output_view; target.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    target.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; target.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    rendering.renderArea = VkRect2D{{0,0},{dw,dh}}; rendering.layerCount = 1;
+    rendering.colorAttachmentCount = 1; rendering.pColorAttachments = &target;
+    vk.vkCmdBeginRendering(cmd,&rendering);
+    vk.vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pass.pipeline);
+    VkViewport viewport{0,0,float(dw),float(dh),0,1}; VkRect2D scissor{{0,0},{dw,dh}};
+    vk.vkCmdSetViewport(cmd,0,1,&viewport); vk.vkCmdSetScissor(cmd,0,1,&scissor);
+    VkDescriptorImageInfo image{pass.sampler,source_view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstBinding = 0; write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &image;
+    vk.vkCmdPushDescriptorSetKHR(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pass.layout,0,1,&write);
+    uint32_t source[4] = {0,0,sw,sh};
+    vk.vkCmdPushConstants(cmd,pass.layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof source,source);
+    vk.vkCmdDraw(cmd,3,1,0,0); vk.vkCmdEndRendering(cmd);
+}
+
 void destroy_swapchain(SwapChainObject* s) {
+    /* WSI lifetime is independent of the composed guest attachments. */
     if (s->swapchain || s->surface) gpu.wait_idle();
     for (VkSemaphore& x : s->acquire) if (x) { vk.vkDestroySemaphore(gpu.device, x, nullptr); x = VK_NULL_HANDLE; }
     for (VkSemaphore& x : s->rendered) if (x) vk.vkDestroySemaphore(gpu.device, x, nullptr);
     s->rendered.clear();
     for (VkImageView v : s->views) vk.vkDestroyImageView(gpu.device, v, nullptr);
     s->views.clear();
-    if (s->back_view) vk.vkDestroyImageView(gpu.device, s->back_view, nullptr);
+    if (s->back_view) { VkImageView old = s->back_view; gpu.defer([old] { vk.vkDestroyImageView(gpu.device,old,nullptr); }); }
     s->back_view = VK_NULL_HANDLE;
     s->back_view_of = nullptr;
     s->images.clear();
@@ -147,6 +191,11 @@ void destroy_swapchain(SwapChainObject* s) {
     s->window = nullptr;
 }
 
+bool ui_native_surface(SwapChainObject* s) {
+    int w = 0, h = 0, percent = ui_percent();
+    return percent && ui_hook_state() && ui_native_size(w,h) &&
+        (prey_ui_extent(w,s->width,percent) > s->width || prey_ui_extent(h,s->height,percent) > s->height);
+}
 bool create_swapchain(SwapChainObject* s) {
     if (!s->window) {
         uint64_t generation = 0;
@@ -196,7 +245,8 @@ bool create_swapchain(SwapChainObject* s) {
      * real currentExtent (the window is not laid out yet). Differing sizes take the blit below. */
     const bool current_known = caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.height != 0xFFFFFFFFu &&
                                caps.currentExtent.width > 0 && caps.currentExtent.height > 0;
-    if (current_known && rdvk_guards().swapfull) extent = caps.currentExtent;
+    s->ui_surface_native = ui_native_surface(s);
+    if (current_known && (rdvk_guards().swapfull || s->ui_surface_native)) extent = caps.currentExtent;
     else if (s->upscaler && caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > s->width && caps.currentExtent.height > s->height)
         extent = caps.currentExtent;
     s->out_width = extent.width; s->out_height = extent.height;
@@ -205,6 +255,7 @@ bool create_swapchain(SwapChainObject* s) {
     info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+    s->transform = info.preTransform;
     info.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
     info.presentMode = mode;
     info.clipped = VK_TRUE;
@@ -222,6 +273,9 @@ bool create_swapchain(SwapChainObject* s) {
     s->swapchain = swapchain;
     s->recreate = false;
     s->format = chosen.format;
+    s->color_space = chosen.colorSpace;
+    /* Prepare on swapchain creation, before recording the first presentation draw. */
+    if (s->upscaler) fsr_ready(s->format, s->out_width, s->out_height, s->upscaler == 3);
     vk.vkGetSwapchainImagesKHR(gpu.device, swapchain, &count, nullptr);
     s->images.resize(count);
     vk.vkGetSwapchainImagesKHR(gpu.device, swapchain, &count, s->images.data());
@@ -240,6 +294,11 @@ bool create_swapchain(SwapChainObject* s) {
     for (VkSemaphore& x : s->acquire) if (!x) vk_check(vk.vkCreateSemaphore(gpu.device, &si, nullptr, &x), "vkCreateSemaphore");
     log("RDVK_SWAPCHAIN %ux%u images=%u format=%d mode=%d transform=0x%x generation=%llu back=%ux%u upscaler=%d", s->out_width, s->out_height,
         count, int(s->format), int(mode), unsigned(info.preTransform), (unsigned long long)s->generation, s->width, s->height, s->upscaler);
+    int native_w = 0, native_h = 0; ui_native_size(native_w,native_h);
+    int percent = ui_percent();
+    log("RDVK_UISCALE render=%ux%u interface=%ux%u surface=%ux%u upscaler=%d hook=%d percent=%d",
+        s->width,s->height,prey_ui_extent(native_w,s->width,percent),prey_ui_extent(native_h,s->height,percent),
+        s->out_width,s->out_height,s->upscaler,ui_hook_state(),percent);
     /* Same marker as DXVK's presenter: the measurement tools wait for it at the title screen. */
     log("info:  Presenter: Actual swap chain properties:");
     if (host->render_log) {
@@ -274,6 +333,85 @@ VkFilter present_blit_filter(VkFormat format) {
 }
 }  // namespace
 
+void screenshot_retire() {
+    std::shared_ptr<ScreenshotFrame> unused;
+    {std::lock_guard lock(screenshot_prepare_mutex);
+     unused=std::move(screenshot_prepared);screenshot_prepared_ready=false;
+     for(auto &weak:screenshot_recorded)if(auto capture=weak.lock())if(capture->serial>=gpu.serial()) {capture->cancelled=true;capture->fail();}
+    }
+    if(unused){screenshot_preparing=false;unused->fail();}
+    gpu.retire_completed();
+}
+
+
+SwapChainObject* ui_chain(Resource* resource) {
+    return resource ? resource->ui_owner.load(std::memory_order_acquire) : nullptr;
+}
+SwapChainObject* ui_depth_chain(Resource* resource) {
+    auto* chain = resource ? resource->ui_depth_owner : nullptr;
+    return chain && chain->ui_active ? chain : nullptr;
+}
+void ui_release(SwapChainObject* chain) {
+    for (auto& pair : chain->ui_views) release(pair.second);
+    chain->ui_views.clear();
+    release(chain->ui_base_view); chain->ui_base_view = nullptr;
+    for (auto& depth : chain->ui_depths) {
+        depth.source->ui_depth_owner = nullptr;
+        release(depth.view); release(depth.image); release(depth.source);
+    }
+    chain->ui_depths.clear();
+    if (chain->ui_image && atoi(property("debug.prey.ui_trace").c_str()) > 0)
+        log("RDVK_UISCALE_IMAGE retire=%p extent=%ux%u serial=%llu",
+            (void*)chain->ui_image,chain->ui_width,chain->ui_height,(unsigned long long)gpu.serial());
+    release(chain->ui_image); chain->ui_image = nullptr;
+    chain->ui_active = false; chain->ui_blocked = false;
+    chain->ui_width = chain->ui_height = 0;
+}
+Texture* ui_attachment(uint32_t w, uint32_t h, uint32_t dxgi, VkFormat fmt, VkImageAspectFlags aspect) {
+    VkFormatProperties support{};
+    vk.vkGetPhysicalDeviceFormatProperties(gpu.physical,fmt,&support);
+    const auto needed = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    if ((support.optimalTilingFeatures & needed) != needed) return nullptr;
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        (aspect == VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    VkImageFormatProperties props{};
+    if (vk.vkGetPhysicalDeviceImageFormatProperties(gpu.physical,fmt,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,usage,0,&props) != VK_SUCCESS ||
+        w > props.maxExtent.width || h > props.maxExtent.height) return nullptr;
+    auto* image = new Texture(Kind::Texture2D);
+    image->ui_attachment = true;
+    image->width = w; image->height = h; image->dxgi = dxgi; image->vk_format = fmt; image->aspect = aspect;
+    image->bind = aspect == VK_IMAGE_ASPECT_COLOR_BIT ? d3d::BIND_RENDER_TARGET | d3d::BIND_SHADER_RESOURCE : d3d::BIND_DEPTH_STENCIL;
+    image->layouts.assign(1,VK_IMAGE_LAYOUT_UNDEFINED);
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D; info.format = fmt; info.extent = {w,h,1};
+    info.mipLevels = info.arrayLayers = 1; info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL; info.usage = usage;
+    VkFormat formats[8]; uint32_t count = aspect == VK_IMAGE_ASPECT_COLOR_BIT ? view_format_list(dxgi,fmt,formats) : 0;
+    VkImageFormatListCreateInfo list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    if (count > 1) { list.viewFormatCount = count; list.pViewFormats = formats; info.pNext = &list; info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; }
+    if (vk.vkCreateImage(gpu.device,&info,nullptr,&image->image) != VK_SUCCESS) { delete image; return nullptr; }
+    VkMemoryRequirements req; vk.vkGetImageMemoryRequirements(gpu.device,image->image,&req);
+    image->memory = gpu.memory.try_allocate(req);
+    if (!image->memory.memory || vk.vkBindImageMemory(gpu.device,image->image,image->memory.memory,0) != VK_SUCCESS) {
+        vk.vkDestroyImage(gpu.device,image->image,nullptr); gpu.memory.release(image->memory); delete image; return nullptr;
+    }
+    if (atoi(property("debug.prey.ui_trace").c_str()) > 0)
+        log("RDVK_UISCALE_IMAGE create=%p extent=%ux%u aspect=%u serial=%llu",
+            (void*)image,w,h,(unsigned)aspect,(unsigned long long)gpu.serial());
+    return image;
+}
+View* ui_attachment_view(Texture* image, Kind kind, uint32_t dxgi, VkFormat fmt, bool ro_depth, bool ro_stencil) {
+    if (!image) return nullptr;
+    auto* view = new View(kind);
+    view->texture = image; view->resource = image; view->width = image->width; view->height = image->height;
+    view->format = fmt; view->dxgi = dxgi; view->range = {image->aspect,0,1,0,1};
+    view->read_only_depth = ro_depth; view->read_only_stencil = ro_stencil;
+    VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    info.image = image->image; info.viewType = VK_IMAGE_VIEW_TYPE_2D; info.format = fmt; info.subresourceRange = view->range;
+    if (vk.vkCreateImageView(gpu.device,&info,nullptr,&view->view) != VK_SUCCESS) { delete view; return nullptr; }
+    add_ref(image); return view;
+}
+
 SwapChainObject* swapchain_create(uint64_t hwnd, const d3d::SWAP_CHAIN_DESC1& desc) {
     auto* s = new SwapChainObject();
     s->hwnd = hwnd;
@@ -284,13 +422,17 @@ SwapChainObject* swapchain_create(uint64_t hwnd, const d3d::SWAP_CHAIN_DESC1& de
     t.Width = s->width; t.Height = s->height; t.MipLevels = 1; t.ArraySize = 1; t.Format = desc.Format ? desc.Format : 28;
     t.SampleDesc.Count = 1; t.Usage = d3d::USAGE_DEFAULT; t.BindFlags = d3d::BIND_RENDER_TARGET | d3d::BIND_SHADER_RESOURCE;
     if (create_texture(2, &t, nullptr, &s->back) != d3d::HR_S_OK) stop("back buffer %ux%u", s->width, s->height);
+    s->back->ui_owner.store(s,std::memory_order_release);
+    ui_enabled.store(ui_native_surface(s),std::memory_order_relaxed);
     /* The first Present supplies the interval for the initial WSI chain. */
     return s;
 }
 
 uint32_t swapchain_resize(SwapChainObject* s, uint32_t width, uint32_t height, uint32_t format) {
+    g_ctx.ui_drain_depth(s);
     g_ctx.flush();
     gpu.wait_idle();
+    ui_release(s);
     // ResizeBuffers replaces the guest texture even when the WSI extent is unchanged.
     s->resized |= (width && width != s->width) || (height && height != s->height);
     if (width) s->width = width;
@@ -300,20 +442,53 @@ uint32_t swapchain_resize(SwapChainObject* s, uint32_t width, uint32_t height, u
     if (s->back_view) vk.vkDestroyImageView(gpu.device, s->back_view, nullptr);
     s->back_view = VK_NULL_HANDLE;
     s->back_view_of = nullptr;
+    if (s->back) s->back->ui_owner.store(nullptr,std::memory_order_release);
     release(s->back);
     s->back = nullptr;
     d3d::TEXTURE2D_DESC t{};
     t.Width = s->width; t.Height = s->height; t.MipLevels = 1; t.ArraySize = 1; t.Format = s->desc.Format ? s->desc.Format : 28;
     t.SampleDesc.Count = 1; t.Usage = d3d::USAGE_DEFAULT; t.BindFlags = d3d::BIND_RENDER_TARGET | d3d::BIND_SHADER_RESOURCE;
     if (create_texture(2, &t, nullptr, &s->back) != d3d::HR_S_OK) stop("back buffer %ux%u", s->width, s->height);
+    s->back->ui_owner.store(s,std::memory_order_release);
+    s->ui_poll_frame = UINT64_MAX;
+    ui_enabled.store(ui_native_surface(s),std::memory_order_relaxed);
     return d3d::HR_S_OK;
 }
 
 void swapchain_destroy(Object* o) {
     auto* s = static_cast<SwapChainObject*>(o);
+    g_ctx.ui_drain_depth(s);
+    ui_release(s);
     destroy_swapchain(s);
+    if (s->back) s->back->ui_owner.store(nullptr,std::memory_order_release);
     release(s->back);
     delete s;
+}
+
+bool Context::ui_resolve_scene(SwapChainObject* s) {
+    int mode = upscaler_mode();
+    if (!s->ui_base_view) s->ui_base_view = ui_attachment_view(s->ui_image,Kind::Rtv,s->back->dxgi,s->back->vk_format);
+    View* target = s->ui_base_view;
+    if (!target) return false;
+    if (!mode) return ui_blit(s->ui_image,s->back,VK_IMAGE_ASPECT_COLOR_BIT);
+    if (!fsr_ready(target->format,s->ui_width,s->ui_height,mode == 3,true)) return false;
+    if (!s->back_view) {
+        VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        info.image = s->back->image; info.format = s->back->vk_format; info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+        if (vk.vkCreateImageView(gpu.device,&info,nullptr,&s->back_view) != VK_SUCCESS) return false;
+        s->back_view_of = s->back;
+    }
+    end_pass(PE_OTHER); cmd_ = gpu.cmd(); settle(s->back);
+    transition(s->back,{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1},VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    transition(s->ui_image,{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1},VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,true);
+    flush_barriers();
+    spatial_draw(cmd_,mode == 3 ? sgsr_ui : fsr_ui,s->back_view,s->width,s->height,target->view,s->ui_width,s->ui_height);
+    /* A subsequent LOAD/blend is a new render pass, including on devices that
+     * leave attachments in their previous layout. Publish the spatial writes. */
+    transition(s->ui_image,{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1},VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,true);
+    use(s->back); use(s->ui_image); reset_command_state();
+    return true;
 }
 
 /* Frame limiter (PERF-PLAN 2.4): launcher option "fps_limit" (PORT_OPTION_FPS_LIMIT 60/45/40/30, 0 = off;
@@ -324,12 +499,23 @@ void swapchain_destroy(Object* o) {
 static void frame_limit() {
     static int limit = -1;
     static int64_t next_ns = 0;
-    if (limit < 0) {
+    static time_t last_poll;
+    timespec polling; clock_gettime(CLOCK_MONOTONIC, &polling);
+    time_t poll = polling.tv_sec;
+    if (limit < 0 || poll != last_poll) {
+        last_poll = poll;
+        int old_limit = limit;
         std::string p = property("debug.prey.fpslimit");
         const char* env = getenv("PORT_OPTION_FPS_LIMIT");
         limit = !p.empty() ? atoi(p.c_str()) : env && *env ? atoi(env) : 60;
         if (limit < 0 || limit > 240) limit = 60;
-        log("RDVK_FPS_LIMIT limit=%d", limit);
+        if (limit != old_limit) { next_ns = 0; log("RDVK_FPS_LIMIT limit=%d", limit); }
+        using Target = void (*)(double);
+        static auto target = reinterpret_cast<Target>(dlsym(RTLD_DEFAULT, "prey_sched_frame_target"));
+        const char *hz = getenv("PREY_DISPLAY_HZ");
+        double display = hz ? atof(hz) : 60.0;
+        if (display < 1 || display > 1000) display = 60.0;
+        if (target) target(limit ? double(limit) : display);
     }
     if (!limit) return;
     const int64_t period = 1000000000LL / limit;
@@ -356,7 +542,7 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
     VkCommandBuffer cmd = gpu.cmd();
     cmd_ = cmd;
     settle_all();   /* held clears nothing used this frame (the back buffer among them) */
-    sweep_attachments();
+    sweep_attachments(s ? (s->ui_active ? s->ui_image : s->back) : nullptr);
     bool presented = false;
     const bool mode_changed = s && s->active_mode != (interval ? VK_PRESENT_MODE_FIFO_KHR : s->unsynced_mode);
     if (s && (!s->swapchain || s->recreate || window_changed(s) || upscaler_mode() != s->upscaler)) {
@@ -367,7 +553,7 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
             cmd = cmd_ = gpu.cmd();
         }
         create_swapchain(s);
-    } else if (s && (s->resized || mode_changed)) {
+    } else if (s && (s->resized || mode_changed || ui_native_surface(s) != s->ui_surface_native)) {
         flush_barriers();
         gpu.submit();
         gpu.wait_idle();
@@ -388,9 +574,12 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
         }
         if (result == VK_ERROR_DEVICE_LOST) renderer_failure(true, "vkAcquireNextImageKHR: VK_ERROR_DEVICE_LOST (%d)", int(result));
         if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
-            Texture* back = s->back;
-            bool upscale = s->upscaler && (s->out_width > back->width || s->out_height > back->height) &&
-                           index < s->views.size() && fsr_ready(s->format, s->out_width, s->out_height);
+            Texture* back = s->ui_active ? s->ui_image : s->back;
+            FsrPass& fsr = s->upscaler == 3 ? sgsr : rdvk::fsr;
+            if (!s->ui_active && s->upscaler) fsr_ready(s->format,s->out_width,s->out_height,s->upscaler == 3);
+            bool upscale = !s->ui_active && s->upscaler && (s->out_width > back->width || s->out_height > back->height) &&
+                           index < s->views.size() && fsr.pipeline && fsr.format == s->format &&
+                           fsr.width == s->out_width && fsr.height == s->out_height;
             if (upscale && s->back_view_of != back) {
                 if (s->back_view) { VkImageView old = s->back_view; gpu.defer([old] { vk.vkDestroyImageView(gpu.device, old, nullptr); }); }
                 VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -400,52 +589,37 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
                 s->back_view_of = back;
             }
             const uint32_t present_q0 = gpu.timestamp(cmd);   /* debug.prey.gputime: cost of the EASU pass or blit */
+            auto capture = screenshot_ready(s);
+            if (host->screenshot_take) {
+                uint32_t id = host->screenshot_take();
+                if (id) screenshot_prepare(id,s);
+            }
+            /* A dedicated composition image works even when the surface forbids TRANSFER_SRC.
+             * Both paths render exactly the same post-upscale image, then copy it to the surface. */
+            VkImage output = capture ? capture->image : s->images[index];
+            VkImageView output_view = capture ? capture->view : s->views[index];
             if (upscale) {
-                /* FSR 1 EASU from the back buffer into the window-size swap chain image. */
+                /* Selected spatial upscaler into the same window-size, pre-transformed target. */
                 transition(back, VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
                 b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
                 b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                b.image = s->images[index];
+                b.image = output;
                 b.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 barrier(b, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
                 flush_barriers();
-                VkRenderingAttachmentInfo target{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-                target.imageView = s->views[index];
-                target.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                target.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-                target.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-                VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
-                rendering.renderArea = VkRect2D{{0, 0}, {s->out_width, s->out_height}};
-                rendering.layerCount = 1;
-                rendering.colorAttachmentCount = 1;
-                rendering.pColorAttachments = &target;
-                vk.vkCmdBeginRendering(cmd, &rendering);
-                vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fsr.pipeline);
-                VkViewport viewport{0.0f, 0.0f, float(s->out_width), float(s->out_height), 0.0f, 1.0f};
-                VkRect2D scissor{{0, 0}, {s->out_width, s->out_height}};
-                vk.vkCmdSetViewport(cmd, 0, 1, &viewport);
-                vk.vkCmdSetScissor(cmd, 0, 1, &scissor);
-                VkDescriptorImageInfo image{fsr.sampler, s->back_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                write.dstBinding = 0; write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                write.pImageInfo = &image;
-                vk.vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fsr.layout, 0, 1, &write);
-                uint32_t source[4] = {0, 0, back->width, back->height};
-                vk.vkCmdPushConstants(cmd, fsr.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(source), source);
-                vk.vkCmdDraw(cmd, 3, 1, 0, 0);
-                vk.vkCmdEndRendering(cmd);
+                spatial_draw(cmd,fsr,s->back_view,back->width,back->height,output_view,s->out_width,s->out_height);
                 b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
                 b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT; b.dstAccessMask = 0;
-                vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+                if (!capture) vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
             } else {
             transition(back, VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            b.image = s->images[index];
+            b.image = output;
             b.subresourceRange = VkImageSubresourceRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             barrier(b, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             flush_barriers();
@@ -455,7 +629,7 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
                 copy.srcSubresource = copy.dstSubresource = VkImageSubresourceLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 copy.extent = VkExtent3D{s->out_width, s->out_height, 1};
                 if (guard_copy("present", copy_span(back), 0, swap_span, 0, copy.srcOffset, copy.dstOffset, copy.extent))
-                    vk.vkCmdCopyImage(cmd, back->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+                    vk.vkCmdCopyImage(cmd, back->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
             } else {
                 /* Sizes differ (upscaler, or swapfull sizing the chain to currentExtent): scale, do not copy. */
                 VkImageBlit blit{};
@@ -463,24 +637,28 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
                 blit.srcOffsets[1] = VkOffset3D{int32_t(back->width), int32_t(back->height), 1};
                 blit.dstOffsets[1] = VkOffset3D{int32_t(s->out_width), int32_t(s->out_height), 1};
                 if (guard_blit("present", copy_span(back), 0, swap_span, 0, blit))
-                    vk.vkCmdBlitImage(cmd, back->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                    vk.vkCmdBlitImage(cmd, back->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                                       present_blit_filter(back->vk_format));
             }
             b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
             b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = 0;
-            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+            if (!capture) vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
             }
-            gpu.timing_note(present_q0, gpu.timestamp(cmd), upscale ? 0x46535231ull : 0x424C4954ull,
-                            upscale ? (fsr.half ? "present fsr1-easu fp16" : "present fsr1-easu fp32") : "present blit", 1);
+            if (capture) screenshot_record(cmd, capture, s->images[index], upscale);
+            gpu.timing_note(present_q0, gpu.timestamp(cmd), upscale ? (s->upscaler == 3 ? 0x53475352ull : 0x46535231ull) : 0x424C4954ull,
+                            upscale ? (s->upscaler == 3 ? (fsr.half ? "present sgsr1-edge fp16" : "present sgsr1-edge fp32") :
+                                      (fsr.half ? "present fsr1-easu fp16" : "present fsr1-easu fp32")) : "present blit", 1);
             back->last_use = gpu.serial();
             VkSemaphore rendered = s->rendered[index];
             VkSwapchainKHR swapchain = s->swapchain;
-            gpu.submit(acquire, upscale ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT, rendered,
-                       [s, swapchain, rendered, index, serial = gpu.serial(), frame = frames + 1] {
+            gpu.submit(acquire, capture ? (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) :
+                       (upscale ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT), rendered,
+                       [s, swapchain, rendered, index, capture, serial = gpu.serial(), frame = frames + 1] {
                 VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
                 pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &rendered;
                 pi.swapchainCount = 1; pi.pSwapchains = &swapchain; pi.pImageIndices = &index;
                 VkResult result = vk.vkQueuePresentKHR(gpu.queue, &pi);
+                if(capture)capture->presentation=(result==VK_SUCCESS||result==VK_SUBOPTIMAL_KHR)?1:2;
                 if (result < VK_SUCCESS) diag_failure(Diag::VkError, "vkQueuePresentKHR", int(result));
                 if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR) s->recreate = true;
                 if (result == VK_ERROR_DEVICE_LOST) renderer_failure(true, "vkQueuePresentKHR: VK_ERROR_DEVICE_LOST (%d)", int(result));
@@ -512,7 +690,7 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
      * from a helper thread when pipelines were added, at most every 600 frames. */
     if (frames % 600 == 450 && pipelines_created != pipelines_saved_ && !pipeline_save_busy.exchange(true)) {
         pipelines_saved_ = pipelines_created;
-        std::thread([] { pipeline_cache_save(); pipeline_save_busy = false; }).detach();
+        std::thread([] { native_worker("rdvk-cache"); pipeline_cache_save(); pipeline_save_busy = false; }).detach();
     }
     if (host->size >= offsetof(rdvk_host, frame_draws) + sizeof(host->frame_draws) && host->frame_draws) {
         uint64_t delta = draws - frame_draws_mark_;
@@ -605,7 +783,15 @@ void Context::present(SwapChainObject* s, uint32_t interval) {
             (unsigned long long)(home_bytes_ >> 10), (unsigned long long)(gpu.memory.used_bytes() >> 20),
             (unsigned long long)(gpu.memory.allocated_bytes() >> 20));
     }
+    ui_frame_end(s);
+    if (s) {
+        bool enabled = ui_native_surface(s);
+        if (!enabled && s->ui_image) { ui_drain_depth(s); ui_release(s); }
+        ui_enabled.store(enabled,std::memory_order_relaxed);
+    }
     cmd_ = gpu.cmd();
     reset_command_state();
 }
 }  // namespace rdvk
+
+extern "C" __attribute__((visibility("default"))) int rdvk_ui_supported(void) { return 1; }

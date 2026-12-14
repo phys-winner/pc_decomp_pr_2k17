@@ -27,6 +27,8 @@ HOST_ZLIB = ROOT / "third_party" / "zlib"
 ANDROID_OUT = ROOT / "build" / "android" / "texconv"
 HOST_OUT = ROOT / "build" / "texcache" / "host"
 VCVARS = Path(r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat")
+VCVARS = next((p for p in (Path(os.environ.get('PREY_VCVARS64', str(VCVARS))),
+    Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')) if p.is_file()), VCVARS)
 
 
 def astc_sources():

@@ -1,6 +1,7 @@
 /* Host replay. The two retail Key methods below model only the GFx Value ABI. */
 #include <assert.h>
 #include "prey_port_settings.h"
+#include "prey_edition.h"
 #include "prey_playtest.c"
 #include <jni.h>
 #include "../android/app/touch_context.h"
@@ -18,9 +19,10 @@ void Java_com_prey_staticrecomp_GameActivity_nativePortSettings(JNIEnv *, jclass
 
 prey_memory_budget prey_budget;
 rdvk_memory_stats prey_gpu_memory;
+void prey_aasink_load_event(const char *kind, const char *detail) { (void)kind; (void)detail; }
 
 static uint64_t argument[2], result[2], call[8];
-static int forwards;
+static int forwards, edition_dialogs, prey_dialogs, mooncrash_dialogs;
 void L_000181871A20(CPU *c) {
     assert(c->rdx == 2);
     c->rax = (uintptr_t)argument;
@@ -33,6 +35,24 @@ void L_0001819661D0(CPU *c) {
     c->rsp += 8;
 }
 void L_0001802FC410(CPU *c) { ++forwards; c->rsp += 8; }
+/* Use the production base address table with the replay's guest method stubs. */
+static const PreyEditionDesc replay_edition = {
+    .features=PREY_FEATURE_FOCUS|PREY_FEATURE_SCOPE,
+    .offsets={
+#include "../android/editions/base_offsets.inc"
+    },
+    .addresses = {
+#include "../android/editions/base_addresses.inc"
+    },
+    .originals = {
+        .movie_argument = L_000181871A20,
+        .movie_get_ascii = L_0001819661D0,
+        .fscommand = L_0001802FC410,
+    },
+};
+const PreyEditionDesc *prey_active_edition = &replay_edition;
+int prey_is_whiplash;
+
 int prey_screen_size(int *width, int *height) { return 0; }
 int prey_android_display_option(int operation) { return 0; }
 void prey_any_key_prompt_state(unsigned prompt, int open) { (void)prompt; (void)open; }
@@ -76,6 +96,12 @@ static uint32_t focus_string[5];
 static unsigned focus_calls;
 static int expected_highlight = -1;
 static int have_player, have_shadow, dispatches, writes;
+static uint64_t levels, levels_vt[17];
+static int have_level, edition_quits;
+jboolean Java_com_prey_staticrecomp_GameActivity_nativeEditionMainMenu(JNIEnv *, jclass);
+jboolean Java_com_prey_staticrecomp_GameActivity_nativeQuitForEdition(JNIEnv *, jclass);
+jint Java_com_prey_staticrecomp_GameActivity_nativeEditionQuitResult(JNIEnv *, jclass);
+void Java_com_prey_staticrecomp_GameActivity_nativeCancelEditionQuit(JNIEnv *, jclass);
 static float reticle_value = .575f;
 static int shadow_value = 1;
 
@@ -115,6 +141,7 @@ void dispatch(CPU *cpu, uint64_t target) {
     }
     case 5: {
         const char *command = (void *)(uintptr_t)cpu->rdx;
+        if (!strcmp(command, "quit")) { ++edition_quits; break; }
         assert(have_player && prey_ui_mode() == 1);
         if (!strcmp(command, "g_reticleYPercentage 0.5")) reticle_value = .5f;
         else if (!strcmp(command, "e_Shadows 0")) shadow_value = 0;
@@ -124,6 +151,8 @@ void dispatch(CPU *cpu, uint64_t target) {
     }
     case 6: cpu->xmm[0].f32[0] = reticle_value; break;
     case 7: cpu->rax = shadow_value; break;
+    case 8: cpu->rax = (uintptr_t)&levels; break;
+    case 9: cpu->rax = have_level ? (uintptr_t)player : 0; break;
     default: abort();
     }
 }
@@ -224,7 +253,51 @@ static void settings_replay(void) {
         assert(focus_calls == 5 + i);
     }
 }
+static void edition_switch_replay(void) {
+    uint64_t stack[256]; CPU cpu = {.rsp = (uintptr_t)(stack + 256)};
+    framework_vt[0xb8/8] = 8; levels = (uintptr_t)levels_vt; levels_vt[0x80/8] = 9;
+    prey_ui_cursor_count(0); fs("portTouchContext", "16");
+    struct timespec settle = {0, 260000000};
+    have_level = 1;
+    Java_com_prey_staticrecomp_GameActivity_nativeEditionMainMenu(NULL,NULL);
+    nanosleep(&settle,NULL); prey_port_pump(&cpu);
+    assert(!Java_com_prey_staticrecomp_GameActivity_nativeEditionMainMenu(NULL,NULL));
+    Java_com_prey_staticrecomp_GameActivity_nativeQuitForEdition(NULL,NULL);prey_port_pump(&cpu);
+    assert(!edition_quits && Java_com_prey_staticrecomp_GameActivity_nativeEditionQuitResult(NULL,NULL)==-1); // A paused campaign is not the main menu.
+    have_level = 0; nanosleep(&settle,NULL);prey_port_pump(&cpu);
+    assert(Java_com_prey_staticrecomp_GameActivity_nativeEditionMainMenu(NULL,NULL));
+    Java_com_prey_staticrecomp_GameActivity_nativeQuitForEdition(NULL,NULL);
+    have_level = 1;prey_port_pump(&cpu);assert(!edition_quits && Java_com_prey_staticrecomp_GameActivity_nativeEditionQuitResult(NULL,NULL)==-1); // Reject a load racing the Java confirmation.
+    have_level = 0;
+    assert(Java_com_prey_staticrecomp_GameActivity_nativeQuitForEdition(NULL,NULL));
+    assert(Java_com_prey_staticrecomp_GameActivity_nativeEditionQuitResult(NULL,NULL)==1);
+    Java_com_prey_staticrecomp_GameActivity_nativeCancelEditionQuit(NULL,NULL);prey_port_pump(&cpu);assert(!edition_quits);
+    assert(Java_com_prey_staticrecomp_GameActivity_nativeQuitForEdition(NULL,NULL));prey_port_pump(&cpu);
+    assert(edition_quits == 1 && Java_com_prey_staticrecomp_GameActivity_nativeEditionQuitResult(NULL,NULL)==2);
+}
 int main(void) {
+    PreyEditionDesc whiplash = replay_edition;
+    whiplash.relaunch_command = "RelaunchPrey";
+    prey_active_edition = &whiplash;
+    prey_is_whiplash = 1;
+    fs("MainMenuSelect", "RelaunchPrey");
+    assert(edition_dialogs == 1 && forwards == 0);
+    fs("MainMenuSelect", "Continue");
+    assert(edition_dialogs == 1 && forwards == 1);
+    prey_active_edition = &replay_edition;
+    prey_is_whiplash = 0;
+    fs("MainMenuSelect", "RelaunchWhiplash");
+    assert(edition_dialogs == 2 && prey_dialogs == 1 && mooncrash_dialogs == 1);
+    fs("MainMenuSelect", "RelaunchMooncrash");
+    fs("portSwitchEdition", "");
+    assert(edition_dialogs == 4 && mooncrash_dialogs == 3 && forwards == 1);
+    prey_active_edition = &whiplash;
+    prey_is_whiplash = 1;
+    fs("portSwitchEdition", "");
+    assert(edition_dialogs == 5 && prey_dialogs == 2 && forwards == 1);
+    prey_active_edition = &replay_edition;
+    prey_is_whiplash = 0;
+    forwards = 0;
     log_file = stdout;
     fs("portLoad", "");
     assert(mask() == -1);
@@ -296,4 +369,9 @@ int main(void) {
     fs("portLoad", "");
     fs("portHack", "1|Z"); // The old movie cannot resurrect after a load.
     prey_hack_state(hack, sizeof hack); assert(!strcmp(hack, "0|"));
+    edition_switch_replay();
 }
+
+void prey_android_edition_unavailable(void) { ++edition_dialogs; ++prey_dialogs; }
+
+void prey_android_mooncrash_unavailable(void) { ++edition_dialogs; ++mooncrash_dialogs; }

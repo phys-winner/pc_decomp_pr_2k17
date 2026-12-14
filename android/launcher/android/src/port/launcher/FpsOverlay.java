@@ -75,6 +75,9 @@ public final class FpsOverlay extends View {
     private volatile String[][] lines = new String[0][];
     private long sampleFrames = -1, sampleUs, min, max;
     private String frameRate = FpsCounter.frameRate(0, 0);
+    private Supplier<String> bottleneck;
+    private String bottleneckLine;
+    public void setBottleneck(Supplier<String> source) { bottleneck = source; }
     private boolean running;
     private final Runnable tick = new Runnable() {
         @Override public void run() {
@@ -147,6 +150,7 @@ public final class FpsOverlay extends View {
     }
 
     private void refresh() {
+        bottleneckLine = bottleneck == null ? null : bottleneck.get();
         long now = SystemClock.elapsedRealtimeNanos() / 1000, frames = source.read(intervals);
         if (sampleFrames < 0 || frames < sampleFrames) {
             sampleFrames = frames;
@@ -236,6 +240,10 @@ public final class FpsOverlay extends View {
                 x + VALUE_X, y, 12, FpsCounter.VALUE);
         }
         y += 4;
+        if (bottleneckLine != null) {
+            y += LINE;
+            text(canvas, bottleneckLine, x, y, 12, FpsCounter.VALUE);
+        }
         /* The system lines, in the style of DXVK's other items */
         for (String[] line : lines) {
             y += LINE;

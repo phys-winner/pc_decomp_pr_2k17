@@ -45,6 +45,7 @@ public final class PreyStorage extends Application {
 
     @Override public void onCreate() {
         super.onCreate();
+        GameAccess.recoverBeforeStorage(this);
         if (getProcessName().equals(getPackageName() + ":launcher")) {
             // Let the launcher draw before its background initialization copies userdata.
             portDir = getFilesDir();
@@ -119,6 +120,7 @@ public final class PreyStorage extends Application {
     }
 
     private void initializeStorage() {
+        GameAccess.recoverBeforeStorage(this);
         File files = getFilesDir(), oldLauncher = State.privateFolder(this);
         AtomicFile locator = new AtomicFile(new File(files, "port-storage.path"));
         try (RandomAccessFile file = new RandomAccessFile(new File(files, "port-storage.lock"), "rw");

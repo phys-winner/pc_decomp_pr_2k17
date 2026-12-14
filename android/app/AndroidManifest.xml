@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.prey.staticrecomp" android:versionCode="4" android:versionName="0.1.3-dev">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.prey.staticrecomp" android:versionCode="5" android:versionName="0.2-dev">
   <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="37" />
   <uses-feature android:name="android.hardware.vulkan.level" android:required="true" android:version="1" />
   <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -10,9 +10,24 @@
   <application android:name="com.prey.staticrecomp.launcher.PreyStorage" android:label="Prey" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:appCategory="game" android:debuggable="true" android:hasCode="true" android:extractNativeLibs="true" android:largeHeap="true" android:allowBackup="false" android:allowNativeHeapPointerTagging="false" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
     <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
     <!-- The game. The home-screen entry is the launcher (added below by tools/launcher.py). -->
-    <activity android:name="com.prey.staticrecomp.GameActivity" android:exported="true" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|density|uiMode" android:launchMode="singleTop">
-      <meta-data android:name="android.app.lib_name" android:value="prey_app" />
+    <!-- DUMP: only adb shell (QA tools) and this app itself may start the game directly. -->
+    <activity android:name="com.prey.staticrecomp.GameActivity" android:exported="true" android:permission="android.permission.DUMP" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|density|uiMode" android:launchMode="singleTop">
+      <meta-data android:name="android.app.lib_name" android:value="prey_common" />
     </activity>
+    <!-- No paths/options/commands: the public entry accepts only edition=prey|whiplash. -->
+    <activity android:name="com.prey.staticrecomp.launcher.FrontendLaunch" android:exported="true"
+        android:process=":launcher" android:excludeFromRecents="true" android:launchMode="singleTop"
+        android:taskAffinity="com.prey.staticrecomp.frontend"
+        android:theme="@android:style/Theme.Translucent.NoTitleBar"
+        android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|density">
+      <intent-filter>
+        <action android:name="com.prey.staticrecomp.action.LAUNCH" />
+        <category android:name="android.intent.category.DEFAULT" />
+      </intent-filter>
+    </activity>
+    <!-- Android 15 explicit frontend compatibility: this alias MUST have no intent filters. -->
+    <activity-alias android:name="com.prey.staticrecomp.Launch" android:exported="true"
+        android:targetActivity="com.prey.staticrecomp.launcher.FrontendLaunch" />
     <!-- launcher:application -->
   </application>
 </manifest>

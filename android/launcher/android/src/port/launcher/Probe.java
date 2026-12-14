@@ -39,6 +39,7 @@ public final class Probe extends Service {
 
     private static native String nativeProbe(String libraryDir, String driver, boolean panvk);
     private static boolean started;
+    private static volatile long watchdogGeneration;
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
         synchronized (Probe.class) {
@@ -171,11 +172,16 @@ public final class Probe extends Service {
 
     /** This build's report on this system; a check that crashed or hung counts as done (its driver
      *  reports "crash") so that it is not repeated on every start. Null while it runs or before it. */
-    static Map<String, String> report(Context context) {
+    static synchronized Map<String, String> report(Context context) {
         File dir = State.folder(context);
         String key = key(context);
         String text = read(new File(dir, REPORT));
         if (text != null && text.startsWith(key + "\n")) return parse(text.substring(key.length() + 1));
+        text = read(failureFile(dir, key));
+        if (text != null && text.startsWith(key + "\n")) {
+            write(new File(dir, REPORT), text);
+            return parse(text.substring(key.length() + 1));
+        }
         File stage = new File(dir, STAGE);
         String running = read(stage);
         if (running == null || !running.startsWith(key + "\n") || age(stage) <= TIMEOUT_MS) return null;
@@ -186,6 +192,9 @@ public final class Probe extends Service {
             : "turnip".equals(driver) ? "turnip.status=crash\n"
             : "stock.status=crash\nturnip.status=skipped\n");
         write(new File(dir, REPORT), key + "\n" + crashed);
+        write(failureFile(dir, key), key + "\n" + crashed);
+        // Persist the verdict before killing a native call that may never return.
+        killProbe(context);
         stage.delete();
         new File(dir, PARTIAL).delete();
         android.util.Log.w("Launcher", "Vulkan check: the " + driver + " stage did not finish");
@@ -206,18 +215,60 @@ public final class Probe extends Service {
     }
 
     /** Starts the check unless this build and system have a report or a check runs now. */
-    static void start(Context context, Spec spec) {
+    static synchronized void start(Context context, Spec spec) {
         if (!needed(spec) || !carried(context) || report(context) != null || running(context)) return;
         /* Noted before the service starts: a service that never comes up times out as a crash too. */
         write(new File(State.folder(context), STAGE), key(context) + "\nstart\n");
         try {
             context.startService(new Intent(context, Probe.class));
+            final Context app = context.getApplicationContext();
+            final String startedKey = key(context);
+            final long generation = ++watchdogGeneration;
+            new Thread(() -> {
+                while (generation == watchdogGeneration && startedKey.equals(key(app)) && !reported(app)) {
+                    report(app); // stage deadline, independent of the UI and native probe
+                    if (reported(app)) break;
+                    try { Thread.sleep(250); }
+                    catch (InterruptedException stopped) { return; }
+                }
+            }, "probe-watchdog").start();
         } catch (RuntimeException e) {
             android.util.Log.w("Launcher", "Vulkan check: " + e);
             String failure = startFailure(e);
             if (failure != null) write(new File(State.folder(context), REPORT), key(context) + "\n" + failure);
             new File(State.folder(context), STAGE).delete();
         }
+    }
+
+    /** Explicit retry only: unchanged driver hashes otherwise retain the failure verdict. */
+    static synchronized void retry(Context context, Spec spec) {
+        ++watchdogGeneration;
+        killProbe(context);
+        File dir = State.folder(context);
+        for (String name : new String[]{REPORT, PARTIAL, STAGE}) new File(dir, name).delete();
+        failureFile(dir, key(context)).delete();
+        start(context, spec);
+    }
+
+    static File failureFile(File dir, String key) {
+        try {
+            byte[] hash = java.security.MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));
+            StringBuilder name = new StringBuilder("probe-failed-");
+            for (byte b : hash) name.append(String.format(Locale.ROOT, "%02x", b & 255));
+            return new File(dir, name + ".txt");
+        } catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+    }
+
+    private static void killProbe(Context context) {
+        android.app.ActivityManager manager = (android.app.ActivityManager)
+            context.getSystemService(Context.ACTIVITY_SERVICE);
+        if (manager == null) return;
+        java.util.List<android.app.ActivityManager.RunningAppProcessInfo> processes = manager.getRunningAppProcesses();
+        if (processes == null) return;
+        for (android.app.ActivityManager.RunningAppProcessInfo process : processes)
+            if ((context.getPackageName() + ":probe").equals(process.processName)
+                    && process.uid == android.os.Process.myUid())
+                android.os.Process.killProcess(process.pid);
     }
 
     /** Android's background-start rejection is transient; retry when the launcher regains focus. */
@@ -266,6 +317,9 @@ public final class Probe extends Service {
             Work.warn("Vulkan check: " + e, e);
             return;
         }
-        if (!part.renameTo(file)) Work.warn("Vulkan check: cannot replace " + file, null);
+        try {
+            Files.move(part.toPath(), file.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) { Work.warn("Vulkan check: cannot replace " + file, e); }
     }
 }

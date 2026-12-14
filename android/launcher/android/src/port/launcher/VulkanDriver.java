@@ -15,6 +15,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.StandardCopyOption;
 
 /** The player's app-local Vulkan driver, stored and checked separately for each GPU family. */
 enum VulkanDriver {
@@ -22,6 +24,8 @@ enum VulkanDriver {
 
     private final String kind, key, titleKey;
     private static final long MAX_SIZE = 256L << 20;
+    /** Shorter than an ELF64 header plus one program header: a helper, not the driver. */
+    private static final long STUB_SIZE = 64 + 56;
     private static final Pattern LIBRARY = Pattern.compile("\"libraryName\"\\s*:\\s*\"([^\"\\\\]+)\"");
     private static final Pattern NAME = Pattern.compile("\"name\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
 
@@ -57,12 +61,16 @@ enum VulkanDriver {
     String install(Context context, Uri uri, File path) throws IOException {
         File dir = folder(context);
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create " + dir);
+        deleteParts(dir);
         File picked = File.createTempFile("picked-", ".part", dir);
+        long expected = path != null ? path.length() : declaredSize(context, uri);
         try {
             try (InputStream in = path != null ? new FileInputStream(path) : context.getContentResolver().openInputStream(uri);
-                 OutputStream out = new FileOutputStream(picked)) {
+                 FileOutputStream out = new FileOutputStream(picked)) {
                 if (in == null) throw new IOException("the file cannot be read");
-                copy(in, out, MAX_SIZE);
+                long copied = copy(in, out, MAX_SIZE);
+                out.getFD().sync();
+                if (expected >= 0 && copied != expected) throw new IOException("incomplete copy");
             }
             String name = path != null ? path.getName() : Storage.displayName(context, uri, null);
             String[] driver = unpack(picked, name, dir);
@@ -83,6 +91,8 @@ enum VulkanDriver {
     /** The driver of a picked file into dir: {library file name, title}. A ZIP is a driver package
      *  (meta.json's libraryName, else its only .so); anything else must be the library itself. */
     String[] unpack(File picked, String pickedName, File dir) throws IOException {
+        /* No deleteParts(dir) here: install()'s picked copy is itself a .part in dir, and deleting it
+         * made every picker import fail with ENOENT. install() clears stale parts before the copy. */
         byte[] magic = new byte[4];
         try (RandomAccessFile in = new RandomAccessFile(picked, "r")) {
             if (in.read(magic) != 4) throw new IOException("the file is empty");
@@ -92,15 +102,15 @@ enum VulkanDriver {
                 ZipEntry meta = zip.getEntry("meta.json");
                 String text = meta != null ? new String(read(zip.getInputStream(meta), 1 << 16), StandardCharsets.UTF_8) : "";
                 Matcher library = LIBRARY.matcher(text), title = NAME.matcher(text);
-                ZipEntry entry = library.find() ? zip.getEntry(library.group(1)) : only(zip);
+                ZipEntry entry = library.find() ? zip.getEntry(library.group(1)) : plausible(zip);
                 if (entry == null || entry.isDirectory())
                     throw new IOException(meta != null ? "the package lacks its library" : "no meta.json and no single .so in the archive");
+                /* ZipFile reads the central directory. Size -1 means the stream length is unknown. */
+                if (entry.getSize() < 0) throw new IOException("incomplete copy");
                 String file = safe(entry.getName());
                 File part = File.createTempFile("library-", ".part", dir);
                 try {
-                    try (InputStream in = zip.getInputStream(entry); OutputStream out = new FileOutputStream(part)) {
-                        copy(in, out, MAX_SIZE);
-                    }
+                    extract(zip.getInputStream(entry), part, entry.getSize());
                     return settle(part, dir, title.find() ? unescape(title.group(1)) : file);
                 } finally {
                     part.delete();
@@ -110,12 +120,19 @@ enum VulkanDriver {
         String file = safe(pickedName != null ? pickedName : "");
         File part = File.createTempFile("library-", ".part", dir);
         try {
-            try (InputStream in = new FileInputStream(picked); OutputStream out = new FileOutputStream(part)) {
-                copy(in, out, MAX_SIZE);
-            }
+            extract(new FileInputStream(picked), part, picked.length());
             return settle(part, dir, file);
         } finally {
             part.delete();
+        }
+    }
+
+    /** Writes the whole source, checks the byte count, then syncs. A short read never becomes the driver. */
+    private static void extract(InputStream in, File part, long expected) throws IOException {
+        try (InputStream source = in; FileOutputStream out = new FileOutputStream(part)) {
+            long copied = copy(source, out, MAX_SIZE);
+            out.getFD().sync();
+            if (expected >= 0 && copied != expected) throw new IOException("incomplete copy");
         }
     }
 
@@ -123,32 +140,98 @@ enum VulkanDriver {
     private String[] settle(File part, File dir, String title) throws IOException {
         check(part);
         File target = new File(dir, "lib" + kind + "-" + sha(part) + ".so");
-        java.nio.file.Files.move(part.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        /* The name is the SHA-256 of these bytes. Rename only after the check, so a killed
+         * copy cannot leave a short file under the full driver's name. */
+        try {
+            java.nio.file.Files.move(part.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException unsupported) {
+            throw new IOException("cannot store the driver", unsupported);
+        }
         return new String[] {target.getName(), title.trim().isEmpty() ? target.getName() : title.trim()};
     }
 
-    /** An Android library for AArch64: ELF64, little-endian, shared object, EM_AARCH64. */
+    /** An Android library for AArch64 whose program headers, loadable bytes and section table sit inside the file. */
     static void check(File library) throws IOException {
-        byte[] header = new byte[20];
+        byte[] header = new byte[64];
+        long length = library.length();
         try (RandomAccessFile in = new RandomAccessFile(library, "r")) {
-            if (in.read(header) != header.length) throw new IOException("too short for a library");
+            if (length < header.length || in.read(header) != header.length) throw new IOException("too short for a library");
+            boolean elf = header[0] == 0x7F && header[1] == 'E' && header[2] == 'L' && header[3] == 'F';
+            if (!elf || header[4] != 2 || header[5] != 1) throw new IOException("not a 64-bit library");
+            int type = u16(header, 16), machine = u16(header, 18);
+            if (type != 3 || machine != 183) throw new IOException("not an AArch64 shared library");
+            long phoff = u64(header, 32), shoff = u64(header, 40);
+            int ehsize = u16(header, 52), phentsize = u16(header, 54), phnum = u16(header, 56);
+            int shentsize = u16(header, 58), shnum = u16(header, 60);
+            if (ehsize < 64 || phnum < 1 || phentsize < 56 || !inside(length, phoff, (long) phnum * phentsize))
+                throw new IOException("damaged library");
+            /* A real driver has a section table near the end. A truncated prefix still has e_shnum set. */
+            if (shnum > 0 && (shentsize < 40 || !inside(length, shoff, (long) shnum * shentsize)))
+                throw new IOException("damaged library");
+            byte[] ph = new byte[phentsize];
+            boolean load = false;
+            for (int i = 0; i < phnum; ++i) {
+                in.seek(phoff + (long) i * phentsize);
+                if (in.read(ph) != phentsize) throw new IOException("damaged library");
+                if (u32(ph, 0) != 1) continue; /* PT_LOAD */
+                long off = u64(ph, 8), filesz = u64(ph, 32);
+                if (filesz <= 0 || !inside(length, off, filesz)) throw new IOException("damaged library");
+                load = true;
+            }
+            if (!load) throw new IOException("damaged library");
         }
-        boolean elf = header[0] == 0x7F && header[1] == 'E' && header[2] == 'L' && header[3] == 'F';
-        if (!elf || header[4] != 2 || header[5] != 1) throw new IOException("not a 64-bit library");
-        int type = (header[16] & 0xFF) | (header[17] & 0xFF) << 8, machine = (header[18] & 0xFF) | (header[19] & 0xFF) << 8;
-        if (type != 3 || machine != 183) throw new IOException("not an AArch64 shared library");
     }
 
-    /** The archive's only .so file, else null. */
-    private static ZipEntry only(ZipFile zip) {
+    /** True when [offset, offset + size) is inside a file of the given length. */
+    private static boolean inside(long length, long offset, long size) {
+        return offset >= 0 && size >= 0 && offset <= length && size <= length - offset;
+    }
+
+    private static int u16(byte[] b, int at) { return (b[at] & 0xFF) | (b[at + 1] & 0xFF) << 8; }
+
+    private static int u32(byte[] b, int at) {
+        return (b[at] & 0xFF) | (b[at + 1] & 0xFF) << 8 | (b[at + 2] & 0xFF) << 16 | (b[at + 3] & 0xFF) << 24;
+    }
+
+    private static long u64(byte[] b, int at) {
+        long v = 0;
+        for (int i = 7; i >= 0; --i) v = (v << 8) | (b[at + i] & 0xFF);
+        return v;
+    }
+
+    /** The driver's .so when meta.json is absent: the only one, or the only one that is not a tiny stub. */
+    private static ZipEntry plausible(ZipFile zip) {
         ZipEntry found = null;
         for (Enumeration<? extends ZipEntry> e = zip.entries(); e.hasMoreElements();) {
             ZipEntry entry = e.nextElement();
-            if (entry.isDirectory() || !entry.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".so")) continue;
+            String name = entry.getName().toLowerCase(java.util.Locale.ROOT);
+            if (entry.isDirectory() || !name.endsWith(".so")) continue;
+            long size = entry.getSize();
+            if (size >= 0 && size < STUB_SIZE) continue;
             if (found != null) return null;
             found = entry;
         }
         return found;
+    }
+
+    static boolean damaged(Throwable error) {
+        String message = error == null ? "" : String.valueOf(error.getMessage());
+        return message.contains("damaged library") || message.contains("incomplete copy");
+    }
+
+    private static void deleteParts(File dir) {
+        File[] parts = dir.listFiles((d, name) -> name.endsWith(".part"));
+        if (parts != null) for (File part : parts) part.delete();
+    }
+
+    /** SIZE from a content URI, or -1 when the provider does not say. */
+    private static long declaredSize(Context context, Uri uri) {
+        if (uri == null) return -1;
+        try (android.database.Cursor cursor = context.getContentResolver().query(uri,
+                new String[] {android.provider.OpenableColumns.SIZE}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) return cursor.getLong(0);
+        } catch (RuntimeException ignored) { /* a provider that cannot answer still goes through the ELF check */ }
+        return -1;
     }
 
     /** A file name the driver folder can hold: the last path component, other characters than ASCII
@@ -222,7 +305,7 @@ enum VulkanDriver {
         }));
     }
 
-    private static void copy(InputStream in, OutputStream out, long limit) throws IOException {
+    private static long copy(InputStream in, OutputStream out, long limit) throws IOException {
         byte[] buffer = new byte[1 << 16];
         long total = 0;
         for (int n; (n = in.read(buffer)) > 0;) {
@@ -230,6 +313,7 @@ enum VulkanDriver {
             if (total > limit) throw new IOException("larger than a driver can be");
             out.write(buffer, 0, n);
         }
+        return total;
     }
 
     private static byte[] read(InputStream stream, int limit) throws IOException {

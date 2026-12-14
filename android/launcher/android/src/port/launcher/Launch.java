@@ -63,6 +63,7 @@ public final class Launch {
         Spec spec = Spec.get(activity);
         migrate(activity, PortHooks.of(activity));
         Spec.Distribution d = distributionOf(activity, spec);
+        GameAccess.attach(activity);
         Launch launch = new Launch(activity, spec, d);
         monitor(activity.getApplicationContext(), d, launch.renderer());
         Texts.reset();
@@ -106,6 +107,7 @@ public final class Launch {
         }
         String process = process(context, distribution);
         State.update(dir, State.launch(edition), values -> {
+            values.setProperty("edition", Install.selectedEdition(context));
             values.setProperty("pid", pid);
             if (process != null) values.setProperty("process", process);
         });
@@ -170,6 +172,7 @@ public final class Launch {
     }
 
     public static String option(Context context, String key) {
+        if ("edition".equals(key) && GameAccess.boundEdition(context) != null) return GameAccess.boundEdition(context);
         Spec spec = Spec.get(context);
         for (Spec.Option o : spec.options) if (o.key.equals(key)) return option(context, o);
         return null;
@@ -215,18 +218,19 @@ public final class Launch {
         if (mode != null) set("PORT_RENDERER", mode);
         if (distribution.intro) set("PORT_SKIP_INTRO", skipIntro() ? "1" : "0");
         for (Spec.Part p : distribution.parts) {
-            File folder = Install.folder(activity, spec, distribution, p);
+            Properties session=GameAccess.snapshot(activity);
+            File folder = new File(session.getProperty("part."+p.id+".root"));
             set("PORT_PART_" + p.id.toUpperCase(Locale.ROOT), folder.getAbsolutePath());
-            String mount = Install.mount(activity, distribution, p);
+            String mount = session.getProperty("part."+p.id+".source", "");
             String id = p.id.toUpperCase(Locale.ROOT);
             set("PORT_MOUNT_" + id, "");
             set("PORT_MOUNT_FD_" + id, "");
             if (!mount.isEmpty()) {
                 /* The archive's descriptor, opened here and left open for the process: the game's file
                    layer (native/zipmount.c) reads it in place, whatever provider the archive came from. */
-                File index = Install.archiveIndex(activity, distribution, p);
+                File index = new File(session.getProperty("part."+p.id+".index"));
                 try (android.os.ParcelFileDescriptor fd = Install.openArchive(activity, mount)) {
-                    if (!index.isFile() || !Storage.seekable(fd)) {
+                    if (!index.isFile() || !Storage.seekable(fd) || !Install.archiveMatches(fd,index)) {
                         archiveUnavailable = true;
                         continue;
                     }
@@ -241,7 +245,7 @@ public final class Launch {
         for (Spec.Option o : spec.options(distribution.id))
             set("PORT_OPTION_" + o.key.toUpperCase(Locale.ROOT), option(o.key));
         if (spec.separateTextureCache) {
-            File game = folder(distribution.parts.get(0).id);
+            File game = Install.editionRoot(activity, distribution.parts.get(0), folder(distribution.parts.get(0).id));
             set("PORT_TEXTURE_CACHE_ROOT", Install.textureCacheRoot(activity, spec, distribution, game).getAbsolutePath());
         }
         /* Empty for the port's own Turnip driver: an earlier start's choice must not linger. */
@@ -269,6 +273,9 @@ public final class Launch {
     public void firstFrame(FrameLayout root) {
         if (reached) return;
         reached = true;
+        if (activity.getIntent().getBooleanExtra(Frontend.GAME_EXTRA, false)) Frontend.clearStart(activity);
+        State.put(activity, State.CHOICES, "last", distribution.id);
+        State.put(activity, State.CHOICES, "last.edition", State.get(activity, State.launch(distribution.id), "edition", "base"));
         if (presentedAt == 0) presentedAt = SystemClock.elapsedRealtime();
         String now = Long.toString(System.currentTimeMillis());
         State.update(activity, State.launch(distribution.id), values -> {
@@ -389,13 +396,42 @@ public final class Launch {
     /** The launcher, from the game (a menu item, or after the game ends). */
     public static void openLauncher(Activity activity, String distribution) { openLauncher(activity, distribution, false); }
 
+    private static final String EXTRA_SWITCH_PID = "port.switchPid";
+
+    public static boolean editionInstalled(Context context, String edition) {
+        Spec spec = Spec.get(context);
+        Spec.Distribution game = spec.distribution("prey");
+        if (game == null) return false;
+        for (Spec.Part part : game.parts)
+            if (!Install.editionAvailable(context, spec, game, part, edition)) return false;
+        return true;
+    }
+
+    /** The launcher must acknowledge its foreground instance before the game requests quit. */
+    public static boolean switchEdition(Activity activity, String edition) {
+        if (!"base".equals(edition) && !"whiplash".equals(edition)) return false;
+        if (!EditionSwitch.prepare(activity, edition)) return false;
+        try {
+            activity.startActivity(new Intent(activity, LauncherActivity.class)
+                .putExtra(LauncherActivity.EXTRA_SHOW, true).putExtra(EXTRA_DISTRIBUTION, "prey")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK));
+            return true;
+        } catch (RuntimeException error) { EditionSwitch.cancel(activity); throw error; }
+    }
+
+    public static void editionQuitResult(Context c, boolean accepted) { EditionSwitch.quitResult(c,accepted); }
+    public static boolean editionQuitAcknowledged(Context context) { return EditionSwitch.authorizeQuit(context); }
+    public static void cancelEditionSwitch(Context context) { EditionSwitch.cancel(context); }
+    public static void cleanEditionExit(Context context, int code) { EditionSwitch.cleanExit(context, code); }
+    static boolean switchWaiting(Activity activity) { return EditionSwitch.live(EditionSwitch.read(activity)); }
+
     /** The launcher, from the game; play: start that distribution at once, as its Play button would
      *  (a game's own "switch game" menu), when it can start, else the launcher shows what it lacks. */
     public static void openLauncher(Activity activity, String distribution, boolean play) {
         activity.startActivity(new Intent(activity, LauncherActivity.class)
             .putExtra(LauncherActivity.EXTRA_SHOW, true).putExtra(EXTRA_DISTRIBUTION, distribution)
             .putExtra(EXTRA_PLAY, play)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK));
     }
 
     /** The distributions this build can start now, their files in place, in port.json's order: what a
@@ -444,7 +480,7 @@ public final class Launch {
 
     static boolean migrationPending() { return !migrated; }
 
-    /** Earlier builds left separate game tasks in Recents; keep the task being opened. */
+    /** Remove stale tasks, preserving a live game while its launcher is opened. */
     private static void keepCurrentTask(Context context) {
         if (!(context instanceof Activity)) return;
         Activity activity = (Activity) context;
@@ -452,7 +488,18 @@ public final class Launch {
         ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
         for (ActivityManager.AppTask task : manager.getAppTasks()) {
             try {
-                if (task.getTaskInfo().persistentId != activity.getTaskId()) task.finishAndRemoveTask();
+                ActivityManager.RecentTaskInfo info = task.getTaskInfo();
+                if (info.persistentId == activity.getTaskId()) continue;
+                boolean liveGame = false;
+                for (Spec.Distribution d : Spec.get(context).distributions) {
+                    if (((info.baseActivity != null && d.activity.equals(info.baseActivity.getClassName()))
+                            || (info.topActivity != null && d.activity.equals(info.topActivity.getClassName())))
+                            && alive(manager, process(context, d))) {
+                        liveGame = true;
+                        break;
+                    }
+                }
+                if (!liveGame) task.finishAndRemoveTask();
             } catch (IllegalArgumentException removed) {
                 android.util.Log.w("Launcher", "recent task already removed", removed);
             }
@@ -483,9 +530,33 @@ public final class Launch {
         }
     }
 
+    static String diagnosticId(Context context, Spec.Distribution d) {
+        Properties latest = State.read(context, State.launch(d.id));
+        String selected = Install.selectedEdition(context);
+        return latest.getProperty("edition", "base").equals(selected) ? d.id : d.id + "-" + selected;
+    }
+    static Properties diagnosticRecord(Context context, Spec.Distribution d) {
+        return State.read(context, State.launch(diagnosticId(context, d)));
+    }
+    private static void archiveDiagnostics(File dir, String id) {
+        Properties previous = State.read(dir, State.launch(id));
+        if (previous.isEmpty()) return;
+        String edition = previous.getProperty("edition", "base");
+        if (!edition.matches("[a-z0-9_]+")) return;
+        String archived = id + "-" + edition;
+        if (!State.update(dir, State.launch(archived), p -> { p.clear(); p.putAll(previous); }))
+            throw new IllegalStateException("Cannot preserve previous launch record");
+        for (File file : new File[]{crashFile(dir, id), RendererFailure.file(dir, id)}) {
+            if (!file.isFile()) continue;
+            File destination = file.getName().startsWith("fatal-") ? crashFile(dir, archived) : RendererFailure.file(dir, archived);
+            try { java.nio.file.Files.copy(file.toPath(), destination.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING); }
+            catch (java.io.IOException error) { throw new IllegalStateException("Cannot preserve previous game diagnostics", error); }
+        }
+    }
+
     /** Why the game refused the last start of this build, in its own words; null if it did not. */
     static String refusal(Context context, Spec.Distribution d) {
-        return refusal(State.read(context, State.launch(d.id)), build(context));
+        return refusal(diagnosticRecord(context, d), build(context));
     }
 
     static String refusal(Properties launch, String build) {
@@ -496,6 +567,7 @@ public final class Launch {
 
     /** The record a start leaves before the game's activity runs (Launch.start). */
     static void recordStart(File dir, String distribution, String build, String renderer) {
+        archiveDiagnostics(dir, distribution);
         crashFile(dir, distribution).delete();
         RendererFailure.file(dir, distribution).delete();
         State.update(dir, State.launch(distribution), values -> {
@@ -530,14 +602,39 @@ public final class Launch {
 
     /** Records and starts a distribution. */
     static void start(Activity launcher, Spec.Distribution d, String renderer, PortHooks hooks) {
-        if (!present(launcher, d)) throw new ActivityNotFoundException(d.activity);
-        recordStart(State.folder(launcher), d.id, build(launcher), renderer);
-        State.put(launcher, State.CHOICES, "last", d.id);
-        Intent intent = new Intent().setClassName(launcher.getPackageName(), d.activity).putExtra(EXTRA_DISTRIBUTION, d.id);
-        if (renderer != null && !renderer.isEmpty()) intent.putExtra(EXTRA_RENDERER, renderer);
-        if (d.intro) intent.putExtra(EXTRA_SKIP_INTRO, "1".equals(State.get(launcher, State.CHOICES, "intro." + d.id, d.introDefault ? "1" : "0")));
-        hooks.prepare(launcher, d.id, intent);
-        launcher.startActivity(intent);
+        String token = null;
+        try (GameAccess.Guard guard = GameAccess.lock(launcher)) {
+            if (!present(launcher,d)) throw new ActivityNotFoundException(d.activity);
+            if (GameAccess.busy(launcher) || switchWaiting(launcher) || gameAlive(launcher,d))
+                throw new IllegalStateException("Previous game process is still closing or starting");
+            ImportJournal.configure(State.privateFolder(launcher)); ImportJournal.recoverAll();
+            String edition=Install.selectedEdition(launcher); Properties snapshot=new Properties();
+            snapshot.setProperty("edition",edition);
+            for(Spec.Part p:d.parts) {
+                if(!Install.editionAvailable(launcher,Spec.get(launcher),d,p,edition))throw new IllegalStateException("Game files changed before launch");
+                Install.Resolution resolved=Install.snapshotResolution(launcher,Spec.get(launcher),d,p,edition);
+                snapshot.setProperty("part."+p.id+".root",resolved.root.getAbsolutePath());
+                snapshot.setProperty("part."+p.id+".source",resolved.source);
+                snapshot.setProperty("part."+p.id+".index",(resolved.index!=null?resolved.index:Install.registrationIndex(launcher,d,p,edition)).getAbsolutePath());
+            }
+            token=GameAccess.reserve(launcher,snapshot);
+            recordStart(State.folder(launcher),d.id,build(launcher),renderer);
+            State.put(launcher,State.launch(d.id),"edition",edition);
+            Intent intent=new Intent().setClassName(launcher.getPackageName(),d.activity).putExtra(EXTRA_DISTRIBUTION,d.id)
+                .putExtra(GameAccess.EXTRA,token).putExtra(GameAccess.EDITION,edition);
+            if(launcher instanceof FrontendLaunch)intent.putExtra(Frontend.GAME_EXTRA,true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if(renderer!=null&&!renderer.isEmpty())intent.putExtra(EXTRA_RENDERER,renderer);
+            if(d.intro)intent.putExtra(EXTRA_SKIP_INTRO,"1".equals(State.get(launcher,State.CHOICES,"intro."+d.id,d.introDefault?"1":"0")));
+            hooks.prepare(launcher,d.id,intent);
+            launcher.startActivity(intent);
+        } catch(java.io.IOException error) {
+            if(token!=null)GameAccess.abandon(launcher,token);
+            throw new IllegalStateException("Game files are in use or recovery is required",error);
+        } catch(RuntimeException error) { if(token!=null)GameAccess.abandon(launcher,token);throw error; }
+    }
+
+    static boolean gameAlive(Context context, Spec.Distribution d) {
+        return alive((ActivityManager)context.getSystemService(Context.ACTIVITY_SERVICE), process(context, d));
     }
 
     /** Whether one of this app's tasks still shows the distribution's game and its process lives: a
@@ -569,31 +666,41 @@ public final class Launch {
     }
 
     static boolean alive(ActivityManager manager, String process) {
+        if (manager == null || process == null) return false;
         List<ActivityManager.RunningAppProcessInfo> processes = manager.getRunningAppProcesses();
         if (processes != null) for (ActivityManager.RunningAppProcessInfo p : processes) if (process.equals(p.processName)) return true;
         return false;
     }
 
+    static boolean editionMismatch(Properties record, String selected) {
+        return !record.getProperty("edition", "base").equals(selected);
+    }
+
     static void resume(Activity launcher, Spec.Distribution d) {
         ActivityManager manager = (ActivityManager) launcher.getSystemService(Context.ACTIVITY_SERVICE);
         for (ActivityManager.AppTask task : manager.getAppTasks()) {
-            ActivityManager.RecentTaskInfo info = task.getTaskInfo();
-            if ((info.baseActivity != null && d.activity.equals(info.baseActivity.getClassName()))
-                    || (info.topActivity != null && d.activity.equals(info.topActivity.getClassName()))) {
-                task.moveToFront();
-                if (info.persistentId == launcher.getTaskId()) launcher.finish();
-                return;
+            try {
+                ActivityManager.RecentTaskInfo info = task.getTaskInfo();
+                if ((info.baseActivity != null && d.activity.equals(info.baseActivity.getClassName()))
+                        || (info.topActivity != null && d.activity.equals(info.topActivity.getClassName()))) {
+                    task.moveToFront();
+                    if (info.persistentId == launcher.getTaskId()) launcher.finish();
+                    return;
+                }
+            } catch (IllegalArgumentException removed) {
+                android.util.Log.w("Launcher", "recent task already removed", removed);
             }
         }
     }
 
     /** How Android saw the game's last process end (Android 11+), for the launcher's note. */
     static String lastExit(Context context, Spec.Distribution d) {
-        Properties launch = State.read(context, State.launch(d.id));
+        Properties launch = diagnosticRecord(context, d);
+        String diagnostic = diagnosticId(context, d);
         if (!build(context).equals(launch.getProperty("build"))) return null;
         /* The game stopped because its renderer failed (Launch.rendererFailed, renderer_failure.h): that cause,
            told apart from crashes, whether or not it is inside the rules of the launcher's offer. */
-        RendererFailure failure = RendererFailure.last(State.folder(context), d.id, launch, build(context), false, 0);
+        RendererFailure failure = RendererFailure.last(State.folder(context), diagnostic, launch, build(context), false, 0);
         if (failure != null) return failure.summary();
         String code = launch.getProperty("exit");
         if (code != null) return "0".equals(code) ? null : "exit " + code;
@@ -606,7 +713,7 @@ public final class Launch {
             if (systemExit != null) return systemExit;
         }
         if (javaCrash != null) return javaCrash;
-        int signal = fatalSignal(State.folder(context), d.id, pid, started);
+        int signal = fatalSignal(State.folder(context), diagnostic, pid, started);
         return signal == 0 ? null : "native signal " + signal;
     }
 
@@ -617,18 +724,20 @@ public final class Launch {
             for (ApplicationExitInfo exit : exits) {
                 if (exit.getTimestamp() < started) break;
                 if (!gameProcess.equals(exit.getProcessName())) continue;
+                if (CrashEvidence.userRemovedTask(exit)) return null;
                 String reason;
                 switch (exit.getReason()) {
                 case ApplicationExitInfo.REASON_CRASH:
-                    if (javaCrash != null) return javaCrash;
-                    reason = "Java crash"; break;
+                    reason = javaCrash != null ? javaCrash : "Java crash"; break;
                 case ApplicationExitInfo.REASON_CRASH_NATIVE: reason = "native crash"; break;
                 case ApplicationExitInfo.REASON_ANR: reason = "ANR"; break;
                 case ApplicationExitInfo.REASON_LOW_MEMORY: reason = "low memory"; break;
+                case ApplicationExitInfo.REASON_SIGNALED: reason = "signal " + exit.getStatus(); break;
                 case ApplicationExitInfo.REASON_EXIT_SELF:
                     return exit.getStatus() == 0 ? null : "exit " + exit.getStatus();
                 default: continue;
                 }
+                CrashEvidence.capture(context, exit, reason);
                 return reason + (exit.getDescription() != null ? ": " + exit.getDescription() : "");
             }
         } catch (RuntimeException e) {

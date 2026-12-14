@@ -28,6 +28,10 @@ import tempfile
 import zipfile
 import zlib
 import test_group_ui
+import test_frontend
+import test_edition_switch
+import test_transactions
+import test_edition_imports
 import test_diagnostics
 import test_shared_folders
 import test_play_button
@@ -118,6 +122,13 @@ def fixtures(folder):
         z.writestr("data/small.txt", b"small file", zipfile.ZIP_STORED)
         z.writestr("data/sub/x.bin", noise(1000), zipfile.ZIP_STORED)
         z.writestr("packed.txt", "compressed " * 100, zipfile.ZIP_DEFLATED)
+    port = ROOT.parent / "port.json"
+    if port.is_file():
+        data = json.loads(port.read_text(encoding="utf-8"))
+        editions = data["distributions"][0]["parts"][0].get("requiredByEdition", {})
+        if "whiplash" in editions:
+            (folder / "base-required.txt").write_text("\n".join(editions["base"]), encoding="utf-8")
+            (folder / "edition-required.txt").write_text("\n".join(editions["whiplash"]), encoding="utf-8")
     # Several distributions: an add-on installed over the original game (one folder holds both, as
     # Heroes V's Hammers of Fate over the original) and a standalone one beside it.
     with zipfile.ZipFile(folder / "editions.zip", "w") as z:
@@ -386,6 +397,10 @@ def main():
         ok &= test_hyperos.check(ROOT, folder)
         ok &= test_driver_download.check(ROOT, folder)
         ok &= test_group_ui.check(ROOT, folder)
+        ok &= test_edition_imports.check(ROOT, folder)
+        ok &= test_edition_switch.check(ROOT, folder)
+        ok &= test_transactions.check(ROOT, folder)
+        ok &= test_frontend.check(ROOT, folder)
         ok &= test_diagnostics.check(ROOT, folder)
         ok &= test_shared_folders.check(ROOT, folder)
         ok &= test_play_button.check(ROOT, folder)

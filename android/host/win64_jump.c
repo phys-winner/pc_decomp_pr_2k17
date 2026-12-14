@@ -1,3 +1,4 @@
+#include "prey_edition.h"
 /* Win64 VCRUNTIME capture, plus the scoped recovery of Lua's rawrunprotected.
  * Arbitrary guest longjmp/SEH unwinding remains unsupported. */
 #include "win64_jump.h"
@@ -35,7 +36,6 @@ typedef struct lua_jump_scope {
     jmp_buf landing;
 } lua_jump_scope;
 static _Thread_local lua_jump_scope *lua_scope;
-extern void L_000180D36C80(CPU *);
 extern es3_ehframe_t *es3_eh_checkpoint(void);
 extern void es3_eh_restore_checkpoint(es3_ehframe_t *);
 
@@ -44,20 +44,21 @@ void prey_lua_protected(CPU *c) {
     es3_ehframe_t *eh = es3_eh_checkpoint();
     lua_scope=&scope;
     if (!setjmp(scope.landing)) {
-        L_000180D36C80(c);
+        (prey_edition()->originals.lua_protected_call)(c);
     } else {
         es3_eh_restore_checkpoint(eh);
         /* Original nonzero-setjmp branch at 0x180D36CFD: unlink
          * lua_longjmp, return its status, and remove the guest frame. */
         uint64_t sp=c->rsp;
-        uint64_t state=rd64(sp+0x150);
-        wr64(state+0xa8,rd64(sp+0x20));
+        const PreyEditionOffsets *o=&prey_edition()->offsets;
+        uint64_t state=rd64(sp+o->lua_state);
+        wr64(state+o->lua_state_jump,rd64(sp+o->lua_previous));
         c->rcx=state;
-        c->rax=rd32(sp+0x130);
-        c->rsp=flags_add(c,sp,0x140,8);
+        c->rax=rd32(sp+o->lua_status);
+        c->rsp=flags_add(c,sp,o->lua_frame,8);
         c->rbx=pop64(c);
         c->rsp+=8;
-        c->rip=UINT64_C(0x180D36D20);
+        c->rip=prey_edition()->addresses.lua_recovery_rip;
         static unsigned recovered;
         if (__atomic_fetch_add(&recovered,1,__ATOMIC_RELAXED)<8)
             fprintf(stderr,"PREY_LUA_RECOVERY status=%u\n",(unsigned)c->rax);
@@ -68,11 +69,12 @@ void prey_lua_protected(CPU *c) {
 int win64_jump_call(CPU *c,const char *name){
     if(!strcmp(name,"longjmp")) {
         lua_jump_scope *s=lua_scope;
-        if(!s || s->cpu!=c || rd64(c->rsp)!=UINT64_C(0x180D36FF0) ||
-           c->rcx!=s->rsp-0x118 || (uint32_t)c->rdx!=1) return 0;
+        const PreyEditionDesc *d=prey_edition();
+        if(!s || s->cpu!=c || rd64(c->rsp)!=d->addresses.lua_jump_return ||
+           c->rcx!=s->rsp-d->offsets.lua_jump_buffer || (uint32_t)c->rdx!=1) return 0;
         windows_jump_buffer saved;
         memcpy(&saved,win64_pointer(c->rcx,sizeof(saved),0),sizeof(saved));
-        if(saved.rip!=UINT64_C(0x180D36CC3) || saved.rsp!=s->rsp-0x148 ||
+        if(saved.rip!=d->addresses.lua_saved_rip || saved.rsp!=s->rsp-d->offsets.lua_saved_rsp ||
            saved.frame!=saved.rsp) jump_stop("invalid Lua jump context");
         c->rbx=saved.rbx; c->rsp=saved.rsp; c->rbp=saved.rbp;
         c->rsi=saved.rsi; c->rdi=saved.rdi; c->r12=saved.r12;

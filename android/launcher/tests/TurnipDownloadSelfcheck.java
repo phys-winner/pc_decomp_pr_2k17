@@ -19,9 +19,15 @@ public final class TurnipDownloadSelfcheck {
         @Override public String getPackageName() { return "com.frostpunk.staticrecomp"; }
     }
     static byte[] elf(int variant) {
-        byte[] bytes = new byte[64];
+        byte[] bytes = new byte[64 + 56 + 64];
         bytes[0]=127; bytes[1]='E'; bytes[2]='L'; bytes[3]='F'; bytes[4]=2; bytes[5]=1;
-        bytes[16]=3; bytes[18]=(byte)183; bytes[63]=(byte)variant;
+        bytes[16]=3; bytes[18]=(byte)183;
+        bytes[32]=64; bytes[40]=(byte)(64 + 56);
+        bytes[52]=64; bytes[54]=56; bytes[56]=1; bytes[58]=64; bytes[60]=1;
+        bytes[64]=1;
+        int filesz = bytes.length;
+        bytes[64 + 32]=(byte)filesz; bytes[64 + 40]=(byte)filesz;
+        bytes[bytes.length - 1]=(byte)variant;
         return bytes;
     }
     static final class Server implements AutoCloseable {
@@ -76,7 +82,7 @@ public final class TurnipDownloadSelfcheck {
             url=server.url();
             TurnipDownload firstJob=new TurnipDownload(context, "first.so", url);
             good(firstJob);
-            need(firstJob.done==64 && firstJob.total==64,"download progress counters");
+            need(firstJob.done==elf(1).length && firstJob.total==elf(1).length,"download progress counters");
             need(server.requests==1, "first driver was not downloaded");
         }
         File first=VulkanDriver.TURNIP.chosen(context);

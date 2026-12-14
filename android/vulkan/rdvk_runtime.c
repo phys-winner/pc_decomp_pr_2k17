@@ -19,6 +19,7 @@
 #include "prey_playtest.h"
 #include "win64.h"
 #include "win64_window.h"
+#include "prey_screenshot.h"
 
 struct VkPresentInfoKHR;
 void (*frostpunk_static_target(uint64_t target))(CPU *);
@@ -30,7 +31,11 @@ _Noreturn void prey_renderer_failed(const char *reason, int device_lost);   /* a
 void prey_texture_cache_limits(uint32_t classes, uint32_t skip_mips);        /* android/host/prey_texture_limit.c */
 uint64_t prey_sched_warm_little(int pin);
 static const rdvk_library *library;
+void prey_rdvk_screenshot_retire(void) { if(library && library->screenshot_retire)library->screenshot_retire(); }
+void prey_rdvk_clean_exit(void) { if (library && library->clean_exit) library->clean_exit(); }
 static int (*gpu_is_adreno8xx)(void);
+static int (*ui_supported)(void);
+int prey_rdvk_ui_supported(void) { return ui_supported ? ui_supported() : 0; }
 /* Optional additive export: the checked rdvk_library ABI is unchanged. */
 int rdvk_gpu_is_adreno8xx(void) {
     return gpu_is_adreno8xx ? gpu_is_adreno8xx() : 0;
@@ -73,11 +78,21 @@ static int host_geometry_detail(void) {
 }
 
 void prey_ui_frame_draws(uint32_t draws);   /* android/app/app.c */
+typedef uint64_t (*shader_progress_fn)(void);
+static shader_progress_fn shader_progress_read;
+uint64_t prey_shader_progress_snapshot(void) {
+    shader_progress_fn read = __atomic_load_n(&shader_progress_read, __ATOMIC_ACQUIRE);
+    return read ? read() : 0;
+}
 static const rdvk_library *entry_of(void *handle) {
     const rdvk_library *(*entry)(void) = handle ? (const rdvk_library *(*)(void))dlsym(handle, "prey_rdvk_library") : NULL;
     const rdvk_library *candidate = entry ? entry() : NULL;
-    if (candidate && candidate->abi == RDVK_ABI && candidate->size == sizeof(rdvk_library))
+    if (candidate && candidate->abi == RDVK_ABI && candidate->size == sizeof(rdvk_library)) {
+        ui_supported = (int (*)(void))dlsym(handle,"rdvk_ui_supported");
+        if (!ui_supported) fprintf(stderr,"RDVK_UISCALE_FALLBACK reason=backend_export old_path=1\n");
         gpu_is_adreno8xx = (int (*)(void))dlsym(handle, "rdvk_gpu_is_adreno8xx");
+        __atomic_store_n(&shader_progress_read, (shader_progress_fn)dlsym(handle, "rdvk_shader_progress"), __ATOMIC_RELEASE);
+    }
     return candidate && candidate->abi == RDVK_ABI && candidate->size == sizeof(rdvk_library) ? candidate : NULL;
 }
 
@@ -151,6 +166,9 @@ int prey_rdvk_configure(PFN_vkGetInstanceProcAddr get, uint32_t width, uint32_t 
     host.in_gameplay = prey_pt_in_gameplay;
     extern int prey_world_drawing(void);
     host.world_drawing = prey_world_drawing;
+    host.screenshot_take = prey_screenshot_take;
+    host.screenshot_valid = prey_screenshot_valid;
+    host.screenshot_pixels = prey_screenshot_pixels;
     host.warm_little = prey_sched_warm_little;
     if (!candidate->init(&host)) {
         fprintf(stderr, "RDVK_DECLINED library=%s\n", where);

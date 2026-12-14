@@ -17,7 +17,7 @@
  *
  * ADPF (launcher option adpf, PORT_OPTION_ADPF, on by default since 26 November 2026;
  * debug.prey.adpf=0 can disable it for development, but cannot override the launcher's off): one APerformanceHint session with the main and render threads,
- * target debug.prey.adpf_ms (default 16.7 ms); each present reports the frame interval minus the
+ * target 75% of the selected frame period (debug.prey.adpf_ms overrides); each present reports the frame interval minus the
  * time the main thread spent waiting for the render thread in the handshake, i.e. the main thread's
  * work for that frame.  The power HAL uses it to raise clocks/placement for exactly these threads.
  *
@@ -40,7 +40,11 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/futex.h>
+#include "prey_edition.h"
+#include "prey_sched_masks.h"
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <link.h>
 
 #define MAX_CPUS 32
 
@@ -50,7 +54,9 @@ uint64_t win64_kernel_sem_objects(void);
 static pthread_once_t sched_once = PTHREAD_ONCE_INIT;
 static int policy;                 /* debug.prey.affinity */
 static int adpf_wanted;            /* debug.prey.adpf */
-static int64_t adpf_target_ns;
+static _Atomic int64_t adpf_target_ns;
+static int64_t adpf_override_ns;
+static uint64_t mask_android;
 static uint64_t mask_all, mask_prime, mask_mid, mask_little;
 static uint64_t mask_default, mask_main, mask_render;
 
@@ -87,17 +93,19 @@ static void mask_text(uint64_t mask, char *out, size_t cap) {
 /* CPU tiers from cpuinfo_max_freq: the highest frequency is "prime" when it is a strict minority
  * (SM8635: one X4 at 3.01 GHz), the lowest is "little", everything between is "mid". */
 static void init_once(void) {
+    cpu_set_t original;
+    if (!sched_getaffinity(0, sizeof original, &original))
+        for (int i = 0; i < MAX_CPUS; ++i) if (CPU_ISSET(i, &original)) mask_android |= UINT64_C(1) << i;
     policy = prop_int("debug.prey.affinity", 3);
     /* Only an explicit "1"/"true" turns the session on; unset or anything else leaves ADPF off. */
     const char *option = getenv("PORT_OPTION_ADPF");
     adpf_wanted = option && (!strcmp(option, "1") || !strcasecmp(option, "true")) && prop_int("debug.prey.adpf", 1);
     fprintf(stderr, "PREY_ADPF_OPTION value=%s wanted=%d\n", option ? option : "(unset)", adpf_wanted);
-    double ms = prop_double("debug.prey.adpf_ms", 16.7);
-    if (ms < 4 || ms > 100) ms = 16.7;
-    adpf_target_ns = (int64_t)(ms * 1e6);
+    double ms = prop_double("debug.prey.adpf_ms", 0);
+    if (ms >= 4 && ms <= 100) adpf_override_ns = (int64_t)(ms * 1e6);
+    adpf_target_ns = adpf_override_ns ? adpf_override_ns : 12500000;
     long freq[MAX_CPUS];
     int n = 0;
-    long hi = -1, lo = -1;
     for (int i = 0; i < MAX_CPUS; ++i) {
         char path[96];
         snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
@@ -108,33 +116,17 @@ static void init_once(void) {
         }
         freq[i] = f;
         n = i + 1;
-        if (f > 0) {
-            if (hi < 0 || f > hi) hi = f;
-            if (lo < 0 || f < lo) lo = f;
-        }
     }
-    int prime_count = 0;
-    for (int i = 0; i < n; ++i) {
-        if (freq[i] <= 0) continue;
-        mask_all |= UINT64_C(1) << i;
-        if (freq[i] == hi) { mask_prime |= UINT64_C(1) << i; ++prime_count; }
-        else if (freq[i] == lo) mask_little |= UINT64_C(1) << i;
-        else mask_mid |= UINT64_C(1) << i;
-    }
-    /* Two tiers only (or a prime tier that is not a minority): no dedicated core for main. */
-    if (!mask_prime || !mask_all || prime_count * 2 >= n || mask_prime == mask_all) policy = 0;
-    if (!mask_mid) mask_mid = mask_all & ~mask_prime & ~mask_little;
-    mask_default = mask_all & ~mask_prime;
-    mask_main = policy == 2 ? mask_prime : (mask_mid | mask_prime);   /* 1 and 3: mid + prime */
-    mask_render = mask_mid ? mask_mid : mask_default;
-    if (!mask_default || !mask_main || !mask_render) policy = 0;
+    PreySchedMasks masks = prey_sched_masks(freq, n, mask_android, policy);
+    mask_all=masks.all;mask_prime=masks.prime;mask_mid=masks.mid;mask_little=masks.little;
+    mask_default=masks.normal;mask_main=masks.main;mask_render=masks.render;policy=masks.policy;
     char a[64], b[64], c[64], d[64];
     mask_text(mask_little, a, sizeof a);
     mask_text(mask_mid, b, sizeof b);
     mask_text(mask_prime, c, sizeof c);
     mask_text(mask_default, d, sizeof d);
     fprintf(stderr, "PREY_SCHED_TOPOLOGY policy=%d adpf=%d target_ms=%.2f little=%s mid=%s prime=%s default=%s\n",
-            policy, adpf_wanted, ms, a, b, c, d);
+            policy, adpf_wanted, atomic_load(&adpf_target_ns) / 1e6, a, b, c, d);
 }
 static void init(void) { pthread_once(&sched_once, init_once); }
 
@@ -148,13 +140,27 @@ static int apply_mask(pid_t tid, uint64_t mask) {
     return status;
 }
 
+__attribute__((visibility("default"))) void prey_sched_native_worker(const char *name, int foreground) {
+    init();
+    if (!policy) return;
+    int saved = errno;
+    uint64_t wanted = foreground ? mask_render : (mask_little ? mask_little : mask_default);
+    int status = apply_mask(0, wanted);
+    cpu_set_t got;
+    uint64_t actual = 0;
+    int readback = sched_getaffinity(0, sizeof got, &got);
+    if (!readback) for (int i = 0; i < MAX_CPUS; ++i) if (CPU_ISSET(i, &got)) actual |= UINT64_C(1) << i;
+    fprintf(stderr, "PREY_SCHED_NATIVE name=%s tid=%ld wanted=0x%" PRIx64 " actual=0x%" PRIx64 " status=%d match=%d\n",
+            name, syscall(SYS_gettid), wanted, actual, status, !status && !readback && wanted == actual);
+    errno = saved;
+}
+
 int prey_sched_policy_active(void) { init(); return policy != 0; }
 
 /* Query the little tier at startup, or place the calling RDVK warm worker there. */
 uint64_t prey_sched_warm_little(int pin) {
     init();
-    if (pin && mask_little && apply_mask(0, mask_little) != 0)
-        fprintf(stderr, "PREY_SCHED warm affinity failed mask=0x%" PRIx64 "\n", mask_little);
+    if (pin) prey_sched_native_worker("rdvk-warm", 0);
     return mask_little;
 }
 
@@ -172,6 +178,7 @@ typedef struct APerformanceHintSession APerformanceHintSession;
 static APerformanceHintManager *(*hint_manager)(void);
 static APerformanceHintSession *(*hint_create)(APerformanceHintManager *, const int32_t *, size_t, int64_t);
 static int (*hint_report)(APerformanceHintSession *, int64_t);
+static int (*hint_update)(APerformanceHintSession *, int64_t);
 static int (*hint_power_efficiency)(APerformanceHintSession *, bool);
 static APerformanceHintSession *_Atomic hint_session;
 static pthread_mutex_t hint_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -191,6 +198,7 @@ static void adpf_try_create(void) {
             hint_create = (APerformanceHintSession *(*)(APerformanceHintManager *, const int32_t *, size_t, int64_t))
                 dlsym(lib, "APerformanceHint_createSession");
             hint_report = (int (*)(APerformanceHintSession *, int64_t))dlsym(lib, "APerformanceHint_reportActualWorkDuration");
+            hint_update = (int (*)(APerformanceHintSession *, int64_t))dlsym(lib, "APerformanceHint_updateTargetWorkDuration");
             hint_power_efficiency = (int (*)(APerformanceHintSession *, bool))dlsym(lib, "APerformanceHint_setPreferPowerEfficiency");
         }
         APerformanceHintManager *manager = hint_manager ? hint_manager() : NULL;
@@ -205,6 +213,20 @@ static void adpf_try_create(void) {
         fprintf(stderr, "PREY_ADPF session=%d main=%d render=%d target_ms=%.2f manager=%d create=%d power_eff=%d\n",
                 session != NULL, (int)m, (int)r, adpf_target_ns / 1e6, manager != NULL, hint_create != NULL,
                 hint_power_efficiency != NULL);
+    }
+    pthread_mutex_unlock(&hint_mutex);
+}
+
+/* Called by the actual renderer limiter; zero cap uses the display rate. */
+__attribute__((visibility("default"))) void prey_sched_frame_target(double fps) {
+    init();
+    int64_t target = adpf_override_ns ? adpf_override_ns : (int64_t)(750000000.0 / (fps >= 1 && fps <= 1000 ? fps : 60));
+    pthread_mutex_lock(&hint_mutex);
+    int64_t old = atomic_exchange(&adpf_target_ns, target);
+    APerformanceHintSession *session = atomic_load(&hint_session);
+    if (old != target) {
+        int result = session && hint_update ? hint_update(session, target) : -1;
+        fprintf(stderr, "PREY_ADPF_TARGET fps=%.2f target_ns=%" PRId64 " override=%d update=%d\n", fps, target, adpf_override_ns != 0, result);
     }
     pthread_mutex_unlock(&hint_mutex);
 }
@@ -274,8 +296,8 @@ int prey_render_flush_wait(uint64_t object) {
     static int on = -1;
     if (on < 0) on = prop_int("debug.prey.flushwait", 1) != 0;
     if (!on || object < 0x10000ull || (object >> 47)) return 0;
-    volatile int32_t *flag = (volatile int32_t *)(uintptr_t)(object + 0x50);
-    volatile uint8_t *quit = (volatile uint8_t *)(uintptr_t)(object + 0x40);
+    volatile int32_t *flag = (volatile int32_t *)(uintptr_t)(object + 0x50ull);
+    volatile uint8_t *quit = (volatile uint8_t *)(uintptr_t)(object + 0x40ull);
     if (*flag || *quit) return 1;
     atomic_fetch_add_explicit(&flush_sleepers, 1, memory_order_seq_cst);
     atomic_thread_fence(memory_order_seq_cst);
@@ -313,7 +335,7 @@ int prey_main_flush_wait(uint64_t object) {
     static int mode = -1;
     if (mode < 0) mode = prop_int("debug.prey.flushwait", 1) != 0 ? prop_int("debug.prey.mainwait", 0) : 0;
     if (mode <= 0 || object < 0x10000ull || (object >> 47)) return 0;
-    volatile int32_t *flag = (volatile int32_t *)(uintptr_t)(object + 0x50);
+    volatile int32_t *flag = (volatile int32_t *)(uintptr_t)(object + 0x50ull);
     int32_t seen = *flag;
     if (!seen) return 1;
     if (mode == 2) {
@@ -358,41 +380,38 @@ void prey_sched_occlusion_wait(int64_t ns, int timed_out, int wfe_slow) {
     if (wfe_slow) atomic_fetch_add_explicit(&occl_wfe_slow, 1, memory_order_relaxed);
 }
 
-/* ---------------------------------------------------------------- PGO profile dump
- * An instrumented build (PERF-PLAN 5.1, -fprofile-instr-generate) has the profile runtime; QA stops
- * the app with force-stop, so atexit never runs: the counters are written every 30 s of play to
- * files/pgo/prey-<pid>.profraw (cumulative, the file is rewritten). */
-extern int __llvm_profile_write_file(void) __attribute__((weak));
-extern void __llvm_profile_set_filename(const char *) __attribute__((weak));
-static void pgo_dump(int64_t ns) {
-    static int64_t next_ns;
-    static int ready;
-    if (!__llvm_profile_write_file || !__llvm_profile_set_filename) return;
-    if (!ready) {
-        ready = 1;
-        const char *base = getenv("PREY_PORT_DIR");
-        if (!base) return;
-        char dir[640], path[700];
-        snprintf(dir, sizeof dir, "%s/pgo", base);
-        mkdir(dir, 0770);
-        snprintf(path, sizeof path, "%s/prey-%d.profraw", dir, (int)getpid());
-        __llvm_profile_set_filename(path);
-        next_ns = ns + 30000000000LL;
-        fprintf(stderr, "PREY_PGO profile=%s\n", path);
-        return;
+static int log_build_id(struct dl_phdr_info *info, size_t size, void *unused) {
+    (void)size; (void)unused;
+    const char *name = strrchr(info->dlpi_name, '/'); name = name ? name + 1 : info->dlpi_name;
+    if (!strstr(name, "prey") && !strstr(name, "whiplash")) return 0;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_NOTE) continue;
+        const unsigned char *p = (const unsigned char *)(info->dlpi_addr + ph->p_vaddr);
+        size_t left = ph->p_memsz;
+        while (left >= sizeof(ElfW(Nhdr))) {
+            ElfW(Nhdr) note; memcpy(&note, p, sizeof note);
+            size_t names = ((size_t)note.n_namesz + 3) & ~(size_t)3;
+            size_t desc = ((size_t)note.n_descsz + 3) & ~(size_t)3;
+            if (names > left - sizeof note || desc > left - sizeof note - names) break;
+            if (note.n_type == NT_GNU_BUILD_ID && note.n_namesz == 4 && !memcmp(p + sizeof note, "GNU", 4)) {
+                char id[129]; unsigned n = note.n_descsz < 64 ? note.n_descsz : 64;
+                for (unsigned j = 0; j < n; ++j) snprintf(id + j * 2, 3, "%02x", p[sizeof note + names + j]);
+                id[n * 2] = 0;
+                fprintf(stderr, "PREY_BUILD library=%s build_id=%s\n", name, id);
+            }
+            size_t step = sizeof note + names + desc; p += step; left -= step;
+        }
     }
-    if (ns < next_ns) return;
-    next_ns = ns + 30000000000LL;
-    int64_t t0 = now_ns();
-    int status = __llvm_profile_write_file();
-    fprintf(stderr, "PREY_PGO write status=%d ms=%.1f\n", status, (now_ns() - t0) / 1e6);
+    return 0;
 }
 
 /* ---------------------------------------------------------------- per present (render thread) */
 void prey_sched_present(int64_t ns) {
     static int64_t last_ns, last_log_ns;
+    static int builds_logged;
+    if (!builds_logged) { builds_logged = 1; dl_iterate_phdr(log_build_id, NULL); }
     init();
-    pgo_dump(ns);
     int64_t interval = last_ns ? ns - last_ns : 0;
     last_ns = ns;
     int64_t waited = atomic_exchange_explicit(&main_wait_ns_pending, 0, memory_order_relaxed);
@@ -411,20 +430,26 @@ void prey_sched_present(int64_t ns) {
         last_log_ns = ns;
         uint64_t n = atomic_exchange(&occl_waits, 0), t = atomic_exchange(&occl_wait_ns, 0);
         uint64_t to = atomic_exchange(&occl_timeouts, 0), slow = atomic_exchange(&occl_wfe_slow, 0);
+        struct rusage usage = {0};
+        static long last_major;
+        int mem_ok = !getrusage(RUSAGE_SELF, &usage);
+        long major_delta = mem_ok && usage.ru_majflt >= last_major ? usage.ru_majflt - last_major : 0;
+        if (mem_ok) last_major = usage.ru_majflt;
         uint64_t sem[8];
         win64_kernel_sem_stats(sem);
         fprintf(stderr, "PREY_SCHED secs=%.1f policy=%d main=%d render=%d adpf=%d reports=%" PRIu64 " errors=%" PRIu64
                 " last_actual_ms=%.2f occl_waits=%" PRIu64 " occl_avg_us=%.1f occl_ms_per_s=%.2f occl_timeouts=%" PRIu64
                 " wfe_slow=%" PRIu64 " sem_rel_s=%.0f sem_wake_s=%.0f sem_multi_s=%.0f sem_wait_s=%.0f sem_now_s=%.0f"
                 " sem_spin_s=%.0f sem_sleep_s=%.0f sem_sleeping=%" PRIu64 " sem_objects=%" PRIu64 " flush_waits_s=%.0f flush_wakes_s=%.0f done_waits_s=%.0f done_wakes_s=%.0f"
-                " done_wfe_s=%.0f done_wfe_timeouts_s=%.1f\n",
+                " done_wfe_s=%.0f done_wfe_timeouts_s=%.1f maxrss_kB=%ld majflt=%ld majflt_delta=%ld target_ms=%.2f\n",
                 secs, policy, (int)atomic_load(&main_tid), (int)atomic_load(&render_tid), session != NULL,
                 atomic_load(&hint_reports), atomic_load(&hint_report_errors), atomic_load(&hint_last_actual) / 1e6,
                 n, n ? t / 1e3 / (double)n : 0.0, t / 1e6 / secs, to, slow,
                 sem[0] / secs, sem[1] / secs, sem[2] / secs, sem[3] / secs, sem[4] / secs, sem[5] / secs, sem[6] / secs,
                 sem[7], win64_kernel_sem_objects(), atomic_exchange(&flush_waits, 0) / secs, atomic_exchange(&flush_wakes, 0) / secs,
                 atomic_exchange(&done_waits, 0) / secs, atomic_exchange(&done_wakes, 0) / secs,
-                atomic_exchange(&done_wfe_waits, 0) / secs, atomic_exchange(&done_wfe_timeouts, 0) / secs);
+                atomic_exchange(&done_wfe_waits, 0) / secs, atomic_exchange(&done_wfe_timeouts, 0) / secs, mem_ok ? usage.ru_maxrss : -1L,
+                mem_ok ? usage.ru_majflt : -1L, mem_ok ? major_delta : -1L, atomic_load(&adpf_target_ns) / 1e6);
     }
 }
 
@@ -436,15 +461,17 @@ void prey_sched_present(int64_t ns) {
  * the device has shaderFloat16, debug.prey.fsr_half=0 for FP32) 0.8-1.0 ms; a 5 min soak with FP32 EASU
  * fell from 58.8 to 54.2 FPS as the SoC heated (96 C) while the bilinear soaks stayed at 58.8.  So
  * bilinear is the default.
- * Launcher option "upscaler" (PORT_OPTION_UPSCALER bilinear | fsr1, default bilinear); debug.prey.upscaler=0/1
+ * Launcher option "upscaler" (PORT_OPTION_UPSCALER bilinear | fsr1 | sgsr1, default bilinear); debug.prey.upscaler=0/1/3
  * overrides.  libprey_app.so is linked with -z global, so the symbol is in the global scope. */
 __attribute__((visibility("default"))) int frostpunk_dxvk_upscaler(void) {
     static int mode = -1;
     if (mode < 0) {
         int forced = prop_int("debug.prey.upscaler", -1);
         const char *option = getenv("PORT_OPTION_UPSCALER");
-        mode = forced >= 0 ? (forced != 0) : (option && !strcmp(option, "fsr1"));
-        fprintf(stderr, "PREY_UPSCALER mode=%s\n", mode ? "fsr1" : "bilinear");
+        mode = forced >= 0 ? (forced == 3 ? 3 : forced != 0) :
+               (option && !strcmp(option, "sgsr1") ? 3 : (option && !strcmp(option, "fsr1")));
+        fprintf(stderr, "PREY_UPSCALER mode=%s source=%s\n", mode == 3 ? "sgsr1" : mode ? "fsr1" : "bilinear",
+                forced >= 0 ? "debug.prey.upscaler" : option ? "launcher" : "default");
     }
     return mode;
 }

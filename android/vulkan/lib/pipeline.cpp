@@ -1,3 +1,4 @@
+#include "native_worker.h"
 #include "pipeline.h"
 #include <algorithm>
 #include <array>
@@ -21,6 +22,11 @@
 #include "rdvk.h"
 #include "stability.h"
 #include "ssdo_specialize.h"
+
+static std::atomic<uint64_t> shader_progress_snapshot;
+extern "C" __attribute__((visibility("default"))) uint64_t rdvk_shader_progress(void) {
+    return shader_progress_snapshot.load(std::memory_order_relaxed);
+}
 
 namespace rdvk {
 namespace {
@@ -136,6 +142,8 @@ void pipeline_cache_init() {
 }
 
 void pipeline_cache_save() {
+    static std::mutex save_mutex;
+    std::lock_guard save_lock(save_mutex);
     if (!cache) return;
     size_t size = 0;
     if (vk.vkGetPipelineCacheData(gpu.device, cache, &size, nullptr) != VK_SUCCESS || !size) return;
@@ -507,8 +515,19 @@ struct Warm {
     FILE* append = nullptr;
     size_t loaded = 0, duplicates = 0, invalid = 0, remapped = 0;
     bool stats_dirty = true;
+    size_t prepared = 0;
+    bool in_flight = false;
 };
 Warm& warm() { static Warm w; return w; }
+bool warm_prepared(WarmResult result) {
+    return result == WarmResult::Built || result == WarmResult::Cached || result == WarmResult::Recorded;
+}
+/* O(1), under w.m; the UI reads only the host's atomic snapshot. */
+void warm_publish(const Warm& w) {
+    constexpr uint64_t mask = (uint64_t(1) << 30) - 1;
+    shader_progress_snapshot.store((uint64_t(w.records.size()) & mask) | ((uint64_t(w.prepared) & mask) << 30)
+        | (w.in_flight || !w.queue.empty() ? uint64_t(1) << 60 : 0), std::memory_order_relaxed);
+}
 constexpr uint32_t kWarmMagic = 0x4D575052u;   /* "RPWM" */
 
 uint64_t fnv_bytes(const void* data, size_t size) {
@@ -589,6 +608,7 @@ bool warm_parse(const uint8_t* p, size_t n, WarmRecord& r) {
 
 /* Under w.m. */
 void warm_add(Warm& w, WarmRecord&& r) {
+    if (warm_prepared(r.result)) ++w.prepared;
     uint32_t index = uint32_t(w.records.size());
     for (uint64_t h : r.shader) if (h) {
         auto& list = w.by_shader[h];
@@ -685,6 +705,7 @@ Shader* async_hold(const Shader* s) {
 }
 
 void async_thread() {
+    native_worker("rdvk-pipeline");
     AsyncState& a = async_state();
     for (;;) {
         AsyncJob job;
@@ -789,6 +810,7 @@ void warm_refresh(Warm& w, uint64_t hash) {
     for (uint32_t index : it->second) {
         auto& r = w.records[index];
         ++r.generation;
+        if (warm_prepared(r.result)) --w.prepared;
         r.result = WarmResult::Pending;
         if (r.queued) continue;
         bool ready = true;
@@ -800,6 +822,7 @@ void warm_refresh(Warm& w, uint64_t hash) {
         }
     }
     w.stats_dirty = true;
+    warm_publish(w);
     w.wake.notify_one();
 }
 
@@ -868,6 +891,8 @@ void warm_jobs(bool policy, bool play) {
             if (policy && bool(host->in_gameplay()) != play) return;
             index = w.queue.front();
             w.queue.pop_front();
+            w.in_flight = true;
+            warm_publish(w);
             auto& rec = w.records[index];
             rec.queued = false;
             for (int i = 0; i < 5; ++i) {
@@ -904,7 +929,10 @@ void warm_jobs(bool policy, bool play) {
                 input.magic = 0; blend.magic = 0;
             }
             std::lock_guard lock(w.m);
-            if (w.records[index].generation == r.generation) w.records[index].result = result;
+            if (w.records[index].generation == r.generation) {
+                if (warm_prepared(result)) ++w.prepared;
+                w.records[index].result = result;
+            }
             if (r.priority) log("RDVK_WARM priority index=%u result=%d", index, int(result));
             if (trace_recipes() && result == WarmResult::Built) {
                 auto payload = warm_serialize(r);
@@ -914,15 +942,21 @@ void warm_jobs(bool policy, bool play) {
         }
         /* Final release may call warm_shader_destroyed; never hold w.m here. */
         for (Shader* base : bases) if (base) release(base);
+        {
+            std::lock_guard lock(w.m);
+            w.in_flight = false;
+            warm_publish(w);
+        }
     }
 }
 
 void warm_thread() {
+    native_worker("rdvk-warm");
     static const bool policy = property("debug.prey.rdvk_warmplay") == "1";
     constexpr int play_nice = 10;
-    setpriority(PRIO_PROCESS, 0, 0);
+    if (setpriority(PRIO_PROCESS, 0, 10) != 0) log("RDVK_WARM setpriority failed");
     log("RDVK_WARM play_policy=%s cpus=0x%llx nice=%d", policy ? "on" : "off",
-        (unsigned long long)(policy ? host->warm_little(0) : 0), policy ? play_nice : 0);
+        (unsigned long long)host->warm_little(0), play_nice);
     for (;;) {
         warm_jobs(policy, false);
         /* An app may lack permission to raise its priority again. Keep the

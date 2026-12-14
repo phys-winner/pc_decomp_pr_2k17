@@ -39,7 +39,8 @@ std::unique_ptr<File> File::open(const std::string& path, std::string& error, co
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
 #ifdef __ANDROID__
     if (fd < 0 && errno == ENOENT && archive && path.compare(0, archive->root.size(), archive->root) == 0) {
-        const zm_entry* e = zm_find(archive->mount, path.c_str() + archive->root.size());
+        std::string key = archive->prefix + path.substr(archive->root.size());
+        const zm_entry* e = zm_find(archive->mount, key.c_str());
         if (e && !(e->flags & ZM_SIDECAR)) {
             f->handle_ = fcntl(archive->fd, F_DUPFD_CLOEXEC, 0);
             if (f->handle_ < 0) { error = "cannot duplicate archive fd"; return nullptr; }
@@ -96,15 +97,29 @@ bool key_from_dll(const std::string& dll, Key& key, std::string& error, const Ar
     std::vector<uint8_t> data(size_t(f->size()));
     if (!f->read(0, data.data(), data.size())) { error = "cannot read PreyDll.dll"; return false; }
     static const uint8_t der[7] = {0x30, 0x81, 0x89, 0x02, 0x81, 0x81, 0x00};
-    auto it = std::search(data.begin(), data.end(), der, der + 7);
-    if (it == data.end() || data.end() - it < 7 + 128 + 5 || std::search(it + 1, data.end(), der, der + 7) != data.end()) {
+    auto key_at = data.end();
+    for (auto it = std::search(data.begin(), data.end(), der, der + 7);
+         it != data.end(); it = std::search(it + 1, data.end(), der, der + 7)) {
+        if (data.end() - it < 140) continue;
+        const uint8_t* exponent = &*it + 135;
+        if (exponent[0] != 2 || exponent[1] != 3 || exponent[2] != 1 ||
+            exponent[3] != 0 || exponent[4] != 1) continue;
+        if (key_at != data.end()) { error = "multiple RSA public keys"; return false; }
+        key_at = it;
+    }
+    if (key_at == data.end()) {
         error = "PreyDll.dll holds no single RSA public key";
         return false;
     }
-    const uint8_t* p = &*it + 7;
+    const uint8_t* p = &*key_at + 7;
     if (p[128] != 0x02 || p[129] != 0x03) { error = "unexpected RSA exponent field"; return false; }
     key.n.assign(p, p + 128);
     key.e = uint32_t(p[130]) << 16 | uint32_t(p[131]) << 8 | p[132];
+    key.alternatives.clear();
+    /* Fragment offsets are applied only to the exact reviewed DLL image. */
+    uint8_t digest[32];
+    prey_crypto::sha256(data.data(), data.size(), digest);
+#include "prey_pak_key_recipes.inc"
     return key.e > 1;
 }
 
@@ -177,13 +192,21 @@ bool Pak::open(const std::string& path, const Key* key, std::string& error, cons
         if (p + enc_size > clen || enc_size < 4 + 17 * 128) { error = "truncated PAK key table"; return false; }
         const uint8_t* blocks = c + p + 4;
         std::vector<uint8_t> iv, keys[16];
-        auto open_block = [&](const uint8_t* b, std::vector<uint8_t>& out) {
-            std::vector<uint8_t> m = prey_crypto::rsa_public(b, 128, key->n.data(), key->n.size(), key->e);
+        auto open_block = [&](const Key& candidate, const uint8_t* b, std::vector<uint8_t>& out) {
+            std::vector<uint8_t> m = prey_crypto::rsa_public(b, 128, candidate.n.data(), candidate.n.size(), candidate.e);
             return prey_crypto::oaep_decode(m, out) && out.size() == 16;
         };
-        if (!open_block(blocks, iv)) { error = "PAK IV block did not decode"; return false; }
-        for (int i = 0; i < 16; ++i)
-            if (!open_block(blocks + 128 + 128 * i, keys[i])) { error = "PAK key block did not decode"; return false; }
+        std::vector<const Key*> candidates{key};
+        for (const Key& alternative : key->alternatives) candidates.push_back(&alternative);
+        bool decoded = false;
+        for (const Key* candidate : candidates) {
+            if (!open_block(*candidate, blocks, iv)) continue;
+            decoded = true;
+            for (int i = 0; i < 16; ++i)
+                if (!open_block(*candidate, blocks + 128 + 128 * i, keys[i])) { decoded = false; break; }
+            if (decoded) break;
+        }
+        if (!decoded) { error = "PAK RSA key candidates did not decode all 17 key blocks"; return false; }
         ciphers_.clear();
         ciphers_.reserve(16);
         for (int i = 0; i < 16; ++i) ciphers_.emplace_back(keys[i].data());

@@ -18,3 +18,7 @@ FILE *fp_data_stream(const fp_data_file *file);
 FILE *fp_data_fopen(const char *path, const char *mode);
 void *fp_data_map(const fp_data_file *file, uint64_t at, size_t size, int prot, void *requested, void **base, size_t *bytes);
 int fp_data_next(const char *folder, size_t *cursor, char *name, size_t capacity, struct stat *st);
+
+void fp_data_set_subroot(const char *relative);
+void prey_file_trace(const char *path, uint64_t size, int writing);
+void prey_file_trace_fd(int fd, int writing);

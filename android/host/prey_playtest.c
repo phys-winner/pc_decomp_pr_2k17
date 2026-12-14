@@ -1,12 +1,15 @@
 /* The Vulkan submit queue delivers successful presents in order. Its single producer
- * publishes fixed snapshots. Only the writer (or the stall watchdog under drain_lock)
+ * publishes fixed snapshots. Only the writer
  * opens files, inspects /proc, resolves event labels and formats rows. */
 #include "prey_playtest.h"
+#include "prey_aasink_entry.h"
+#include "prey_bottleneck.h"
 #include "../vulkan/rdvk_memory.h"
 #include "port_logic.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
@@ -35,6 +38,12 @@ typedef struct { uint64_t ns, serial, event; int scene; int hitch_extra; uint32_
 typedef struct { uint64_t id, ns; int loading; char label[96]; } Event;
 static Frame frames[FRAME_CAP];
 static _Atomic uint64_t head, tail, drops;
+static _Atomic uint64_t bottleneck_sample;
+unsigned prey_pt_bottleneck(void) {
+    uint64_t sample = atomic_load_explicit(&bottleneck_sample, memory_order_relaxed);
+    uint64_t seconds = prey_pt_now() / UINT64_C(1000000000);
+    return sample && seconds >= (sample >> 8) && seconds - (sample >> 8) <= 2 ? (unsigned)(sample & 255) : 0;
+}
 static _Atomic uint64_t counts[4], durations[4], pak_bytes;
 static _Atomic clockid_t role_clock[2];
 static _Atomic uint64_t gpu_samples[GPU_CAP];
@@ -43,6 +52,7 @@ static _Atomic uint64_t last_event;
 static atomic_int load_pending;
 static pthread_mutex_t event_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t drain_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int stall_flush_requested;
 
 static uint64_t clock_ns(clockid_t clock) {
     struct timespec t;
@@ -145,6 +155,10 @@ void prey_pt_note_file(const char *path, uint64_t dur_ns) {
     hitch_release();
 }
 void prey_pt_world_label(const char *label) {
+    /* This signal must also run when hitch-file diagnostics are disabled. */
+    if (label && (!strcmp(label, "UISoundPlay/Play_Shell_Attract_Open") ||
+                  !strcmp(label, "UISoundPlay/Play_Shell_MainMenu_Open")))
+        prey_aasink_load_event("shell_return", label);
     if (!label || !label[0] || !hitch_files_on()) return;
     char stored[96];
     hitch_copy_path(stored, sizeof stored, label);
@@ -209,8 +223,37 @@ static uint64_t gpu_ns(uint64_t serial) {
 static void token(char *text) {
     for (; *text; ++text) if (isspace((unsigned char)*text) || (unsigned char)*text < 32) *text = '_';
 }
+static void native_log_trim_archives(const char *dir) {
+    /* Existing writer only: never copy logs on NativeActivity's startup path. */
+    const char *names[] = {"native.log.previous", "native.log.previous2", "native-qa.log.previous", "native-qa.log.previous2"};
+    char path[1024], recent[65536];
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) continue;
+        struct stat st;
+        if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 16 * 1024 * 1024) {
+            ssize_t n = pread(fd, recent, sizeof recent, st.st_size - sizeof recent);
+            if (n > 0 && pwrite(fd, recent, (size_t)n, 0) == n) ftruncate(fd, n);
+        }
+        close(fd);
+    }
+}
+static void native_log_cap(void) {
+    /* Bound just the native log, never game saves, at the existing sampling cadence. */
+    struct stat log_stat;
+    if (!fstat(STDERR_FILENO, &log_stat) && S_ISREG(log_stat.st_mode) && log_stat.st_size > 16 * 1024 * 1024) {
+        /* Constant-time reset: no copying a large public-storage log on the frame path. */
+        if (!ftruncate(STDERR_FILENO, 0)) {
+            lseek(STDERR_FILENO, 0, SEEK_SET);
+            fprintf(stderr, "PREY_LOG capped_bytes=16777216 reset=1\n");
+        }
+    }
+}
 static void memory_sample(const char *event) {
     if (!prey_budget.period_sec) return;
+    static pthread_mutex_t memory_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&memory_lock);
     long rss = -1, swap = -1, anon = -1, file = -1;
     FILE *status = fopen("/proc/self/status", "r");
     if (status) {
@@ -222,6 +265,14 @@ static void memory_sample(const char *event) {
             sscanf(line, "RssFile: %ld", &file);
         }
         fclose(status);
+    }
+    struct rusage usage;
+    static _Atomic long last_major;
+    long major = -1, delta = -1;
+    if (!getrusage(RUSAGE_SELF, &usage)) {
+        major = usage.ru_majflt;
+        long previous = atomic_exchange_explicit(&last_major, major, memory_order_relaxed);
+        delta = major >= previous ? major - previous : 0;
     }
     rdvk_memory_stats *s = &prey_gpu_memory;
     unsigned count = __atomic_load_n(&s->type_count, __ATOMIC_ACQUIRE);
@@ -237,12 +288,14 @@ static void memory_sample(const char *event) {
     for (unsigned i = 0; count && i < s->heap_count; ++i)
         used += snprintf(sizes + used, sizeof sizes - used, "%s%" PRIu64, i ? "," : "", heaps[i]);
     fprintf(stderr, "PREY_MEM event=%s VmRSS_kB=%ld VmSwap_kB=%ld RssAnon_kB=%ld RssFile_kB=%ld "
-            "heap_bytes=[%s] type_bytes=[%s] images=%" PRIu64 " buffers=%" PRIu64 "\n",
-            event, rss, swap, anon, file, sizes, types,
+            "majflt=%ld majflt_delta=%ld heap_bytes=[%s] type_bytes=[%s] images=%" PRIu64 " buffers=%" PRIu64 "\n",
+            event, rss, swap, anon, file, major, delta, sizes, types,
             __atomic_load_n(&s->images, __ATOMIC_RELAXED), __atomic_load_n(&s->buffers, __ATOMIC_RELAXED));
+    pthread_mutex_unlock(&memory_lock);
 }
 
 void prey_pt_event(const char *kind, const char *detail) {
+    prey_aasink_load_event(kind, detail);
     static unsigned neuromod_purchases;
     pthread_mutex_lock(&event_lock);
     uint64_t prev = LOAD(last_event), id = prev + 1;
@@ -267,6 +320,10 @@ void prey_pt_event(const char *kind, const char *detail) {
     atomic_store_explicit(&last_event,id,memory_order_release);
     pthread_mutex_unlock(&event_lock);
     if (!strcmp(kind,"load_start") || !strcmp(kind,"load_end")) memory_sample(kind);
+    if (!strcmp(kind,"load_end")) {
+        extern void prey_io_scan_report(void) __attribute__((weak));
+        if (prey_io_scan_report) prey_io_scan_report();
+    }
 }
 
 int prey_pt_in_gameplay(void) {
@@ -420,8 +477,8 @@ static void row(const char *tag,const Frame *f,const Counters *base,double fps,
     write_row(line);
 }
 
-/* Serialized consumer state. Watchdog drains pending hitch rows during a freeze
- * without advancing the regular one-second CPU/counter sampling window. */
+/* Serialized consumer state. The watchdog only requests a writer flush; it
+ * must never wait for the writer's file I/O or event-label lock. */
 static Frame last, period;
 static uint64_t nframes,worst,gpu_count,gpu_sum,gpu_peak;
 static void drain(uint64_t now) {
@@ -456,19 +513,18 @@ static void drain(uint64_t now) {
     atomic_store_explicit(&tail,read,memory_order_release);
 }
 void prey_pt_flush_stall(void) {
-    pthread_mutex_lock(&drain_lock);
-    drain(prey_pt_now());
-    if (log_file) fflush(log_file);
-    fflush(stderr);
-    pthread_mutex_unlock(&drain_lock);
+    atomic_store_explicit(&stall_flush_requested, 1, memory_order_relaxed);
 }
 static void *writer(void *unused) {
     (void)unused;
     pthread_setname_np(pthread_self(),"PreyPlaytest");
+    extern void prey_sched_native_worker(const char *, int);
+    prey_sched_native_worker("playtest", 0);
     setpriority(PRIO_PROCESS,0,10);
     pthread_mutex_lock(&drain_lock);
     const char *dir=getenv("PREY_PORT_DIR");
     if (!dir || !*dir) dir="/data/data/com.prey.staticrecomp/files";
+    native_log_trim_archives(dir);
     snprintf(log_path,sizeof log_path,"%s/playtest.log",dir);
     snprintf(old_path,sizeof old_path,"%s/playtest.log.1",dir);
     period=sample(prey_pt_now(),0);
@@ -481,15 +537,26 @@ static void *writer(void *unused) {
         struct timespec deadline={(time_t)(next/SECOND),(long)(next%SECOND)};
         while (clock_nanosleep(CLOCK_MONOTONIC,TIMER_ABSTIME,&deadline,NULL)==EINTR) {}
         pthread_mutex_lock(&drain_lock);
+        native_log_cap();
         Frame current=sample(prey_pt_now(),0);
         sample_tasks();
         drain(current.ns);
         uint64_t idle=last.ns && current.ns>last.ns ? current.ns-last.ns : 0;
         row("PREY_PT",&current,&period.totals,(double)nframes*SECOND/(current.ns-period.ns),
             worst,idle>worst?idle:worst,gpu_count?gpu_sum/gpu_count:UNKNOWN,gpu_count?gpu_peak:UNKNOWN);
+        uint64_t cpu[2] = {UNKNOWN, UNKNOWN};
+        for (unsigned i = 0; i < 2; ++i)
+            if (nframes && current.totals.clocks[i] == period.totals.clocks[i]
+                    && current.totals.cpu[i] != UNKNOWN && period.totals.cpu[i] != UNKNOWN
+                    && current.totals.cpu[i] >= period.totals.cpu[i])
+                cpu[i] = (current.totals.cpu[i] - period.totals.cpu[i]) / nframes;
+        unsigned bound = prey_bottleneck(cpu[0], cpu[1], gpu_count && gpu_count >= (nframes * 3 + 3) / 4 ? gpu_sum / gpu_count : UNKNOWN,
+                                         nframes ? (current.ns - period.ns) / nframes : 0);
+        atomic_store_explicit(&bottleneck_sample, ((current.ns / SECOND) << 8) | bound, memory_order_relaxed);
         period=current;
         worst=nframes=gpu_sum=gpu_count=gpu_peak=0;
         if (log_file) fflush(log_file);
+        if (atomic_exchange_explicit(&stall_flush_requested, 0, memory_order_relaxed)) fflush(stderr);
         pthread_mutex_unlock(&drain_lock);
         if (mem_interval && current.ns >= next_mem) {
             memory_sample("periodic");

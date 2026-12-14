@@ -28,16 +28,24 @@ BROKEN = re.compile(r"^(?P<indent>\s*)\{ float _a = c->xmm\[\d+\]\.f32\[0\], _b 
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    check = "--check" in sys.argv[1:]
-    dll = Path(args[0]) if args else lift_prey.DEFAULT_DLL
-    if lift_prey.digest(dll) != lift_prey.PREYDLL_SHA256:
-        raise SystemExit("not the pinned base-game PreyDll.dll: %s" % dll)
+    import argparse
+    from prey_editions import edition
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dll", nargs="?", type=Path)
+    parser.add_argument("--edition", choices=("base", "whiplash"), default="base")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    selected = edition(args.edition)
+    check = args.check
+    dll = args.dll or selected["dll"]
+    generated = selected["generated"]
+    if lift_prey.digest(dll) != selected["sha256"]:
+        raise SystemExit("not the pinned edition DLL: %s" % dll)
     data, base, image_size, entry, sections, *_ = generate64.read_pe(dll)
     read_va = generate64.make_reader(data, base, sections)
     lifter = lift_prey.PreyLifter(image_size=image_size, read_va=read_va, image_base=base)
     fixed = units = 0
-    for path in sorted(GENERATED.glob("recomp_funcs_*.c")):
+    for path in sorted(generated.glob("recomp_funcs_*.c")):
         text = path.read_bytes().decode("utf-8")
         if ": cmp" not in text:
             continue

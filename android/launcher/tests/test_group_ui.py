@@ -29,7 +29,7 @@ def check(root, folder):
         "private String effectiveRenderer(", "private boolean launchWhenReady(", "@Override public void onUserInteraction(",
         "private void pickFolder(", "private void resumeFolderPicker(", "private void refreshDistributions(",
         "private static final class FileStatus", "private File downloadsFolder(", "private void pickArchive(", "private void addGameDataActions(",
-        "private void refreshFiles(", "private String missingSummary(", "private boolean allFixed("))
+        "private void refreshFiles(", "private boolean editionInstalled(", "private String missingSummary(", "private boolean allFixed("))
     methods += "\n" + re.search(r"    private boolean playReady\(\) [^\n]+", source).group()
     program = r'''
 import java.util.*;
@@ -61,8 +61,11 @@ class TextView extends View {
     void setAccessibilityLiveRegion(int v){}
     void setTypeface(Object font){}
 }
+class org {static class json {static class JSONObject {String optString(String k,String fallback){return fallback;}}}}
 class Ui {
+    Ui(){} Ui(Object context){}
     static final int WARNING=3,PRIMARY=0,SECONDARY=1,QUIET=2; final int good=2,muted=4,accent=5,error=6;final Object bold=new Object();
+    View choice(String title,String hint,boolean selected,boolean enabled,Runnable run){TextView v=label(title,14,text);v.click=run;v.enabled=enabled;v.tag=title;return v;}
     TextView button(String title,int kind,Runnable run){TextView t=label(title,15,text);t.click=run;t.tag=title;return t;}
     TextView button(String title,int kind,Object theme,Runnable run){TextView t=button(title,kind,run);t.style=theme;return t;}
     LinearLayout buttons(TextView... list){LinearLayout c=new LinearLayout();for(TextView v:list)c.addView(v);return c;}
@@ -79,6 +82,8 @@ class Ui {
     }
 }
 class Texts {
+    static final int SWITCH_WAIT=269,CANCEL=23;
+    static String editionPlay(Object c,String edition){return t(c,PLAY);}
     static final int GAME_FILES=5,PLAY=0,RENDERER=59,SPACE=74,ABOUT=80,TEXTURES=98,
         SELECTED_RENDERER=71,TEX_SUPPORTED=222,TEX_MISSING=221,TEX_UNCHECKED=223,TEX_UNKNOWN_SOURCE=230,LAST_CRASH=231,PERM_FILES=40,UPDATE_AVAILABLE=90,OPTIONS=72,
         TEX_ORIGINALS=165,TEX_STATUS=166,TEX_CHECK_FAILED=167,COPY_DIAGNOSTICS=168,DIAGNOSTICS_COPIED=169,
@@ -86,15 +91,15 @@ class Texts {
         NEEDS_FILES_ACCESS=133,MISSING=3,CHOOSE_GAME_FILES=185,REFUSED=134,LAST_EXIT=122,N_FAILED_DEFAULT=135,
         N_FAILED=70,RETURN=1,NOT_FOUND_YET=4,FIXED_HINT=10,IMPORT_FOLDER=8,IMPORT_ARCHIVE=9,ARCHIVE=7,
         GOG_IMPORT=175,GOG_HINT=176,PICKER_DISABLED_BUILTIN=130,PICKER_MISSING_BUILTIN=131,ENABLE=45,RF_NOTE=243,TEX_ALL_SUPPORTED=244,
-        ARCHIVE_UNAVAILABLE=255,CHOOSE_ZIP=256,FOUND_DOWNLOAD_ARCHIVE=257,USE_DOWNLOAD_ARCHIVE=258,CHOOSE_DOWNLOAD_ARCHIVE=259,STORAGE_SETTINGS=260;
+        ARCHIVE_UNAVAILABLE=255,CHOOSE_ZIP=256,FOUND_DOWNLOAD_ARCHIVE=257,USE_DOWNLOAD_ARCHIVE=258,CHOOSE_DOWNLOAD_ARCHIVE=259,STORAGE_SETTINGS=260,EDITION=261,EDITION_FILES_MISSING=262,EDITION_RUNNING=263;
     static String t(Object context,int id){return Integer.toString(id);}
     static String fmt(Object c,int id,Object... args){return t(c,id)+":"+Arrays.toString(args);}
     static String of(Object c,Object text){return text.toString();}
 }
 class Gpu {boolean probed=true;Long formats;}
 class TextureBackend {static final int ASTC=2;static class Scan {List<String> formats;boolean originalsRemoved;int converted;String failure;}}
-class State {static final String CHOICES="choices";static int writes;static final Properties values=new Properties();interface Change{void apply(Properties p);}static boolean update(Object c,String f,Change change){++writes;change.apply(values);return true;}
-    static String launch(String d){return d;}static String get(Object c,String f,String key,String fallback){return values.getProperty(key,fallback);}}
+class State {static boolean put(Object c,String f,String k,String v){values.setProperty(k,v);return true;}static final String CHOICES="choices";static int writes;static final Properties values=new Properties();interface Change{void apply(Properties p);}static boolean update(Object c,String f,Change change){++writes;change.apply(values);return true;}
+    static Properties read(Object c,String f){return new Properties();} static String launch(String d){return d;}static String get(Object c,String f,String key,String fallback){return values.getProperty(key,fallback);}}
 class Build {static class VERSION {static int SDK_INT=37;}}
 class Pickers {
     static final int OK=0,FOLDER=1,ZIP=2,GOG=3,DISABLED=4;
@@ -112,21 +117,30 @@ class Storage {
     static void appSettings(Object c){}
 }
 class Install {
+    static String selectedEdition(Object c){return "base";}
+    static boolean editionPresent(Spec.Part p,File f,String e){throw new AssertionError("8: UI must render the worker snapshot");}
     static String key(Spec.Distribution d,Spec.Part p){return (p.folderGroup.isEmpty()?d.id:p.folderGroup)+"."+p.id;}
     static File folder(Object c,Spec s,Spec.Distribution d,Spec.Part p){return new File("/games/"+(p.folderGroup.isEmpty()?d.id:p.folderGroup));}
     static String mount(Object c,Spec.Distribution d,Spec.Part p){return p.mount;}
     static File child(File root,String path){return null;}
+    static File defaultImportTarget(Object c,Spec s,Spec.Part p){return new File("/games/import");}
 }
 class Launch {
+    static void cancelEditionSwitch(Object c){}
+    static boolean switchWaiting(Object c){return false;}
+    static boolean editionMismatch(Properties p,String e){return false;}
+    static String option(Object c,Spec.Option o){return State.values.getProperty("option.edition","base");}
     /* DXT SUPPORT */
     static boolean present(Object c,Spec.Distribution d){return d.present;}static boolean running(Object c,Spec.Distribution d){return d.running;}
     static String refusal(Object c,Spec.Distribution d){return null;}static String lastExit(Object c,Spec.Distribution d){return null;}
     static void resume(Object c,Spec.Distribution d){}
 }
 class Spec {
+    org.json.JSONObject editionStyle(Object c){return null;} org.json.JSONObject editionTheme(Object c){return null;}
+    static class Option {List<String> choices=new ArrayList<>(Arrays.asList("base","whiplash")); List<Object> choiceTitles=new ArrayList<>(Arrays.asList("Prey","Mooncrash"));} Option edition; Option option(String key){return edition;}
     List<String> formats(Distribution d){return textureFormats;} List<String> textureFormats=TextureFormats.DXT; String textureBackend="converter";
     static class Mode {String kind="gles",title="GLES"; int gles;String driverKey(){return kind.equals("turnip")||kind.equals("panvk")?kind:"stock";}boolean vulkanKind(){return !kind.equals("gles");}}
-    static class Part {boolean fixed;String id="game",title="Data",folderTitle="Game",folderGroup="",mount="";Map<String,Object> userFolders=new LinkedHashMap<>();}
+    static class Part {Map<String,List<String>> requiredByEdition=new LinkedHashMap<>();boolean mooncrash;boolean fixed;String id="game",title="Data",folderTitle="Game",folderGroup="",mount="";Map<String,Object> userFolders=new LinkedHashMap<>();}
     static class Distribution {
         Object theme;
         String id="edition",title="Game",version="1.0";boolean present=true,ready=true,running;
@@ -153,7 +167,13 @@ class Work {
     /* BLOCKS PLAY */
 }
 public class GroupUiCheck extends Activity {
-    final Ui ui=new Ui(); final Spec spec=new Spec();Gpu gpu=new Gpu();
+    boolean launchForeground(){return true;}
+    void revealFrontend(){} void updateFrontendShortcuts(){}
+    boolean pendingEditionSwitch(){return false;} void resumeEditionSwitch(){} void pauseEditionSwitch(){}
+    boolean awaitEditionExit(){return false;} void build(){}
+    boolean resumeGame(Spec.Distribution d){Launch.resume(this,d);return true;}
+
+    Ui ui=new Ui(); final Spec spec=new Spec();Gpu gpu=new Gpu();
     Spec.Distribution selected=new Spec.Distribution(), texturePlay;Object hooks;
     FileStatus installed=new FileStatus();
     String folderDistribution,promptedFiles;boolean folderPermissionPending;
@@ -172,6 +192,7 @@ public class GroupUiCheck extends Activity {
     String rendererTitle(Spec.Mode mode){return mode.title;}
     String busy;int busySection;boolean filesExpanded,texturesExpanded;int refreshes;
     boolean initializing,scanningFiles,autoLaunchPending,playRequestedPending,finishAfterLaunch,touching,finishing,autoResult;int autoCalls,requestedCalls;
+    void rescanFiles(){}
     void checkRenderer(){}
     final Set<Integer> refreshPending=new LinkedHashSet<>();
     boolean autoLaunch(){++autoCalls;return autoResult;}void playRequested(){++requestedCalls;}boolean hyperOsTip(){return false;}boolean rendererFailureOffer(){return false;}
@@ -208,6 +229,7 @@ public class GroupUiCheck extends Activity {
         assert expected!=Texts.TEX_ALL_SUPPORTED||!h.summary.contains(Texts.TEX_SUPPORTED+":") : "one short line, not the list";
     }
     static TextView uiOption(GroupUiCheck c){TextView v=c.ui.label("Option",15,0);v.tag="option";v.focused=true;c.options.addView(v);return v;}
+    static TextView button(ViewGroup holder,String id){return (TextView)holder.findViewWithTag(id);}
     static TextView button(ViewGroup holder,int id){return (TextView)holder.findViewWithTag(Integer.toString(id));}
     static int textCount(View view,String text){
         int count=view instanceof TextView&&((TextView)view).text.replace((char)92,'/').contains(text)?1:0;
@@ -373,6 +395,24 @@ public class GroupUiCheck extends Activity {
         assert button(guided.files,Texts.FOLDER).effect==1 : "mixed fixed/movable parts still allow folder selection";
         other.parts.remove(1);guided.refresh(Texts.GAME_FILES);
         assert button(guided.files,Texts.IMPORT_FOLDER).effect==1&&button(guided.files,Texts.IMPORT_ARCHIVE).effect==1;
+        GroupUiCheck editions=new GroupUiCheck();editions.spec.edition=new Spec.Option();
+        Spec.Part editionPart=new Spec.Part();editions.selected.parts.add(editionPart);
+        editions.spec.distributions.add(editions.selected);
+        editions.installed.editions.put(editionPart,new HashSet<>(Arrays.asList("base")));editions.refresh(Texts.PLAY);
+        assert button(editions.distributions,"Prey").enabled;
+        assert button(editions.distributions,"Mooncrash").enabled : "missing edition can be selected to install its files";
+        GroupUiCheck stale=new GroupUiCheck();stale.filesExpanded=true;
+        Spec.Part stalePart=new Spec.Part();stalePart.mount="content://stale-base.zip";
+        stalePart.requiredByEdition.put("base",new ArrayList<>());stalePart.requiredByEdition.put("whiplash",new ArrayList<>());
+        stale.selected.parts.add(stalePart);stale.spec.distributions.add(stale.selected);stale.selected.ready=false;
+        stale.installed.editions.put(stalePart,new HashSet<>(Arrays.asList("whiplash")));stale.installed.unavailableArchives.add(stalePart);
+        stale.refresh(Texts.PLAY,Texts.GAME_FILES);
+        assert textCount(stale.files,"stale-base.zip")==0&&textCount(stale.files,"/games/import")==1 : "C: a not-installed edition collapses to its import folder, no stale archive";
+        assert textCount(stale.files,Texts.t(stale,Texts.ARCHIVE_UNAVAILABLE))==0&&textCount(stale.distributions,Texts.t(stale,Texts.ARCHIVE_UNAVAILABLE))==0 : "C: no archive-unavailable mark for a not-installed edition";
+        editionPart.mooncrash=true;editions.installed.editions.get(editionPart).add("whiplash");editions.refresh(Texts.PLAY);
+        assert button(editions.distributions,"Mooncrash").enabled;
+        button(editions.distributions,"Mooncrash").click.run();
+        assert State.values.getProperty("option.edition").equals("whiplash");
         System.out.println("PASS group UI and startup: folding, status/progress, DXT, delayed autostart, missing-data guidance, ready Play, no duplicate folder/path/recheck row");
     }
 }

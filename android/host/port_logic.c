@@ -28,6 +28,8 @@ static int contains_ci(const char *hay, const char *needle) {
 }
 
 static int forbidden_level(const char *level) {
+    const char *edition = getenv("PORT_OPTION_EDITION");
+    if (edition && !strcmp(edition, "whiplash")) return 0;
     return contains_ci(level, "whiplash") || contains_ci(level, "mooncrash");
 }
 
@@ -58,7 +60,8 @@ int prey_save_meta_level(const char *xml, size_t length, char *out, size_t out_c
             }
             memcpy(out, xml + i, n);
             out[n] = 0;
-            if (forbidden_level(out) || strncmp(out, "campaign/", 9) != 0) {
+            if (forbidden_level(out) || (strncmp(out, "campaign/", 9) != 0 &&
+                !(getenv("PORT_OPTION_EDITION") && !strcmp(getenv("PORT_OPTION_EDITION"), "whiplash")))) {
                 out[0] = 0;
                 return 0;
             }

@@ -10,7 +10,7 @@ import org.json.JSONObject;
 /** The launcher's translated text. The language follows the system
  *  (Ukrainian and Belarusian read Russian) unless the player picks one; the port's own texts in
  *  port.json fall back to English, then to their first language. */
-final class Texts {
+public final class Texts {
     static final String[] LANGUAGES = {"en", "ru", "de", "pl", "fr", "it", "es", "cs"};
 
     static final int PLAY = 0, RETURN = 1, READY = 2, MISSING = 3, NOT_FOUND_YET = 4, GAME_FILES = 5, FOLDER = 6,
@@ -73,7 +73,25 @@ final class Texts {
     static final int ARCHIVE_UNAVAILABLE = 255, CHOOSE_ZIP = 256, FOUND_DOWNLOAD_ARCHIVE = 257,
         USE_DOWNLOAD_ARCHIVE = 258, CHOOSE_DOWNLOAD_ARCHIVE = 259, STORAGE_SETTINGS = 260;
     /** The last id: the table has one row per id (the selfcheck verifies it). */
-    static final int LAST = STORAGE_SETTINGS;
+    static final int EDITION = 261, EDITION_FILES_MISSING = 262, EDITION_RUNNING = 263;
+    static final int EDITIONS_FOUND = 264, PLAY_EDITION = 265, SWITCH_EDITION = 266,
+        SWITCH_CONFIRM = 267, SWITCH_MISSING = 268, SWITCH_WAIT = 269;
+    static final int SWITCH_MAIN_MENU = 270, SWITCH_SLOW = 271, SWITCH_KEEP_WAITING = 272, SWITCH_UNCLEAN = 273;
+    static final int RECOVERY_KEPT = 274;
+    static final int DRIVER_DAMAGED = 275;
+    static final int HIDE = 276;
+    static final int LAST = HIDE;
+
+    public static String editionPlay(Context context, String edition) {
+        return ("whiplash".equals(edition) ? "☾  " : "▶  ") + fmt(context, PLAY_EDITION, editionName(edition));
+    }
+    static String shortcutLabel(Context context, String edition) { return fmt(context, PLAY_EDITION, editionName(edition)); }
+    public static String editionName(String edition) { return "whiplash".equals(edition) ? "Mooncrash" : "Prey"; }
+    public static String switchLabel(Context context, String edition) { return fmt(context, SWITCH_EDITION, editionName(edition)); }
+    public static String switchPrompt(Context context, String edition) { return fmt(context, SWITCH_CONFIRM, editionName(edition)); }
+    public static String switchMainMenu(Context context) { return t(context, SWITCH_MAIN_MENU); }
+    public static String switchMissing(Context context, String edition) { return fmt(context, SWITCH_MISSING, editionName(edition)); }
+
 
     private static final String[][] TEXTS = {
         {"Play", "Играть", "Spielen", "Graj",
@@ -472,9 +490,14 @@ final class Texts {
         {"missing Vulkan features DXVK needs: %s", "нет возможностей Vulkan, нужных DXVK: %s",
          "es fehlen Vulkan-Funktionen, die DXVK braucht: %s", "brak funkcji Vulkana potrzebnych DXVK: %s",
          "fonctions Vulkan requises par DXVK manquantes : %s", "funzionalità Vulkan richieste da DXVK mancanti: %s", "faltan funciones de Vulkan que requiere DXVK: %s", "chybí funkce Vulkan potřebné pro DXVK: %s"},
-        {"adrenotools did not load Turnip", "adrenotools не загрузил Turnip", "adrenotools hat Turnip nicht geladen",
-         "adrenotools nie załadował Turnipa",
-         "adrenotools n’a pas chargé Turnip", "adrenotools non ha caricato Turnip", "adrenotools no ha cargado Turnip", "adrenotools nenačetl Turnip"},
+        {"The stored Turnip file is damaged, or adrenotools did not load it. Choose \"Use the port's driver\" to remove it.",
+         "Сохранённый файл Turnip повреждён, или adrenotools его не загрузил. Нажмите «Вернуть встроенный», чтобы убрать его.",
+         "Die gespeicherte Turnip-Datei ist beschädigt, oder adrenotools hat sie nicht geladen. Wählen Sie „Treiber des Ports nehmen“, um sie zu entfernen.",
+         "Zapisany plik Turnip jest uszkodzony albo adrenotools go nie załadował. Wybierz „Użyj wbudowanego“, aby go usunąć.",
+         "Le fichier Turnip enregistré est endommagé, ou adrenotools ne l’a pas chargé. Choisissez « Utiliser le pilote fourni » pour le retirer.",
+         "Il file Turnip salvato è danneggiato, oppure adrenotools non lo ha caricato. Scegli « Usa il driver del port » per rimuoverlo.",
+         "El archivo Turnip guardado está dañado, o adrenotools no lo cargó. Elige « Usar el controlador del port » para quitarlo.",
+         "Uložený soubor Turnip je poškozený, nebo jej adrenotools nenačetl. Zvolte „Použít ovladač portu“ a odeberte jej."},
         {"the driver offers Vulkan %s; DXVK needs Vulkan 1.3", "драйвер даёт Vulkan %s, а DXVK нужен Vulkan 1.3",
          "der Treiber bietet Vulkan %s; DXVK braucht Vulkan 1.3", "sterownik oferuje Vulkana %s; DXVK potrzebuje Vulkana 1.3",
          "le pilote fournit Vulkan %s ; DXVK exige Vulkan 1.3", "il driver offre Vulkan %s; DXVK richiede Vulkan 1.3", "el controlador ofrece Vulkan %s; DXVK requiere Vulkan 1.3", "ovladač nabízí Vulkan %s; DXVK vyžaduje Vulkan 1.3"},
@@ -814,6 +837,37 @@ final class Texts {
         {"File access settings", "Настройки доступа к файлам", "Einstellungen für den Dateizugriff",
          "Ustawienia dostępu do plików",
          "Paramètres d’accès aux fichiers", "Impostazioni di accesso ai file", "Ajustes de acceso a archivos", "Nastavení přístupu k souborům"},
+        {"Edition", "Издание", "Edition", "Edycja", "Édition", "Edizione", "Edición", "Edice"},
+        {"Required files are missing", "Не хватает необходимых файлов", "Erforderliche Dateien fehlen", "Brakuje wymaganych plików",
+         "Des fichiers requis sont manquants", "Mancano i file richiesti", "Faltan archivos necesarios", "Chybí požadované soubory"},
+        {"Another edition is running. Exit the game from its in-game menu, then press Play to start the selected edition.",
+         "Запущено другое издание. Выйдите из игры через её меню, затем нажмите «Играть», чтобы запустить выбранное издание.",
+         "Eine andere Edition läuft. Beenden Sie das Spiel über das Spielmenü und drücken Sie dann auf Spielen, um die gewählte Edition zu starten.",
+         "Inna edycja jest uruchomiona. Wyjdź z gry przez jej menu, a następnie naciśnij Graj, aby uruchomić wybraną edycję.",
+         "Une autre édition est en cours. Quittez le jeu depuis son menu, puis appuyez sur Jouer pour lancer l’édition sélectionnée.",
+         "È in esecuzione un’altra edizione. Esci dal gioco dal suo menu, poi premi Gioca per avviare l’edizione selezionata.",
+         "Se está ejecutando otra edición. Sal del juego desde su menú y pulsa Jugar para iniciar la edición seleccionada.",
+         "Běží jiná edice. Ukončete hru z její nabídky a poté stiskněte Hrát pro spuštění vybrané edice."},
+        {"Editions found: %s. Other configured installations are kept.", "Найдены издания: %s. Другие выбранные установки сохранены.", "Gefundene Editionen: %s. Andere konfigurierte Installationen bleiben erhalten.", "Znalezione edycje: %s. Inne wybrane instalacje zostają zachowane.", "Éditions trouvées : %s. Les autres installations configurées sont conservées.", "Edizioni trovate: %s. Le altre installazioni configurate vengono conservate.", "Ediciones encontradas: %s. Se conservan las otras instalaciones configuradas.", "Nalezené edice: %s. Ostatní nastavené instalace zůstávají zachovány."},
+        {"Play %s", "Играть в %s", "%s spielen", "Graj w %s", "Jouer à %s", "Gioca a %s", "Jugar a %s", "Hrát %s"},
+        {"Switch to %s", "Перейти в %s", "Zu %s wechseln", "Przejdź do %s", "Passer à %s", "Passa a %s", "Cambiar a %s", "Přejít na %s"},
+        {"Close this game and start %s? Saved progress is kept.", "Закрыть игру и запустить %s? Сохранённый прогресс останется.", "Dieses Spiel schließen und %s starten? Gespeicherter Fortschritt bleibt erhalten.", "Zamknąć tę grę i uruchomić %s? Zapisany postęp zostanie zachowany.", "Fermer ce jeu et lancer %s ? La progression sauvegardée sera conservée.", "Chiudere il gioco e avviare %s? I progressi salvati verranno conservati.", "¿Cerrar este juego e iniciar %s? Se conservará el progreso guardado.", "Zavřít tuto hru a spustit %s? Uložený postup zůstane zachován."},
+        {"%s is not installed. Choose its files in the launcher.", "%s не установлена. Выберите её файлы в лаунчере.", "%s ist nicht installiert. Wählen Sie die Dateien im Launcher.", "%s nie jest zainstalowane. Wybierz pliki w launcherze.", "%s n’est pas installé. Choisissez ses fichiers dans le lanceur.", "%s non è installato. Scegli i file nel launcher.", "%s no está instalado. Selecciona sus archivos en el lanzador.", "%s není nainstalováno. Vyberte soubory ve spouštěči."},
+        {"Waiting for the previous game to close…", "Ожидание завершения предыдущей игры…", "Warten, bis das vorherige Spiel beendet ist…", "Oczekiwanie na zamknięcie poprzedniej gry…", "En attente de la fermeture du jeu précédent…", "In attesa della chiusura del gioco precedente…", "Esperando a que se cierre el juego anterior…", "Čekání na ukončení předchozí hry…"},
+        {"Use Save and Exit to return to the main menu before switching; unsaved progress is not transferred.", "Перед сменой издания сохранитесь и выйдите в главное меню; несохранённый прогресс не переносится.", "Vor dem Wechsel speichern und zum Hauptmenü zurückkehren; ungespeicherter Fortschritt wird nicht übertragen.", "Przed zmianą zapisz grę i wróć do menu głównego; niezapisany postęp nie jest przenoszony.", "Sauvegardez et revenez au menu principal avant de changer ; la progression non sauvegardée ne sera pas transférée.", "Salva e torna al menu principale prima di cambiare; i progressi non salvati non vengono trasferiti.", "Guarda y vuelve al menú principal antes de cambiar; no se transfiere el progreso sin guardar.", "Před přepnutím uložte hru a vraťte se do hlavní nabídky; neuložený postup se nepřenáší."},
+        {"Prey is still closing. Wait longer or cancel the switch and return to the game.", "Prey ещё завершается. Подождите или отмените переход и вернитесь в игру.", "Prey wird noch beendet. Warten oder den Wechsel abbrechen und zum Spiel zurückkehren.", "Prey nadal się zamyka. Poczekaj lub anuluj zmianę i wróć do gry.", "Prey est en cours de fermeture. Patientez ou annulez pour revenir au jeu.", "Prey si sta ancora chiudendo. Attendi o annulla per tornare al gioco.", "Prey aún se está cerrando. Espera o cancela para volver al juego.", "Prey se stále ukončuje. Vyčkejte nebo přepnutí zrušte a vraťte se do hry."},
+        {"Wait", "Подождать", "Warten", "Czekaj", "Attendre", "Attendi", "Esperar", "Počkat"},
+        {"The previous game did not confirm a clean exit. Its diagnostics are kept. Review the error, then press Play to recover manually.", "Предыдущая игра не подтвердила корректное завершение. Диагностика сохранена. Проверьте ошибку и нажмите «Играть», чтобы запустить игру вручную.", "Das vorherige Spiel hat keinen sauberen Abschluss bestätigt. Die Diagnose bleibt erhalten. Prüfen Sie den Fehler und starten Sie manuell.", "Poprzednia gra nie potwierdziła poprawnego zakończenia. Diagnostyka została zachowana. Sprawdź błąd i uruchom grę ręcznie.", "La fermeture correcte du jeu précédent n’a pas été confirmée. Le diagnostic est conservé. Vérifiez l’erreur puis lancez le jeu manuellement.", "Il gioco precedente non ha confermato una chiusura corretta. La diagnostica è conservata. Controlla l’errore e avvia manualmente.", "El juego anterior no confirmó un cierre correcto. Se conserva el diagnóstico. Revisa el error e inicia manualmente.", "Předchozí hra nepotvrdila řádné ukončení. Diagnostika zůstala zachována. Zkontrolujte chybu a spusťte hru ručně."},
+        {"Previous files were kept at %s. Check your saves before removing this backup.", "Прежние файлы сохранены в %s. Проверьте сохранения перед удалением этой резервной копии.", "Vorherige Dateien bleiben unter %s erhalten. Prüfen Sie Ihre Spielstände, bevor Sie diese Sicherung entfernen.", "Poprzednie pliki zachowano w %s. Sprawdź zapisy przed usunięciem tej kopii.", "Les anciens fichiers sont conservés dans %s. Vérifiez vos sauvegardes avant de supprimer cette copie.", "I file precedenti sono conservati in %s. Controlla i salvataggi prima di rimuovere questa copia.", "Los archivos anteriores se conservan en %s. Comprueba las partidas guardadas antes de eliminar esta copia.", "Předchozí soubory zůstaly v %s. Před odstraněním této zálohy zkontrolujte uložené hry."},
+        {"The driver file is damaged or incomplete and was not saved.",
+         "Файл драйвера повреждён или обрезан и не сохранён.",
+         "Die Treiberdatei ist beschädigt oder unvollständig und wurde nicht gespeichert.",
+         "Plik sterownika jest uszkodzony lub ucięty i nie został zapisany.",
+         "Le fichier du pilote est endommagé ou incomplet et n’a pas été enregistré.",
+         "Il file del driver è danneggiato o incompleto e non è stato salvato.",
+         "El archivo del controlador está dañado o incompleto y no se ha guardado.",
+         "Soubor ovladače je poškozený nebo neúplný a nebyl uložen."},
+        {"Hide", "Скрыть", "Ausblenden", "Ukryj", "Masquer", "Nascondi", "Ocultar", "Skrýt"},
     };
 
     private static final int UNREAD = -2;

@@ -420,6 +420,72 @@ RULES['danielle_savegame.gfx'].append((
          }
          this.isDoubleClick = false;'''))
 RULES['danielle_shell.gfx'] += [PAD_HELPER, PREVIEW_PAD]
+
+# Base's entitlement-dependent PurchaseWhiplash row becomes the same normal
+# retail row as RelaunchWhiplash. Whiplash adapts the target/key to RelaunchPrey.
+# Do this in the movie rather than claiming Steam DLC ownership globally.
+EDITION_ROW_METHODS = '''   function portEditionRow(N)
+   {
+      var command = "RelaunchWhiplash";
+      var label = "@ui_RelaunchWhiplash";
+      var selected = this.btnArray[N];
+      var found = false;
+      var i = 0;
+      while(i < this.btnArray.length)
+      {
+         var row = this.btnArray[i];
+         if(row[0] == command || row[0] == "PurchaseWhiplash")
+         {
+            if(found)
+            {
+               if(row == selected) { selected = undefined; }
+               this.btnArray.splice(i,1);
+               continue;
+            }
+            row[0] = command;
+            row[1] = label;
+            row[2] = true;
+            row[3] = 0;
+            found = true;
+         }
+         i++;
+      }
+      if(!found)
+      {
+         // Defensive fallback for a retail list without either DLC row.
+         i = 0;
+         while(i < this.btnArray.length && this.btnArray[i][0] != "Options") { i++; }
+         this.btnArray.splice(i,0,[command,label,true,0]);
+      }
+      if(selected != undefined)
+      {
+         for(i = 0; i < this.btnArray.length; i++)
+         {
+            if(this.btnArray[i] == selected) { return i; }
+         }
+      }
+      return N == undefined ? N : Math.min(N,this.btnArray.length - 1);
+   }
+   function portEditionLabel(field, ID)
+   {
+      // Older base installs can omit the patch pack containing this DLC key.
+      if(ID == "RelaunchWhiplash" && (field.text.charAt(0) == "@" ||
+         field.text.toLowerCase() == "ui_relaunchwhiplash" || field.text == ""))
+      {
+         field.text = "PREY: MOONCRASH";
+      }
+   }
+'''
+RULES['danielle_shell.gfx'] += [
+    ('__Packages/code/Shell/MainMenu.as', '   function clearButtons()',
+     EDITION_ROW_METHODS + '   function clearButtons()'),
+    after('Shell/MainMenu', 'function updateList(N)\n   {', '      N = this.portEditionRow(N);'),
+    after('Shell/MainMenu', '_loc5_.text = this.btnArray[_loc3_][iText];',
+          '            this.portEditionLabel(_loc5_,this.btnArray[_loc3_][iID]);'),
+    # A pointer tap on a row must leave base's separate advertisement column.
+    after('Shell/MainMenu', 'function mouseBtnPress(MC, PlaySound)\n   {',
+          '      this.columnNum = 1;'),
+]
 RULES['danielle_pausemenu.gfx'] += [PAD_HELPER, after(
     'Shell/PauseMenu', '_loc2_.hitbox_mc.enabled = true;',
     '               eval("_root").portPad(_loc2_.hitbox_mc,0,60);')]
@@ -982,6 +1048,8 @@ RULES['danielle_PDA.gfx'] += [
          cancel = cancel || label == "@ui_cancel" || label == "cancel" ||
                   label == "отмена" || label == "abbrechen" || label == "anuluj";
       }
+      _root.portSplitUp = up;
+      _root.portSplitDown = down;
       var split = _root.btn.currentPage == "INVENTORY" &&
                   (up || down || (confirm && cancel && !_root.context.contextIsOpen));
       if(split) {
@@ -992,21 +1060,30 @@ RULES['danielle_PDA.gfx'] += [
 function portSetSplit(open)
 {
    if(open) {
-      fscommand("portInventorySplit","open");
+      _root.portSplitCount();
       if(_root.portSplitPulse == undefined) {
+         if(_global.portSplitSerial == undefined) { _global.portSplitSerial = 0; }
+         _global.portSplitSerial = _global.portSplitSerial % 999999 + 1;
+         _root.portSplitInstance = _global.portSplitSerial;
+         _root.portSplitSynthetic = {};
+         _root.portSplitSyntheticUntil = {};
+         fscommand("portInventorySplit","open|" + _root.portSplitInstance);
          _root.portSplitPulse = setInterval(_root.portReportSplit,150);
       }
    } else if(!open && _root.portSplitPulse != undefined) {
       clearInterval(_root.portSplitPulse);
       _root.portSplitPulse = undefined;
-      fscommand("portInventorySplit","close");
+      _root.portSplitLast = undefined;
+      fscommand("portInventorySplit","close|" + _root.portSplitInstance);
+      _root.portSplitCount();
    }
 }
 function portReportSplit()
 {
+   _root.portSplitCount();
    if(code.HUD.Common.PromptFormat.portShown(_root.master_mc.page2_mc.inventory_mc) &&
       code.HUD.Common.PromptFormat.portShown(_root.master_mc.footer_mc.prompts_mc)) {
-      fscommand("portInventorySplit","visible");
+      fscommand("portInventorySplit","visible|" + _root.portSplitInstance);
    }
 }'''),
     after('PDA/Inventory', 'function onMouseDown(button, targetPath, mouseIdx, x, y, dblClick)\n   {', '''
@@ -1074,6 +1151,117 @@ function portSplitTick()
     after('PDA/Common/ContextMenu', '_loc2_.inner_mc.text_mc.quantityArrows_mc._visible = true;',
           '               _root.portSplitArrows(_loc2_.inner_mc.text_mc.quantityArrows_mc);')]
 
+# Shared by the base and Whiplash builders. The keyboard split routine transfers
+# one item between two stacks, calls inv.updateCount for both, then formats the
+# footer. It never allows either stack to become empty (base 0x181630160).
+SPLIT_FEEDBACK = '''
+function portSplitSound(event)
+{
+   // GFx can process many native callbacks in one Advance. Gate in the host.
+   fscommand("portSplitSound",event);
+}
+function portSplitActions()
+{
+   if(_root.portSplitPulse == undefined) { return; }
+   _root.portReportSplit();
+   for(var batch = 0; batch < 16; batch++) {
+      var value = Key.getAscii(0,0,6000000 + _root.portSplitInstance);
+      if(!value) { return; }
+      var action = value & 7;
+      var syntheticKey = action == 1 ? 87 : (action == 2 ? 83 : (action == 3 ? 13 : 27));
+      if(!_root.portSplitSynthetic[syntheticKey]) { _root.portSplitSynthetic[syntheticKey] = 0; }
+      _root.portSplitSynthetic[syntheticKey]++;
+      _root.portSplitSyntheticUntil[syntheticKey] = getTimer() + 250;
+      var repeat = (value & 8) != 0;
+      var steps = value >> 4;
+      if(action == 1 || action == 2) {
+         var allowed = action == 1 ? _root.portSplitUp : _root.portSplitDown;
+         _root.portSplitSound(allowed ? (action == 1 ? "NavUp" : "NavDown") : (repeat ? "Error" : "ErrorPress"));
+      } else {
+         _root.portSplitSound(action == 3 ? "Select" : "Cancel");
+         return;
+      }
+   }
+}
+function portSplitCount()
+{
+   var field = _root.portSplitCount_txt;
+   if(_root.portSplitPulse == undefined) {
+      if(field != undefined) { field._visible = false; }
+      return;
+   }
+   var inv = _root.inv;
+   var index = inv.getItemIndex(inv.currentID);
+   var quantity = Number(inv.invArray[index][7]);
+   var maximum = Number(_root.portSplitTotal) - 1;
+   if(isNaN(quantity) || isNaN(maximum) || maximum < 1 || quantity < 1 || quantity > maximum) {
+      if(field != undefined) { field._visible = false; }
+      return;
+   }
+   if(_root.portSplitLast != undefined && quantity != _root.portSplitLast) {
+      _root.portSplitSound(quantity > _root.portSplitLast ? "NavUp" : "NavDown");
+   }
+   _root.portSplitLast = quantity;
+   if(field == undefined) {
+      // Root space avoids the PDA's tilted/scaled inventory and its masks.
+      _root.createTextField("portSplitCount_txt",_root.getNextHighestDepth(),1540,190,340,64);
+      field = _root.portSplitCount_txt;
+      var source = inv.activeMC.label_mc.text_txt;
+      var format = source.getTextFormat();
+      format.size = 38;
+      format.align = "center";
+      field.setNewTextFormat(format);
+      field.embedFonts = source.embedFonts;
+      field.selectable = false;
+      field.textColor = 14151158; // 0xd7edf6, shared Android panel/game-font light text.
+      field.background = true;
+      field.backgroundColor = 1321773;
+      field.textAutoSize = "shrink";
+   }
+   field.text = quantity + " / " + maximum;
+   field._visible = code.HUD.Common.PromptFormat.portShown(_root.master_mc.page2_mc.inventory_mc);
+}
+var portSplitKeys = {};
+portSplitKeys.held = {};
+portSplitKeys.onKeyUp = function() { delete this.held[Key.getCode()]; };
+portSplitKeys.onKeyDown = function()
+{
+   if(_root.portSplitPulse == undefined ||
+      !code.HUD.Common.PromptFormat.portShown(_root.master_mc.page2_mc.inventory_mc)) { return; }
+   // Panel keys already posted feedback before entering the retail input queue.
+   var key = Key.getCode();
+   if(_root.portSplitSynthetic[key] > 0 && getTimer() < _root.portSplitSyntheticUntil[key]) {
+      _root.portSplitSynthetic[key]--; return;
+   }
+   _root.portSplitSynthetic[key] = 0;
+   var repeat = this.held[key];
+   this.held[key] = true;
+   if(key == 87 || key == 83) {
+      // The retail footer omits W/S exactly when that direction is denied.
+      var allowed = key == 87 ? _root.portSplitUp : _root.portSplitDown;
+      _root.portSplitSound(allowed ? (key == 87 ? "NavUp" : "NavDown") : (repeat ? "Error" : "ErrorPress"));
+   }
+   else if(key == 13) { _root.portSplitSound("Select"); }
+   else if(key == 27 || key == 8) { _root.portSplitSound("Cancel"); }
+};
+Key.addListener(portSplitKeys);
+var portSplitActionTick = _root.createEmptyMovieClip("portSplitActionTick",_root.getNextHighestDepth());
+portSplitActionTick.onEnterFrame = function() { _root.portSplitActions(); };
+'''
+RULES['danielle_PDA.gfx'] += [
+    frame_after('var invPrompt = new code.PDA.Common.InventoryPrompts();', SPLIT_FEEDBACK),
+    after('PDA/Common/ContextMenu', 'var _loc4_ = this.getItemIndex(ID);', '''
+      _root.portSplitTotal = Number(_root.inv.invArray[_loc4_][7]);'''),
+    # Also supports keyboard users who split without first opening the context menu.
+    after('PDA/Inventory', 'function setCurrentItemArray(ID)\n   {', '''
+      if(!this.moveBool && _root.portSplitPulse == undefined) {
+         _root.portSplitTotal = Number(this.invArray[this.getItemIndex(ID)][7]);
+      }'''),
+    after('PDA/Inventory', 'this.invArray[_loc2_][aQuant] = Quantity;', '''
+         if(_root.portSplitPulse != undefined && ID == this.currentID) {
+            _root.portSplitCount();
+         }'''),
+]
 # Sprite 185 is a second Back visual (Options panel / controller diagram).
 # Enlarge its existing release target to include the label and trace both
 # routes in the common retail callback.
@@ -1639,6 +1827,78 @@ options += [
 ]
 
 # A real pointer movie takes priority over a still-visible HUD tutorial.
+RULES['danielle_pausemenu.gfx'] += [
+    after('Shell/PauseMenu', 'function openPage()\n   {',
+          '      fscommand("portPauseMenu","1|0");'),
+    after('Shell/PauseMenu', 'function exitPage()\n   {',
+          '      fscommand("portPauseMenu","0|0");')]
+# Separate leases prevent a hidden preloaded menu from clearing another movie.
+# Save/load and options replace the pause page without displaying a pad cursor.
+RULES['danielle_options.gfx'] += [
+    after('Shell/OptionMenu', 'function openPage()\n   {',
+          '      _root.portOptionsOpen = true; fscommand("portPauseMenu","1|2");'),
+    after('Shell/OptionMenu', 'function exitPage()\n   {',
+          '      _root.portOptionsOpen = false; fscommand("portPauseMenu","0|2");')]
+RULES['danielle_savegame.gfx'] += [
+    frame_after('function openPage()\n{', '   fscommand("portPauseMenu","1|1");'),
+    frame_after('function exitPage()\n{', '   fscommand("portPauseMenu","0|1");')]
+RULES['danielle_tutoriallist.gfx'] += [
+    after('Shell/TutorialList', 'function openPage()\n   {',
+          '      fscommand("portPauseMenu","1|5");'),
+    after('Shell/TutorialList', 'function exitPage()\n   {',
+          '      fscommand("portPauseMenu","0|5");')]
+for source, movie, active in (
+        (0, 'danielle_pausemenu.gfx', '_root.pause.isOpenBool'),
+        (1, 'danielle_savegame.gfx', '_root.currentPage.isOpenBool'),
+        (2, 'danielle_options.gfx', '_root.portOptionsOpen'),
+        (5, 'danielle_tutoriallist.gfx', '_root.list.isOpenBool')):
+    visibility = 'var visible = ACTIVE && code.HUD.Common.PromptFormat.portShown(_root.master_mc);'
+    if source == 5:
+        visibility = """var visible = false;
+   var clip = _root.master_mc;
+   while(ACTIVE && !visible && clip != undefined && clip != null)
+   {
+      if(!clip._visible || clip._alpha <= 0) { break; }
+      if(clip == _root) { visible = true; break; }
+      clip = clip._parent;
+   }"""
+    RULES[movie].append(frame_after('_global.gfxExtensions = true;', '''
+var portPauseTick = _root.createEmptyMovieClip("portPauseTick",_root.getNextHighestDepth());
+portPauseTick.onUnload = function() { fscommand("portPauseMenu","0|SOURCE"); };
+portPauseTick.onEnterFrame = function()
+{
+   VISIBILITY
+   fscommand("portPauseMenu",(visible ? "1|" : "0|") + SOURCE);
+};'''.replace('VISIBILITY', visibility).replace('SOURCE', str(source)).replace('ACTIVE', active)))
+
+# A card advances independently of its hidden/suspended parent list. Keep ownership
+# until its one-second close tween finishes, using a card-specific completion hook.
+RULES.setdefault('danielle_tutorial_card.gfx', []).extend([
+    after('Menus/TutorialCard', 'fscommand("TutorialOpen",true);',
+          '      _root.portTutorialCardActive = true; fscommand("portTutorialCardLease","1");'),
+    ('__Packages/code/Menus/TutorialCard.as', 'fscommand("closeCompleted");',
+     '_root.portTutorialCardActive = false; fscommand("portTutorialCardClosed","");\n'
+     '      fscommand("closeCompleted");'),
+    frame_after('_global.gfxExtensions = true;', '''
+var portTutorialCardTick = _root.createEmptyMovieClip("portTutorialCardTick",_root.getNextHighestDepth());
+portTutorialCardTick.onUnload = function()
+{
+   _root.portTutorialCardActive = false;
+   fscommand("portTutorialCardUnload","");
+};
+portTutorialCardTick.onEnterFrame = function()
+{
+   var visible = _root.portTutorialCardActive == true;
+   var clip = _root.master_mc.card_mc;
+   while(visible && clip != undefined && clip != null)
+   {
+      if(!clip._visible || (clip != _root.master_mc.card_mc && clip._alpha <= 0)) { visible = false; break; }
+      if(clip == _root) { break; }
+      clip = clip._parent;
+   }
+   if(clip != _root) { visible = false; }
+   fscommand("portTutorialCardLease",visible ? "1" : "0");
+};''')])
 for movie in ('danielle_pausemenu.gfx', 'danielle_options.gfx', 'danielle_dialog.GFX',
               'danielle_keypad.gfx', 'danielle_workstation_v2.gfx', 'danielle_workstation_simlabs.gfx'):
     RULES.setdefault(movie, []).append(frame_after('_global.gfxExtensions = true;',
@@ -1704,29 +1964,43 @@ DIALOG_CHOICE_METHODS = """
    var portLabels;
    var portShown;
    var portChoiceAt;
+   var portReported;
    function portChoiceReport()
    {
-      if(!this.portShown || this.portLabels.length == 0) { return; }
+      var visible = this.portShown && this.m_baseMC != undefined;
       var ancestor = this.m_baseMC;
       while(ancestor != undefined) {
-         if(ancestor._visible == false || ancestor._alpha <= 0) { return; }
+         if(ancestor._visible == false || ancestor._alpha <= 0) { visible = false; }
          ancestor = ancestor._parent;
       }
+      // Retail buttons must receive pointer taps even when a pad hides the cursor.
+      fscommand("portPauseMenu",(visible && this.m_layoutHookMC._visible != false ? "1|" : "0|") + (this.portSource + 2));
+      var ready = visible && this.portLabels.length > 0 && this.m_layoutHookMC._visible == false;
+      for(var i = 0; i < this.portLabels.length; i++) {
+         var label = this.portLabels[i];
+         if(typeof label != "string" || label.split(" ").join("") == "" || label.charAt(0) == "@") { ready = false; }
+      }
+      if(!ready)
+      {
+         if(this.portReported) {
+            fscommand("portChoice","0|" + (this.portId ? "id=" + this.portId : ""));
+            if(this.portId) { this.portId = Key.getAscii(0,0,20586); }
+         }
+         this.portReported = false; this.portChoiceAt = undefined;
+         return false;
+      }
+      if(this.portReported && getTimer() - this.portChoiceAt < 200) { return true; }
       var report = "1|dialog|" + this.portLabels.length;
       for(var i = 0; i < this.portLabels.length; i++) { report += "|" + escape(this.portLabels[i]); }
-      report += "|" + (this.m_layoutHookMC._visible ? "0" : "1");
+      report += "|1";
       if(this.portId) { report += "|src=" + this.portSource + "|id=" + this.portId; }
       fscommand("portChoice",report);
-      this.portChoiceAt = getTimer();
+      this.portChoiceAt = getTimer(); this.portReported = true;
+      return true;
    }
    function portChoiceTick()
    {
-      if(!this.portShown || !this.m_baseMC._visible || this.m_baseMC._alpha <= 0) { return; }
-      var ancestor = this.m_baseMC;
-      while(ancestor != undefined) {
-         if(ancestor._visible == false || ancestor._alpha <= 0) { return; }
-         ancestor = ancestor._parent;
-      }
+      if(!this.portChoiceReport()) { return; }
       var command = Key.getAscii(0,0,this.portId ? 1048576 + this.portId * 4 + 2 : 20585);
       var n = this.portLabels.length;
       if(command == n * 2 + 1) { this.pressEnter(); }
@@ -1736,7 +2010,6 @@ DIALOG_CHOICE_METHODS = """
          this.RollOutLast(); this.currentIndex = index; this.RollOverNew();
          if(command > n) { this.onButtonPress(String(index)); }
       }
-      if(this.portShown && (this.portChoiceAt == undefined || getTimer() - this.portChoiceAt >= 200)) { this.portChoiceReport(); }
    }
 """
 for movie, suffix in [('danielle_dialog.GFX', ''), ('danielle_dialog_ingame.gfx', '_InGame')]:
@@ -1746,13 +2019,18 @@ for movie, suffix in [('danielle_dialog.GFX', ''), ('danielle_dialog_ingame.gfx'
         after(cls, 'function Dialog' + suffix + '()\n   {', '      this.portSource = ' + ('2' if suffix else '1') + '; this.portLabels = new Array(); this.portShown = false;'),
         after(cls, 'function init(mc)\n   {', """      var owner = this;
       var tick = _root.createEmptyMovieClip("portChoiceTick",_root.getNextHighestDepth());
-      tick.onEnterFrame = function() { owner.portChoiceTick(); };"""),
-        after(cls, '_loc4_.setLabel(label);', '         this.portLabels.push(label); if(this.portId) { fscommand("portChoice","0|id=" + this.portId); } this.portId = Key.getAscii(0,0,20586); this.portShown = true; this.portChoiceReport();'),
+      tick.onEnterFrame = function() { owner.portChoiceTick(); };
+      tick.onUnload = function() {
+         owner.portShown = false;
+         fscommand("portPauseMenu","0|" + (owner.portSource + 2));
+         fscommand("portChoice","0|" + (owner.portId ? "id=" + owner.portId : ""));
+      };"""),
+        after(cls, '_loc4_.setLabel(label);', '         this.portLabels.push(_loc4_.m_label.text_txt.text); if(this.portId) { fscommand("portChoice","0|id=" + this.portId); } this.portId = Key.getAscii(0,0,20586); this.portReported = false; this.portShown = true; this.portChoiceReport();'),
         after(cls, 'function clearButtons()\n   {', '      fscommand("portChoice","0|" + (this.portId ? "id=" + this.portId : "")); this.portLabels = new Array(); if(this.portId) { fscommand("portChoice","0|id=" + this.portId); } this.portId = Key.getAscii(0,0,20586);'),
-        after(cls, 'function onShow()\n   {', '      this.portShown = true; if(this.portId) { fscommand("portChoice","0|id=" + this.portId); } this.portId = Key.getAscii(0,0,20586); this.portChoiceReport();'),
-        after(cls, 'function format(animate)\n   {', '      this.portShown = true; if(this.portId) { fscommand("portChoice","0|id=" + this.portId); } this.portId = Key.getAscii(0,0,20586); this.portChoiceReport();'),
-        after(cls, 'function animateOff()\n   {', '      this.portShown = false; fscommand("portChoice","0|" + (this.portId ? "id=" + this.portId : ""));'),
-        after(cls, 'function onHide()\n   {', '      this.portShown = false; fscommand("portChoice","0|" + (this.portId ? "id=" + this.portId : ""));'),
+        after(cls, 'function onShow()\n   {', '      this.portShown = true; if(this.portId) { fscommand("portChoice","0|id=" + this.portId); } this.portId = Key.getAscii(0,0,20586); this.portReported = false; this.portChoiceReport();'),
+        after(cls, 'function format(animate)\n   {', '      this.portShown = true; if(this.portId) { fscommand("portChoice","0|id=" + this.portId); } this.portId = Key.getAscii(0,0,20586); this.portReported = false; this.portChoiceReport();'),
+        after(cls, 'function animateOff()\n   {', '      this.portShown = false; fscommand("portPauseMenu","0|" + (this.portSource + 2)); fscommand("portChoice","0|" + (this.portId ? "id=" + this.portId : ""));'),
+        after(cls, 'function onHide()\n   {', '      this.portShown = false; fscommand("portPauseMenu","0|" + (this.portSource + 2)); fscommand("portChoice","0|" + (this.portId ? "id=" + this.portId : ""));'),
     ]
 
 for movie, suffix in [('danielle_dialog.GFX', ''), ('danielle_dialog_ingame.gfx', '_InGame')]:
@@ -1764,3 +2042,56 @@ for movie, suffix in [('danielle_dialog.GFX', ''), ('danielle_dialog_ingame.gfx'
 RULES['danielle_endgame.gfx'].append(after('Menus/EndGameChoice',
     'function setOptions(leftText, rightText)\n   {',
     '      if(this.portId) { fscommand("portChoice","0|id=" + this.portId); } this.portId = Key.getAscii(0,0,20586); this.portChoiceAt = undefined;'))
+
+# Both retail HUD editions share Interact.mashPromptOpen/Close. There is no
+# progress argument on this prompt (holdMeterUpdate belongs to hold interactions).
+# The retail escape prompt requests attack1: base 0x18157BDC0/actions+0x128,
+# Whiplash 0x1816A6840/actions+0x120. Report semantics, not an ambiguous key glyph.
+QTE_HUD = '''function portQteTick()
+{
+   var shown = safe._visible && safe._alpha > 0 && !util.isPaused && !pdaIsOpen &&
+               action.mashIsOpen && safe.quadrant_C.mash_mc._visible && portQtePlatform != undefined;
+   var now = getTimer();
+   if(shown)
+   {
+      safe.quadrant_C.mash_mc._alpha = Key.getAscii(0,0,20590) ? 0 : 100;
+   }
+   else { safe.quadrant_C.mash_mc._alpha = 100; }
+   if(shown != portQteShown || now < portQteAt || now - portQteAt >= 200)
+   {
+      portQteShown = shown; portQteAt = now;
+      fscommand("portQte",shown ? "1|" + portQteAction + "|" + portQteToken + "|-1" : "0");
+   }
+}
+function portSpecialPrompt(key)
+{
+   var code = Key.getAscii(0,0,20593);
+   var compact = key.split(" ").join("");
+   if(compact == "leftshift") { compact = "lshift"; }
+   if(compact == "rightshift") { compact = "rshift"; }
+   if(compact == "leftctrl") { compact = "lctrl"; }
+   if(compact == "rightctrl") { compact = "rctrl"; }
+   if(compact == "leftalt") { compact = "lalt"; }
+   if(compact == "rightalt") { compact = "ralt"; }
+   if(code > 0 && code < 256 && compact == String.fromCharCode(code).toLowerCase()) { return true; }
+   var names = {k315:"lshift",k316:"rshift",k369:"lctrl",k370:"rctrl",k313:"lalt",k314:"ralt",
+                k387:"f1",k388:"f2",k389:"f3",k390:"f4",k391:"f5",k392:"f6",
+                k393:"f7",k394:"f8",k395:"f9",k396:"f10",k397:"f11",k398:"f12"};
+   if(code >= 256 && compact == names["k" + code]) { return true; }
+   if(code > 1024 && compact == (code == 1029 ? "mwheel_up" : code == 1030 ? "mwheel_down" : code == 1028 ? "mouse3" : "mouse" + (code - 1024))) { return true; }
+   var pad = Key.getAscii(0,0,20594);
+   var xbox = {k96:"xi_a",k97:"xi_b",k99:"xi_x",k100:"xi_y",k107:"xi_thumbr"};
+   var ps = {k96:"pad_cross",k97:"pad_circle",k99:"pad_square",k100:"pad_triangle",k107:"pad_r3"};
+   return compact == xbox["k" + pad] || compact == ps["k" + pad];
+}
+'''
+RULES['danielle_hud.gfx'] += [
+    after('HUD/Interact', 'function mashPromptOpen(platform, KeyString)\n   {\n      this.mashIsOpen = true;',
+          '      eval("_root").portQtePlatform = platform; eval("_root").portQteAction = "attack1"; eval("_root").portQteToken = KeyString == undefined ? "" : KeyString; eval("_root").portQteAt = -1000;'),
+    after('HUD/Interact', 'function mashPromptClose()\n   {',
+          '      eval("_root").portQtePlatform = undefined; eval("_root").portQteShown = false; fscommand("portQte","0");'),
+    ('frame_1/DoAction.as', 'portHudTick.onEnterFrame = function() { portTouchContext();',
+     QTE_HUD + '\nportHudTick.onEnterFrame = function() { portQteTick(); portTouchContext();'),
+    ('frame_1/DoAction.as', 'if(key == "g") { repair = true; }',
+     'if(portSpecialPrompt(key)) { repair = true; }'),
+]

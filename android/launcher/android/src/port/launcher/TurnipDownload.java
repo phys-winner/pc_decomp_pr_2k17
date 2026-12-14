@@ -43,7 +43,13 @@ final class TurnipDownload extends Work.Job {
             check();
             File dir = VulkanDriver.TURNIP.folder(context);
             if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("cannot create " + dir);
-            String[] driver = VulkanDriver.TURNIP.unpack(target, file, dir);
+            String[] driver;
+            try {
+                driver = VulkanDriver.TURNIP.unpack(target, file, dir);
+            } catch (java.io.IOException failure) {
+                if (!VulkanDriver.damaged(failure)) throw failure;
+                throw new java.io.IOException(Texts.t(context, Texts.DRIVER_DAMAGED), failure);
+            }
             check();
             installedTitle = VulkanDriver.TURNIP.select(context, new File(dir, driver[0]), driver[1]);
             String stored = VulkanDriver.TURNIP.chosen(context).getName();

@@ -6,10 +6,10 @@
     "hooks": "com.prey.staticrecomp.launcher.PreyLauncherHooks",
     "title": "Prey",
     "subtitle": {
-      "en": "Android ARM64 port of the base game",
-      "ru": "Порт основной игры для Android ARM64",
-      "de": "Android-ARM64-Port des Hauptspiels",
-      "pl": "Port gry podstawowej na Android ARM64"
+      "en": "Prey and Mooncrash for Android ARM64",
+      "ru": "Prey и Mooncrash для Android ARM64",
+      "de": "Prey und Mooncrash für Android ARM64",
+      "pl": "Prey i Mooncrash na Android ARM64"
     },
     "javaPackage": "com.prey.staticrecomp.launcher",
     "logTag": "PreyPort",
@@ -82,10 +82,10 @@
         {
           "id": "game",
           "title": {
-            "en": "Original game files (base game, without Mooncrash)",
-            "ru": "Оригинальные файлы игры (основная игра, без Mooncrash)",
-            "de": "Originale Spieldateien (Hauptspiel, ohne Mooncrash)",
-            "pl": "Oryginalne pliki gry (gra podstawowa, bez Mooncrash)"
+            "en": "Original Prey / Mooncrash files",
+            "ru": "Оригинальные файлы Prey / Mooncrash",
+            "de": "Originaldateien von Prey / Mooncrash",
+            "pl": "Oryginalne pliki Prey / Mooncrash"
           },
           "folder": "{storage}",
           "fallbackFolder": "{files}/game",
@@ -102,7 +102,8 @@
             "GameSDK/Textures.pak",
             "GameSDK/Precache/patch.pak",
             "GameSDK/Levels/",
-            "Localization/"
+            "Localization/",
+            "Localization/English_xml.pak"
           ],
           "needed": [
             "Binaries/Danielle/x64/Release/PreyDll.dll",
@@ -110,8 +111,72 @@
             "Engine/",
             "GameSDK/",
             "Localization/",
-            "system.cfg"
-          ]
+            "system.cfg",
+            "Whiplash/"
+          ],
+          "requiredByEdition": {
+            "base": [
+              "Binaries/Danielle/x64/Release/PreyDll.dll",
+              "Engine/Engine.pak",
+              "Engine/Shaders.pak",
+              "Engine/ShadersBin_D3D11.pak",
+              "Engine/ShaderCache_D3D11.pak",
+              "GameSDK/GameData.pak",
+              "GameSDK/Scripts.pak",
+              "GameSDK/Textures.pak",
+              "GameSDK/Precache/patch.pak",
+              "GameSDK/Levels/",
+              "Localization/",
+              "Localization/English_xml.pak"
+            ],
+            "whiplash": [
+              "Whiplash/Binaries/Danielle/x64/Release/PreyDll.dll",
+              "Whiplash/Engine/Engine.pak",
+              "Whiplash/Engine/ShaderCache_D3D11.pak",
+              "Whiplash/Engine/ShaderCacheStartup_D3D11.pak",
+              "Whiplash/Engine/Shaders.pak",
+              "Whiplash/Engine/ShadersBin_D3D11.pak",
+              "Whiplash/GameSDK/GameData.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/ChallengeModeReadyRoom/level.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/ChallengeModeReadyRoom/TerrainTexture.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/Crater/level.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/Crater/levelData.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/Crater/levelData_textures.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/Crater/levelData_textures0.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/Crater/TerrainTexture.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/CrewAnnex/level.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/CrewAnnex/levelData.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/CrewAnnex/levelData_textures.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/CrewAnnex/levelData_textures0.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/CrewAnnex/TerrainTexture.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/MoonWorks/level.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/MoonWorks/levelData.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/MoonWorks/levelData_textures.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/MoonWorks/levelData_textures0.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/MoonWorks/TerrainTexture.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/Satellite/level.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/Satellite/levelData.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/Satellite/levelData_textures.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/Satellite/levelData_textures0.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/Satellite/TerrainTexture.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/TranstarLabs/level.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/TranstarLabs/levelData.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/TranstarLabs/levelData_textures.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/TranstarLabs/levelData_textures0.pak",
+              "Whiplash/GameSDK/Levels/Campaign/Whiplash/TranstarLabs/TerrainTexture.pak",
+              "Whiplash/GameSDK/Precache/Campaign.pak",
+              "Whiplash/GameSDK/Precache/Campaign_textures-part0.pak",
+              "Whiplash/GameSDK/Precache/Campaign_textures-part1.pak",
+              "Whiplash/GameSDK/Precache/Campaign_textures-part2.pak",
+              "Whiplash/GameSDK/Precache/Campaign_textures-part3.pak",
+              "Whiplash/GameSDK/Precache/Campaign_textures-part4.pak",
+              "Whiplash/GameSDK/Precache/patch.pak",
+              "Whiplash/GameSDK/Precache/System.pak",
+              "Whiplash/GameSDK/Precache/System_textures.pak",
+              "Whiplash/GameSDK/Scripts.pak",
+              "Whiplash/Localization/English_xml.pak"
+            ]
+          }
         }
       ]
     }
@@ -202,6 +267,27 @@
   },
   "options": [
     {
+      "key": "edition",
+      "type": "choice",
+      "default": "base",
+      "title": {
+        "en": "Edition",
+        "ru": "Игра",
+        "de": "Edition",
+        "pl": "Edycja"
+      },
+      "choices": [
+        {
+          "value": "base",
+          "title": "Prey"
+        },
+        {
+          "value": "whiplash",
+          "title": "Mooncrash"
+        }
+      ]
+    },
+    {
       "key": "game_language",
       "type": "choice",
       "default": "auto",
@@ -286,10 +372,10 @@
         "pl": "Rozdzielczość renderowania"
       },
       "hint": {
-        "en": "Auto is 50%, or 20% with Potato graphics. Explicit choices override the preset. The game renders fewer pixels and the screen scales the picture up. 100% is the native screen resolution; text and edges get softer below it.",
-        "ru": "Авто — 50%, с картофельной графикой — 20%. Явный выбор важнее пресета. Игра рисует меньше пикселей, а экран растягивает картинку. 100% — родное разрешение экрана; ниже текст и края становятся мягче.",
-        "de": "Auto: 50 %, mit Kartoffelgrafik 20 %. Eine feste Auswahl hat Vorrang. Das Spiel rendert weniger Pixel und der Bildschirm skaliert das Bild hoch. 100 % ist die native Auflösung; darunter werden Text und Kanten weicher.",
-        "pl": "Auto: 50%, z ziemniaczaną grafiką 20%. Ręczny wybór ma pierwszeństwo. Gra renderuje mniej pikseli, a ekran skaluje obraz w górę. 100% to natywna rozdzielczość ekranu; poniżej tekst i krawędzie są bardziej miękkie."
+        "en": "Auto is 50%, independently of Potato graphics. Explicit choices are preserved. The game renders fewer pixels and the screen scales the picture up. 100% is the native screen resolution; 3D edges get softer below it. Menus and text use Interface resolution.",
+        "ru": "Авто — 50% независимо от картофельной графики. Явный выбор сохраняется. Игра рисует меньше пикселей, а экран растягивает картинку. 100% — родное разрешение экрана; ниже края 3D становятся мягче. Для меню и текста есть «Разрешение интерфейса».",
+        "de": "Auto: 50 %, unabhängig von Kartoffelgrafik. Eine feste Auswahl bleibt erhalten. Das Spiel rendert weniger Pixel und der Bildschirm skaliert das Bild hoch. 100 % ist die native Auflösung; darunter werden 3D-Kanten weicher. Menüs und Text verwenden die Interface-Auflösung.",
+        "pl": "Auto: 50%, niezależnie od ziemniaczanej grafiki. Ręczny wybór pozostaje bez zmian. Gra renderuje mniej pikseli, a ekran skaluje obraz w górę. 100% to natywna rozdzielczość ekranu; poniżej krawędzie 3D są bardziej miękkie. Menu i tekst używają rozdzielczości interfejsu."
       },
       "choices": [
         {
@@ -358,6 +444,54 @@
       ]
     },
     {
+      "key": "ui_resolution",
+      "type": "choice",
+      "default": "auto",
+      "title": {
+        "en": "Interface resolution",
+        "ru": "Разрешение интерфейса",
+        "de": "Interface-Auflösung",
+        "pl": "Rozdzielczość interfejsu"
+      },
+      "hint": {
+        "en": "Auto matches the 3D render resolution, so the HUD and menus share that image and add no extra GPU pass. 75% and 100% draw the interface on a larger target (about +1.3 ms GPU per frame at 75% versus the 3D image). Never reduces the render resolution. Restart required.",
+        "ru": "Авто совпадает с разрешением 3D: HUD и меню в том же изображении, без лишнего прохода GPU. 75% и 100% рисуют интерфейс на большем изображении (около +1.3 мс GPU на кадр при 75% относительно 3D). Не снижает разрешение рендера. Нужен перезапуск.",
+        "de": "Auto entspricht der 3D-Renderauflösung: HUD und Menüs teilen dieses Bild, ohne zusätzlichen GPU-Pass. 75 % und 100 % zeichnen die Oberfläche auf ein größeres Ziel (etwa +1,3 ms GPU pro Frame bei 75 % gegenüber dem 3D-Bild). Verringert nie die Renderauflösung. Neustart erforderlich.",
+        "pl": "Auto jest zgodne z rozdzielczością renderowania 3D: HUD i menu są w tym samym obrazie, bez dodatkowego przebiegu GPU. 75% i 100% rysują interfejs na większym celu (około +1,3 ms GPU na klatkę przy 75% względem 3D). Nigdy nie obniża rozdzielczości renderowania. Wymaga restartu."
+      },
+      "choices": [
+        {
+          "value": "auto",
+          "title": {
+            "en": "Auto: match 3D",
+            "ru": "Авто: как 3D",
+            "de": "Auto: wie 3D",
+            "pl": "Auto: jak 3D"
+          }
+        },
+        {
+          "value": "25",
+          "title": "25%"
+        },
+        {
+          "value": "35",
+          "title": "35%"
+        },
+        {
+          "value": "50",
+          "title": "50%"
+        },
+        {
+          "value": "75",
+          "title": "75%"
+        },
+        {
+          "value": "100",
+          "title": "100%"
+        }
+      ]
+    },
+    {
       "key": "upscaler",
       "type": "choice",
       "default": "bilinear",
@@ -368,8 +502,14 @@
         "pl": "Skalowanie"
       },
       "hint": {
-        "en": "How a render resolution below 100% is stretched to the screen. Bilinear: the screen scales the picture for free. FSR 1 (AMD FidelityFX Super Resolution): sharper edges and text, but about 1 ms more GPU work per frame and more heat; in long sessions the frame rate can drop by a few FPS.",
-        "ru": "Как разрешение рендера ниже 100% растягивается на экран. Билинейное — экран растягивает картинку бесплатно. FSR 1 (AMD FidelityFX Super Resolution) — края и текст чётче, но примерно +1 мс работы GPU на кадр и больше нагрев; в долгой игре частота кадров может просесть на несколько FPS."
+        "en": "How a render resolution below 100% is stretched to the screen. Bilinear: the screen scales the picture for free. FSR 1 (AMD FidelityFX Super Resolution): sharper edges and text, but about 1 ms more GPU work per frame and more heat; in long sessions the frame rate can drop by a few FPS. Qualcomm spatial upscaling with edge direction and sharpening in one pass. Uses FP16 where supported and permitted by the driver safety policy.",
+        "ru": "Как разрешение рендера ниже 100% растягивается на экран. Билинейное — экран растягивает картинку бесплатно. FSR 1 (AMD FidelityFX Super Resolution) — края и текст чётче, но примерно +1 мс работы GPU на кадр и больше нагрев; в долгой игре частота кадров может просесть на несколько FPS. Пространственное масштабирование Qualcomm с направлением краёв и повышением резкости за один проход. FP16 используется при поддержке устройства и разрешении политики безопасности драйвера.",
+        "de": "Räumliche Qualcomm-Hochskalierung mit Kantenrichtung und Schärfung in einem Durchgang. FP16 wird bei Unterstützung und gemäß der Treibersicherheitsrichtlinie verwendet.",
+        "pl": "Skalowanie przestrzenne Qualcomm z kierunkiem krawędzi i wyostrzaniem w jednym przebiegu. FP16 przy obsłudze urządzenia i zgodzie zasad bezpieczeństwa sterownika.",
+        "fr": "Mise à l’échelle spatiale Qualcomm avec direction des contours et netteté en une passe. FP16 selon la prise en charge et les règles de sécurité du pilote.",
+        "it": "Upscaling spaziale Qualcomm con direzione dei bordi e nitidezza in un passaggio. FP16 se supportato e consentito dalle regole di sicurezza del driver.",
+        "es": "Escalado espacial Qualcomm con dirección de bordes y nitidez en una pasada. FP16 si es compatible y lo permite la política de seguridad del controlador.",
+        "cs": "Prostorové škálování Qualcomm se směrem hran a doostřením v jednom průchodu. FP16 podle podpory zařízení a bezpečnostních pravidel ovladače."
       },
       "choices": [
         {
@@ -384,6 +524,19 @@
         {
           "value": "fsr1",
           "title": "FSR 1"
+        },
+        {
+          "value": "sgsr1",
+          "title": {
+            "en": "SGSR 1",
+            "ru": "SGSR 1",
+            "de": "SGSR 1",
+            "pl": "SGSR 1",
+            "fr": "SGSR 1",
+            "it": "SGSR 1",
+            "es": "SGSR 1",
+            "cs": "SGSR 1"
+          }
         }
       ]
     },
@@ -408,6 +561,9 @@
           "value": "60",
           "title": "60 FPS"
         },
+        { "value": "72", "title": "72 FPS" },
+        { "value": "90", "title": "90 FPS" },
+        { "value": "120", "title": "120 FPS" },
         {
           "value": "45",
           "title": "45 FPS"
@@ -523,10 +679,10 @@
         "pl": "Ziemniaczana grafika"
       },
       "hint": {
-        "en": "Below the game's Low preset: every in-game graphics setting is forced to Low at each start, bilinear upscaling, shorter draw and shadow distances, coarser LODs, no anisotropic filtering, fog or particle shadows. Auto render resolution is 20%; an explicit choice takes priority. Nearby objects and pickups stay visible.",
-        "ru": "Ниже пресета «Низкие» самой игры: при каждом запуске все графические настройки игры ставятся на «Низкие», билинейное масштабирование, меньшая дальность прорисовки и теней, более грубые LOD, без анизотропной фильтрации, теней тумана и частиц. Разрешение рендера «Авто» — 20%; явный выбор важнее. Ближние предметы и подбираемые вещи остаются видны.",
-        "de": "Unter der niedrigsten Spielstufe: Bei jedem Start werden alle Grafikoptionen des Spiels auf Niedrig gesetzt, bilineare Skalierung, kürzere Sicht- und Schattendistanz, gröbere LODs, keine anisotrope Filterung, keine Nebel- und Partikelschatten. Auto-Renderauflösung: 20 %; eine feste Auswahl hat Vorrang. Nahe Objekte bleiben sichtbar.",
-        "pl": "Poniżej niskiego ustawienia gry: przy każdym starcie wszystkie opcje grafiki gry są ustawiane na Niskie, skalowanie dwuliniowe, krótszy zasięg rysowania i cieni, prostsze LOD, bez filtrowania anizotropowego oraz cieni mgły i cząsteczek. Rozdzielczość Auto wynosi 20%; ręczny wybór ma pierwszeństwo. Bliskie obiekty pozostają widoczne."
+        "en": "Below the game's Low preset: every in-game graphics setting is forced to Low at each start, bilinear upscaling, shorter draw and shadow distances, coarser LODs, no anisotropic filtering, fog or particle shadows. Render resolution is unchanged: Auto stays at 50%, and explicit choices are preserved. Nearby objects and pickups stay visible.",
+        "ru": "Ниже пресета «Низкие» самой игры: при каждом запуске все графические настройки игры ставятся на «Низкие», билинейное масштабирование, меньшая дальность прорисовки и теней, более грубые LOD, без анизотропной фильтрации, теней тумана и частиц. Разрешение рендера не меняется: «Авто» остаётся 50%, явный выбор сохраняется. Ближние предметы и подбираемые вещи остаются видны.",
+        "de": "Unter der niedrigsten Spielstufe: Bei jedem Start werden alle Grafikoptionen des Spiels auf Niedrig gesetzt, bilineare Skalierung, kürzere Sicht- und Schattendistanz, gröbere LODs, keine anisotrope Filterung, keine Nebel- und Partikelschatten. Die Renderauflösung bleibt unverändert: Auto bleibt bei 50 %, eine feste Auswahl bleibt erhalten. Nahe Objekte bleiben sichtbar.",
+        "pl": "Poniżej niskiego ustawienia gry: przy każdym starcie wszystkie opcje grafiki gry są ustawiane na Niskie, skalowanie dwuliniowe, krótszy zasięg rysowania i cieni, prostsze LOD, bez filtrowania anizotropowego oraz cieni mgły i cząsteczek. Rozdzielczość renderowania nie zmienia się: Auto pozostaje przy 50%, a ręczny wybór jest zachowany. Bliskie obiekty pozostają widoczne."
       }
     },
     {
@@ -560,16 +716,72 @@
   ],
   "hints": {
     "gameFiles": {
-      "en": "Select the Prey folder of the PC version (Steam: steamapps/common/Prey) or a ZIP of it. Only Binaries/Danielle/x64/Release/PreyDll.dll, Engine, GameSDK, Localization and system.cfg are used; Mooncrash (Whiplash) is not.",
-      "ru": "Выберите папку Prey из ПК-версии (Steam: steamapps/common/Prey) или её ZIP. Используются только Binaries/Danielle/x64/Release/PreyDll.dll, Engine, GameSDK, Localization и system.cfg; Mooncrash (Whiplash) не используется.",
-      "de": "Wählen Sie den Prey-Ordner der PC-Version (Steam: steamapps/common/Prey) oder ein ZIP davon. Verwendet werden nur Binaries/Danielle/x64/Release/PreyDll.dll, Engine, GameSDK, Localization und system.cfg; Mooncrash (Whiplash) nicht.",
-      "pl": "Wybierz folder Prey z wersji PC (Steam: steamapps/common/Prey) lub jego ZIP. Używane są tylko Binaries/Danielle/x64/Release/PreyDll.dll, Engine, GameSDK, Localization i system.cfg; Mooncrash (Whiplash) nie."
+      "en": "Select the PC Prey folder or ZIP, including Whiplash for Mooncrash. A separate Whiplash folder or ZIP can be imported into the selected root. Mooncrash: 99 files, 14.0 GB; can be installed without the base game.",
+      "ru": "Выберите папку Prey из ПК-версии или её ZIP; для Mooncrash нужна папка Whiplash внутри неё. Отдельную папку Whiplash или её ZIP можно импортировать в уже выбранную папку. Mooncrash: 99 файлов, 14,0 ГБ; можно установить без основной игры.",
+      "de": "Wählen Sie den Prey-Ordner der PC-Version oder ein ZIP davon; für Mooncrash muss er den Ordner Whiplash enthalten. Ein separater Whiplash-Ordner oder ein ZIP davon kann in den gewählten Ordner importiert werden. Mooncrash: 99 Dateien, 14,0 GB; ohne das Hauptspiel installierbar.",
+      "pl": "Wybierz folder Prey z wersji PC lub jego ZIP; dla Mooncrash musi zawierać folder Whiplash. Osobny folder Whiplash lub jego ZIP można zaimportować do wybranego folderu. Mooncrash: 99 plików, 14,0 GB; można zainstalować bez gry podstawowej."
     },
     "options": {
       "en": "Saves from the PC version go to Saved Games/Arkane Studios/Prey in the port's profile folder.",
       "ru": "Сохранения ПК-версии кладутся в Saved Games/Arkane Studios/Prey в папке профиля порта.",
       "de": "Spielstände der PC-Version gehören nach Saved Games/Arkane Studios/Prey im Profilordner des Ports.",
       "pl": "Zapisy z wersji PC trafiają do Saved Games/Arkane Studios/Prey w folderze profilu portu."
+    }
+  },
+  "editionStyles": {
+    "base": {
+      "title": "Prey",
+      "subtitle": {
+        "en": "Talos I · The original campaign",
+        "ru": "Талос-1 · Основная кампания",
+        "de": "Talos I · Die Hauptkampagne",
+        "pl": "Talos I · Główna kampania",
+        "fr": "Talos I · La campagne originale",
+        "it": "Talos I · La campagna originale",
+        "es": "Talos I · La campaña original",
+        "cs": "Talos I · Původní kampaň"
+      },
+      "theme": {
+        "background": [
+          "#142230",
+          "#080F18",
+          "#020305"
+        ],
+        "accent": "#7FD6E8",
+        "accentDark": "#3B7F94",
+        "primaryFill": "#10202A",
+        "playGlow": "#7FD6E8",
+        "playParticles": "#FFFFFF",
+        "playFill": "#000000",
+        "playParticleStyle": "stars"
+      }
+    },
+    "whiplash": {
+      "title": "Prey: Mooncrash",
+      "subtitle": {
+        "en": "Pytheas · Escape the Moon",
+        "ru": "Пифей · Побег с Луны",
+        "de": "Pytheas · Flucht vom Mond",
+        "pl": "Pytheas · Ucieczka z Księżyca",
+        "fr": "Pythéas · Échappez-vous de la Lune",
+        "it": "Pytheas · Fuggi dalla Luna",
+        "es": "Pytheas · Escapa de la Luna",
+        "cs": "Pytheas · Útěk z Měsíce"
+      },
+      "theme": {
+        "background": [
+          "#173033",
+          "#0D151D",
+          "#030507"
+        ],
+        "accent": "#FFA45C",
+        "accentDark": "#AD602E",
+        "primaryFill": "#302015",
+        "playGlow": "#F38A42",
+        "playParticles": "#7BD8D1",
+        "playFill": "#071315",
+        "playParticleStyle": "embers"
+      }
     }
   }
 }

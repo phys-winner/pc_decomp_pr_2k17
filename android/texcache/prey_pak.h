@@ -19,6 +19,7 @@ struct Archive {
     zm_mount* mount;
     int fd;
     std::string root;
+    std::string prefix; /* Archive-relative selected edition root, with trailing slash. */
 };
 
 class File {
@@ -39,6 +40,7 @@ private:
 struct Key {
     std::vector<uint8_t> n;   /* modulus, big endian */
     uint32_t e = 0;
+    std::vector<Key> alternatives; /* selected per PAK after all 17 blocks validate */
 };
 /* The RSA public key embedded in PreyDll.dll (one DER RSAPublicKey of a 1024-bit modulus). */
 bool key_from_dll(const std::string& dll, Key& key, std::string& error, const Archive* archive = nullptr);

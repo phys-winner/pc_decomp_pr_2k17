@@ -1,9 +1,10 @@
 """Copy the generic Win64 host and retarget Frostpunk path strings to Prey."""
 import shutil
+import os
 from pathlib import Path
 
-FROST = Path(r"E:\static_recompilation\frostpunk")
 ROOT = Path(__file__).resolve().parents[1]
+FROST = Path(os.environ.get("FROSTPUNK_ROOT", ROOT.parent / "frostpunk"))
 HOST = ROOT / "android" / "host"
 DXVK = ROOT / "android" / "dxvk"
 SRC = FROST / "android" / "host"

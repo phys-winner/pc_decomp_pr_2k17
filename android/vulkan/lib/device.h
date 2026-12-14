@@ -29,6 +29,7 @@ public:
     void init(const VkPhysicalDeviceMemoryProperties& properties, VkDeviceSize granularity);
     Allocation allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags required,
                         VkMemoryPropertyFlags preferred, bool dedicated = false);
+    Allocation try_allocate(const VkMemoryRequirements& requirements);
     void release(const Allocation& allocation);
     void dump_blocks();
     void destroy();
@@ -173,6 +174,7 @@ public:
     void submit(VkSemaphore wait = VK_NULL_HANDLE, VkPipelineStageFlags wait_stage = 0, VkSemaphore signal = VK_NULL_HANDLE,
                 std::function<void()> present = {});
     void wait_idle();
+    void retire_completed(); /* Shutdown drain: prove fences and release work without slot reuse. */
     void wait_serial(uint64_t serial);       /* CPU wait until that submission completed */
     /* Bounded wait for one submitted serial (the GPU-hang hunt): VK_SUCCESS, VK_TIMEOUT or the error. */
     VkResult wait_serial_for(uint64_t serial, uint64_t timeout_ns);

@@ -38,7 +38,7 @@ import java.util.concurrent.Callable;
 /** The game's launcher: its distributions and their files (a folder, a ZIP to unpack or to play
  *  from), the renderer, options, textures, unneeded files, updates and the port's version. Built
  *  from port.json; the game's own code joins through PortHooks and Launch. */
-public final class LauncherActivity extends Activity {
+public class LauncherActivity extends Activity {
     static final String EXTRA_SHOW = "launcher.show";
     static volatile boolean visible;
     private static final int ASK_FOLDER = 1, ASK_ZIP = 2, ASK_TARGET = 3, ASK_PERMISSION = 4, ASK_DRIVER = 5, ASK_GOG = 6, ASK_GOG_TARGET = 7;
@@ -68,6 +68,7 @@ public final class LauncherActivity extends Activity {
     private int touchSequence;
     private final Set<Integer> refreshPending = new LinkedHashSet<>();
     private static final class FileStatus {
+        final java.util.Map<Spec.Part, java.util.Set<String>> editions = new java.util.HashMap<>();
         final Set<File> unpacked = new LinkedHashSet<>();
         final java.util.Set<Spec.Distribution> ready = new java.util.HashSet<>();
         final java.util.Map<Spec.Part, List<String>> missing = new java.util.HashMap<>();
@@ -122,6 +123,63 @@ public final class LauncherActivity extends Activity {
     private TextView workTitle, workText, workStop;
     private ProgressBar workBar;
 
+    /** Rejected frontend intents must satisfy Activity's lifecycle without starting initialization. */
+    protected final void onCreateRejectedFrontend(Bundle state) { super.onCreate(state); }
+
+    protected final void frontendRequestChanged() {
+        if (!isFinishing() && !isDestroyed() && ui != null) launchWhenReady();
+    }
+
+    private boolean pendingFrontend() { return this instanceof FrontendLaunch && ((FrontendLaunch)this).pending(); }
+
+    private void revealFrontend() {
+        if (this instanceof FrontendLaunch) ((FrontendLaunch)this).reveal();
+    }
+
+    private boolean handleFrontendRequest() {
+        if (!(this instanceof FrontendLaunch)) return false;
+        FrontendLaunch frontend = (FrontendLaunch)this;
+        if (!frontend.pending()) return false;
+        boolean foreground = editionResumed && hasWindowFocus();
+        boolean running = Launch.gameAlive(this, selected);
+        int route = Frontend.route(foreground, initializing || scanningFiles, running,
+            Frontend.starting(this) || finishAfterLaunch, true);
+        if (route == Frontend.RESUME) {
+            frontend.consumed();
+            if (Launch.running(this, selected)) { Launch.resume(this, selected); finish(); }
+            else { frontend.reveal(); note(Texts.PLAY, Texts.t(this, Texts.SWITCH_SLOW), true); }
+            return true;
+        }
+        if (route == Frontend.WAIT) {
+            if (foreground && !frontendPoll) {
+                frontendPoll = true;
+                handler.postDelayed(() -> { frontendPoll = false; if (!isFinishing() && !isDestroyed()) launchWhenReady(); }, 500);
+            }
+            return true;
+        }
+        if (Launch.switchWaiting(this) || pendingEditionSwitch()) {
+            frontend.consumed(); frontend.reveal(); return false;
+        }
+        String edition = frontend.edition();
+        if (!edition.equals(Install.selectedEdition(this))) {
+            if (!State.put(this, State.CHOICES, "option.edition", edition)) { frontend.consumed(); frontend.reveal(); return false; }
+            ui = new Ui(this); build(); rescanFiles(); return true;
+        }
+        boolean ready = playReady() && ready(selected) && (!needsAllFiles() || Storage.allFiles(this));
+        if (Frontend.route(true, false, false, false, ready) == Frontend.GUIDANCE) {
+            frontend.consumed(); frontend.reveal(); refresh(ALL_SECTIONS); return false;
+        }
+        if (gpu == null && needsGpu(selected)) return true;
+        frontend.consumed(); playRequestedPending = true;
+        return false;
+    }
+    private void updateFrontendShortcuts() {
+        java.util.Set<String> available = new java.util.HashSet<>();
+        if (Storage.allFiles(this)) for (java.util.Set<String> editions : installed.editions.values()) available.addAll(editions);
+        Frontend.shortcuts(this, available);
+    }
+    private boolean frontendPoll;
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         spec = Spec.get(this);
@@ -131,11 +189,11 @@ public final class LauncherActivity extends Activity {
         String requested = getIntent().getStringExtra(Launch.EXTRA_DISTRIBUTION);
         selected = spec.distribution(requested != null ? requested : last);
         if (selected == null) selected = spec.distributions.get(0);
-        autoLaunchPending = state == null && Work.current == null;
+        autoLaunchPending = !(this instanceof FrontendLaunch) && state == null && Work.current == null;
         playRequestedPending = state == null && getIntent().getBooleanExtra(Launch.EXTRA_PLAY, false);
         /* From the icon only: the game's own menu (Launch.openLauncher, also with play) shows the launcher. */
         hyperosPending = state != null ? state.getBoolean("hyperosPending")
-            : !getIntent().getBooleanExtra(EXTRA_SHOW, false) && !getIntent().getBooleanExtra(Launch.EXTRA_PLAY, false)
+            : !(this instanceof FrontendLaunch) && !getIntent().getBooleanExtra(EXTRA_SHOW, false) && !getIntent().getBooleanExtra(Launch.EXTRA_PLAY, false)
                 && HyperOs.due(this, spec);
         ui = new Ui(this);
         if (state == null) { filesExpanded = true; promptedFiles = selected.id; }
@@ -186,12 +244,14 @@ public final class LauncherActivity extends Activity {
             return interrupted;
         }, interrupted -> {
             installed = files;
+            updateFrontendShortcuts();
             initializing = false;
             if (selected == initial && useMigratedSelection && !playRequestedPending) {
                 Spec.Distribution migrated = spec.distribution(State.get(this, State.CHOICES, "last", ""));
                 if (migrated != null) selected = migrated;
             }
-            note(Texts.GAME_FILES, interrupted ? Texts.t(this, Texts.INTERRUPTED) : null, false);
+            note(Texts.GAME_FILES, !ImportJournal.retainedPath().isEmpty() ? Texts.fmt(this,Texts.RECOVERY_KEPT,ImportJournal.retainedPath())
+                : interrupted ? Texts.t(this, Texts.INTERRUPTED) : null, false);
             if (hasWindowFocus() && ready(selected)) checkRenderer();
             if (resumePickedFile() || !launchWhenReady()) refresh(ALL_SECTIONS);
         }, failure -> {
@@ -206,7 +266,8 @@ public final class LauncherActivity extends Activity {
 
     @Override public void onUserInteraction() {
         super.onUserInteraction();
-        autoLaunchPending = playRequestedPending = false;
+        autoLaunchPending = false;
+        if (!pendingEditionSwitch()) playRequestedPending = false;
         texturePlay = null;
     }
 
@@ -234,6 +295,7 @@ public final class LauncherActivity extends Activity {
     }
 
     private boolean launchWhenReady() {
+        if (awaitEditionExit()) return false;
         if (initializing || scanningFiles || (gpu == null && needsGpu(selected))) return false;
         if (rendererFailureOffer()) return false;
         if (hyperOsTip()) return false;
@@ -241,15 +303,83 @@ public final class LauncherActivity extends Activity {
         autoLaunchPending = false;
         if (automatic && autoLaunch()) return true;
         if (playRequestedPending) {
+            if (!launchForeground()) return false;
             playRequestedPending = false;
             playRequested();
         }
         return finishAfterLaunch || isFinishing();
     }
 
-    private boolean idle() { return !finishAfterLaunch && !initializing && busy == null && !Work.busy(); }
+    private boolean launchForeground() { return editionResumed && hasWindowFocus() && !isFinishing() && !isDestroyed(); }
 
-    private boolean playReady() { return !finishAfterLaunch && !initializing && !scanningFiles && busy == null && !Work.blocksPlay(); }
+    private boolean pendingEditionSwitch() { return EditionSwitch.automatic(EditionSwitch.read(this)); }
+    private void resumeEditionSwitch() {
+        editionResumed = true;
+        handler.post(() -> { if (!isFinishing() && !isDestroyed()) launchWhenReady(); });
+    }
+    private void pauseEditionSwitch() { editionResumed = false; }
+    private boolean editionExitPoll, editionWaitDialog, editionResumed;
+    private boolean awaitEditionExit() {
+        if (handleFrontendRequest()) return true;
+        if (this instanceof FrontendLaunch && !pendingEditionSwitch() && !Launch.switchWaiting(this)) return false;
+        return handleEditionSwitch();
+    }
+
+    private boolean handleEditionSwitch() {
+        java.util.Properties pending = EditionSwitch.read(this);
+        boolean live = EditionSwitch.live(pending);
+        if (!editionResumed || !hasWindowFocus()) return live || EditionSwitch.automatic(pending);
+        if (EditionSwitch.automatic(pending)) EditionSwitch.acknowledge(this);
+        if (live) {
+            if (EditionSwitch.timedOut(pending)) {
+                if (!editionWaitDialog && EditionSwitch.automatic(pending)) {
+                    editionWaitDialog = true;
+                    ui.show(ui.dialog().setMessage(Texts.t(this, Texts.SWITCH_SLOW))
+                        .setPositiveButton(Texts.t(this, Texts.SWITCH_KEEP_WAITING), (d, w) -> {
+                            editionWaitDialog = false; EditionSwitch.waitAgain(this); launchWhenReady();
+                        })
+                        .setNegativeButton(Texts.t(this, Texts.CANCEL), (d, w) -> {
+                            editionWaitDialog = false; EditionSwitch.cancel(this);
+                            autoLaunchPending = playRequestedPending = false;
+                            Launch.resume(this, selected); refresh(Texts.PLAY);
+                        }).setCancelable(false));
+                }
+                return true;
+            }
+            if (!editionExitPoll) {
+                editionExitPoll = true;
+                handler.postDelayed(() -> {
+                    editionExitPoll = false;
+                    if (!isFinishing() && !isDestroyed() && editionResumed) { launchWhenReady(); refresh(Texts.PLAY); }
+                }, 500);
+            }
+            return true;
+        }
+        if (!EditionSwitch.automatic(pending)) {
+            if (!pending.getProperty("session", "").isEmpty() && !"1".equals(pending.getProperty("consumed")))
+                autoLaunchPending = playRequestedPending = false;
+            return false;
+        }
+        if (!EditionSwitch.clean(pending)) {
+            EditionSwitch.cancel(this); autoLaunchPending = playRequestedPending = false;
+            note(Texts.PLAY, Texts.t(this, Texts.SWITCH_UNCLEAN), true);
+            return false;
+        }
+        if (initializing) return true;
+        String target = pending.getProperty("target", "");
+        if (!target.equals(Install.selectedEdition(this))) {
+            if (!State.put(this, State.CHOICES, "option.edition", target)) { EditionSwitch.cancel(this); return true; }
+            ui = new Ui(this); build(); rescanFiles();
+            return true;
+        }
+        if (initializing || scanningFiles || (gpu == null && needsGpu(selected))) return true;
+        if (EditionSwitch.consume(this) != null) playRequestedPending = true;
+        return false;
+    }
+
+    private boolean idle() { return !Launch.switchWaiting(this) && !finishAfterLaunch && !initializing && busy == null && !Work.busy(); }
+
+    private boolean playReady() { return !Launch.switchWaiting(this) && !finishAfterLaunch && !initializing && !scanningFiles && busy == null && !Work.blocksPlay(); }
 
     private boolean needsGpu(Spec.Distribution d) {
         return d.renderers.size() > 1 || !spec.textureBackend.isEmpty()
@@ -261,8 +391,7 @@ public final class LauncherActivity extends Activity {
     private void playRequested() {
         if (isFinishing() || isDestroyed() || !playReady()) return;
         if (Launch.running(this, selected)) {
-            Launch.resume(this, selected);
-            finish();
+            if (resumeGame(selected)) finish();
         } else if (Launch.present(this, selected) && ready(selected)) {
             play(selected);
         }
@@ -289,8 +418,7 @@ public final class LauncherActivity extends Activity {
         if (Launch.running(this, selected)) {
             /* The game runs (in a task of its own): back to it, no new start record, which would
                make its earlier first frame look missing. */
-            Launch.resume(this, selected);
-            finish();
+            if (resumeGame(selected)) finish();
             return true;
         }
         java.util.Properties launch = State.read(this, State.launch(selected.id));
@@ -323,6 +451,16 @@ public final class LauncherActivity extends Activity {
         }
     }
 
+    /** A shared activity can resume only the edition it actually booted. */
+    private boolean resumeGame(Spec.Distribution d) {
+        if (Launch.editionMismatch(State.read(this, State.launch(d.id)), Install.selectedEdition(this))) {
+            error(Texts.t(this, Texts.EDITION_RUNNING));
+            return false;
+        }
+        Launch.resume(this, d);
+        return true;
+    }
+
     private boolean ready(Spec.Distribution d) { return installed.ready.contains(d); }
 
     private List<String> missing(Spec.Distribution d, Spec.Part p) {
@@ -334,6 +472,12 @@ public final class LauncherActivity extends Activity {
         for (Spec.Distribution d : spec.distributions) {
             boolean complete = true;
             for (Spec.Part p : d.parts) {
+                java.util.Set<String> available = new java.util.HashSet<>();
+                java.util.Collection<String> editions = p.requiredByEdition.isEmpty()
+                    ? java.util.Collections.singleton(Install.selectedEdition(this)) : p.requiredByEdition.keySet();
+                for (String edition : editions)
+                    if (Install.editionAvailable(this, spec, d, p, edition)) available.add(edition);
+                result.editions.put(p, available);
                 File folder = Install.folder(this, spec, d, p);
                 String archive = Install.mount(this, d, p);
                 boolean mounted = !archive.isEmpty();
@@ -341,7 +485,9 @@ public final class LauncherActivity extends Activity {
                     result.unavailableArchives.add(p);
                     complete = false;
                 }
-                List<String> absent = mounted ? new ArrayList<>() : new ArrayList<>(Install.missing(p, folder));
+                List<String> absent = mounted ? new ArrayList<>() : new ArrayList<>(Install.missing(Install.editionPart(p, State.get(this, State.CHOICES, "option.edition", "base"), false), folder));
+                if (mounted && !Install.editionAvailable(this, spec, d, p, Install.selectedEdition(this)))
+                    absent.addAll(Install.editionPart(p, State.get(this, State.CHOICES, "option.edition", "base"), false).required);
                 if (Install.ambiguous(this, spec, d, p))
                     absent.add(0, Texts.t(this, Texts.GROUP_PICK) + " " + Install.legacyFolders(this, spec, p));
                 boolean directory = folder.isDirectory();
@@ -367,11 +513,12 @@ public final class LauncherActivity extends Activity {
             scanningFiles = false;
             if (initializing) { scanAgain = false; return; }
             if (scanAgain) { scanAgain = false; rescanFiles(); return; }
-            boolean unchanged = result.ready.equals(installed.ready) && result.missing.equals(installed.missing)
+            boolean unchanged = result.ready.equals(installed.ready) && result.editions.equals(installed.editions) && result.missing.equals(installed.missing)
                 && result.unavailableArchives.equals(installed.unavailableArchives) && result.downloads.equals(installed.downloads)
                 && java.util.Objects.equals(result.conflict, installed.conflict);
             boolean found = !ready(selected) && result.ready.contains(selected);
             installed = result;
+            updateFrontendShortcuts();
             if (found && hasWindowFocus()) checkRenderer();
             if (!launchWhenReady()) refresh(unchanged ? new int[] {Texts.PLAY} : ALL_SECTIONS);
         }, error -> {
@@ -390,6 +537,7 @@ public final class LauncherActivity extends Activity {
         finishAfterLaunch = false;
         if (ui == null) return;
         visible = true;
+        resumeEditionSwitch();
         if (layoutWide != ui.wide()) build();
         if (!initializing && Launch.migrationPending() && (!spec.allFilesAccess || Storage.allFiles(this)))
             initialize(true);
@@ -411,12 +559,14 @@ public final class LauncherActivity extends Activity {
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
         if (focused && ui != null) checkRenderer();
+        if (focused && ui != null && (playRequestedPending || pendingEditionSwitch() || pendingFrontend()) && !finishAfterLaunch) launchWhenReady();
         /* The HyperOS tip and the renderer failure offer wait for this window to have the screen to itself. */
         if (focused && ui != null && hyperosPending && !finishAfterLaunch) launchWhenReady();
         else if (focused && ui != null && !finishAfterLaunch && !initializing && !scanningFiles) rendererFailureOffer();
     }
 
     @Override protected void onPause() {
+        pauseEditionSwitch();
         touching = false;
         refreshPending.clear();
         visible = false;
@@ -448,6 +598,7 @@ public final class LauncherActivity extends Activity {
         if (archiveCheck != null) archiveCheck.close();
         if (archiveReader != null) archiveReader.interrupt();
         handler.removeCallbacks(watcher);
+        dismissProgressDialog();
         handler.removeCallbacks(probeWatch);
         if (turnipDialog != null) turnipDialog.dismiss();
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null)
@@ -464,32 +615,45 @@ public final class LauncherActivity extends Activity {
         layoutWide = ui.wide();
         FrameLayout root = new FrameLayout(this);
         root.setBackground(ui.backdrop());
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        LinearLayout page = new LinearLayout(this) {
-            @Override protected void onMeasure(int w, int h) {
-                int max = ui.dp(ui.wide() ? 1100 : 640);
-                if (MeasureSpec.getSize(w) > max) w = MeasureSpec.makeMeasureSpec(max, MeasureSpec.EXACTLY);
-                super.onMeasure(w, h);
-            }
-        };
-        page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(24));
-        page.addView(header());
-        LinearLayout columns = new LinearLayout(this);
-        columns.setOrientation(layoutWide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
         main = column();
-        side = layoutWide ? column() : main;
         if (layoutWide) {
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
-            columns.addView(main, lp);
-            lp = new LinearLayout.LayoutParams(0, -2, 1);
-            lp.leftMargin = ui.dp(16);
-            columns.addView(side, lp);
+            /* Landscape: each column scrolls on its own. The left one (header, edition, Play) is
+               short; in one shared scroll it ran out and left an empty band beside the long right
+               column (renderer, options, files, about). */
+            side = column();
+            LinearLayout left = page(16, 8);
+            left.addView(header());
+            left.addView(main, new LinearLayout.LayoutParams(-1, -2));
+            LinearLayout right = page(8, 16);
+            right.addView(side, new LinearLayout.LayoutParams(-1, -2));
+            LinearLayout panes = new LinearLayout(this) {
+                @Override protected void onMeasure(int w, int h) {
+                    int max = ui.dp(1100);
+                    if (MeasureSpec.getSize(w) > max) w = MeasureSpec.makeMeasureSpec(max, MeasureSpec.EXACTLY);
+                    super.onMeasure(w, h);
+                }
+            };
+            panes.setOrientation(LinearLayout.HORIZONTAL);
+            panes.addView(scroller(left), new LinearLayout.LayoutParams(0, -1, 1));
+            panes.addView(scroller(right), new LinearLayout.LayoutParams(0, -1, 1));
+            root.addView(panes, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER_HORIZONTAL));
         } else {
-            columns.addView(main, new LinearLayout.LayoutParams(-1, -2));
+            side = main;
+            LinearLayout page = new LinearLayout(this) {
+                @Override protected void onMeasure(int w, int h) {
+                    int max = ui.dp(640);
+                    if (MeasureSpec.getSize(w) > max) w = MeasureSpec.makeMeasureSpec(max, MeasureSpec.EXACTLY);
+                    super.onMeasure(w, h);
+                }
+            };
+            page.setOrientation(LinearLayout.VERTICAL);
+            page.setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(24));
+            page.addView(header());
+            page.addView(main, new LinearLayout.LayoutParams(-1, -2));
+            ScrollView scroll = scroller(null);
+            scroll.addView(page, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_HORIZONTAL));
+            root.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
         }
-        page.addView(columns);
         update = holder(main);
         permissions = holder(main);
         work = column();
@@ -512,10 +676,22 @@ public final class LauncherActivity extends Activity {
         space = holder(side);
         files = holder(side);
         about = holder(side);
-        scroll.addView(page, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_HORIZONTAL));
-        root.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
         ui.edgeToEdge(root);
+    }
+
+    /** One landscape pane: the inner half of the 16 dp gutter sits on each side of the split. */
+    private LinearLayout page(int leftDp, int rightDp) {
+        LinearLayout page = column();
+        page.setPadding(ui.dp(leftDp), ui.dp(12), ui.dp(rightDp), ui.dp(24));
+        return page;
+    }
+
+    private ScrollView scroller(View content) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        if (content != null) scroll.addView(content, new FrameLayout.LayoutParams(-1, -2));
+        return scroll;
     }
 
     private LinearLayout column() {
@@ -615,17 +791,22 @@ public final class LauncherActivity extends Activity {
         head.setGravity(Gravity.CENTER_VERTICAL);
         ImageView icon = new ImageView(this);
         icon.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
-        head.addView(icon, new LinearLayout.LayoutParams(ui.dp(60), ui.dp(60)));
+        head.addView("whiplash".equals(Install.selectedEdition(this)) ? ui.editionArt(true) : icon,
+            new LinearLayout.LayoutParams(ui.dp(60), ui.dp(60)));
         LinearLayout names = column();
         names.setPadding(ui.dp(14), 0, 0, 0);
-        TextView title = ui.label(Texts.of(this, spec.title), 25, ui.text);
+        org.json.JSONObject style = spec.editionStyle(this);
+        TextView title = ui.label(style == null ? Texts.of(this, spec.title) : style.optString("title", "Prey"), 25, ui.text);
         title.setTypeface(ui.titleFont);
         names.addView(title);
-        String subtitle = Texts.of(this, spec.subtitle);
+        String subtitle = style == null ? Texts.of(this, spec.subtitle) : Texts.of(this, style.opt("subtitle"));
         if (!subtitle.isEmpty()) names.addView(ui.label(subtitle, 14, ui.muted));
         names.addView(ui.label(versionLine(), 12, ui.accent));
         head.addView(names, new LinearLayout.LayoutParams(0, -2, 1));
-        return head;
+        LinearLayout banner = column();
+        banner.addView(ui.editionArt("whiplash".equals(Install.selectedEdition(this))), new LinearLayout.LayoutParams(-1, ui.dp(100)));
+        banner.addView(head);
+        return banner;
     }
 
     /** "v0.7.0-touch (10) · build 2d965db7": what the player reports. */
@@ -712,6 +893,7 @@ public final class LauncherActivity extends Activity {
     }
 
     private void note(int section, String text, boolean error) {
+        if (error) revealFrontend();
         TextView view = message(section);
         boolean unchanged = (text == null ? view.getVisibility() == View.GONE : text.contentEquals(view.getText()))
             && view.getCurrentTextColor() == (error ? ui.error : ui.accent);
@@ -868,11 +1050,37 @@ public final class LauncherActivity extends Activity {
     /* ----------------------------------------------------- distributions */
 
     private void refreshDistributions(boolean idle) {
+        updateFrontendShortcuts();
         distributions.removeAllViews();
+        Spec.Option editionOption = spec.option("edition");
+        if (editionOption != null && !selected.parts.isEmpty()) {
+            Spec.Part gamePart = selected.parts.get(0);
+            LinearLayout editionCard = ui.card(distributions);
+            editionCard.addView(ui.label(Texts.t(this, Texts.EDITION), 16, ui.text));
+            List<Integer> editionOrder = new ArrayList<>();
+            for (int i = 0; i < editionOption.choices.size(); ++i) editionOrder.add(i);
+            String lastEdition = State.get(this, State.CHOICES, "last.edition", Install.selectedEdition(this));
+            editionOrder.sort((a, b) -> Boolean.compare(!editionOption.choices.get(a).equals(lastEdition), !editionOption.choices.get(b).equals(lastEdition)));
+            for (int i : editionOrder) {
+                String edition = editionOption.choices.get(i);
+                boolean available = installed.editions.getOrDefault(gamePart, java.util.Collections.emptySet()).contains(edition);
+                String title = Texts.of(this, editionOption.choiceTitles.get(i));
+                editionCard.addView(ui.choice(title, available ? null : Texts.t(this, Texts.EDITION_FILES_MISSING),
+                    edition.equals(Launch.option(this, editionOption)), idle, () -> {
+                        State.put(this, State.CHOICES, "option.edition", edition);
+                        ui = new Ui(this);
+                        build();
+                        rescanFiles();
+                        refresh();
+                    }));
+            }
+
+        }
         for (Spec.Distribution d : spec.distributions) {
             LinearLayout card = ui.card(distributions);
             boolean chosen = d == selected && spec.distributions.size() > 1;
-            TextView title = ui.label(Texts.of(this, d.title) + (d.version.isEmpty() ? "" : "  " + d.version), 18,
+            org.json.JSONObject editionStyle = spec.editionStyle(this);
+            TextView title = ui.label((editionStyle == null ? Texts.of(this, d.title) : editionStyle.optString("title", "Prey")) + (d.version.isEmpty() ? "" : "  " + d.version), 18,
                 chosen ? ui.accent : ui.text);
             title.setTypeface(ui.bold);
             card.addView(title);
@@ -885,15 +1093,20 @@ public final class LauncherActivity extends Activity {
             boolean chooseFiles = d == selected && present && !ready(d) && !running && !initializing && !scanningFiles
                 && !spec.downloadArchivePrefix.isEmpty();
             String status;
-            if (!present) status = Texts.t(this, Texts.NOT_IN_BUILD);
+            if (Launch.switchWaiting(this)) status = Texts.t(this, Texts.SWITCH_WAIT);
+            else if (!present) status = Texts.t(this, Texts.NOT_IN_BUILD);
             else if (initializing || scanningFiles || (gpu == null && needsGpu(d))) status = Texts.t(this, Texts.CHECKING);
             else if (ready) status = Texts.t(this, Texts.READY);
-            else if (d.parts.stream().anyMatch(installed.unavailableArchives::contains))
+            else if (d.parts.stream().anyMatch(p -> installed.unavailableArchives.contains(p) && editionInstalled(p)))
                 status = Texts.t(this, Texts.ARCHIVE_UNAVAILABLE);
             else if (chooseFiles) status = Texts.t(this, Texts.CHOOSE_GAME_FILES);
             else if (!access) status = Texts.t(this, Texts.NEEDS_FILES_ACCESS);
             else status = Texts.fmt(this, Texts.MISSING, missingSummary(d)) + "\n" + Texts.t(this, Texts.CHOOSE_GAME_FILES);
             card.addView(ui.label(status, 13, ready ? ui.good : ui.muted));
+            if (Launch.switchWaiting(this)) card.addView(ui.buttons(ui.button(Texts.t(this, Texts.RETURN), Ui.SECONDARY,
+                () -> { Launch.cancelEditionSwitch(this); Launch.resume(this, d); })));
+            if (pendingEditionSwitch() && !Launch.switchWaiting(this)) card.addView(ui.buttons(ui.button(Texts.t(this, Texts.CANCEL), Ui.SECONDARY,
+                () -> { Launch.cancelEditionSwitch(this); autoLaunchPending = playRequestedPending = false; refresh(Texts.PLAY); })));
             if (chooseFiles) addGameDataActions(card, d);
             String refused = running ? null : Launch.refusal(this, d);
             String failed = running ? null : Renderers.failed(this, d);
@@ -924,8 +1137,9 @@ public final class LauncherActivity extends Activity {
                 if (exit != null) card.addView(ui.label(Texts.t(this, Texts.LAST_CRASH) + " · " + exit, 13, ui.error));
             }
             if (!chooseFiles) {
-                TextView play = ui.button(Texts.t(this, running ? Texts.RETURN : Texts.PLAY), Ui.PRIMARY, d.theme,
-                    () -> { if (running && !initializing) Launch.resume(this, d); else play(d); });
+                TextView play = ui.button(running && !Launch.editionMismatch(State.read(this, State.launch(d.id)), Install.selectedEdition(this)) ? Texts.t(this, Texts.RETURN)
+                    : Texts.editionPlay(this, Install.selectedEdition(this)), Ui.PRIMARY, editionStyle == null ? d.theme : spec.editionTheme(this),
+                    () -> { if (running && !initializing) resumeGame(d); else play(d); });
                 card.addView(ui.buttons(play));
                 Ui.enable(play, ((initializing || scanningFiles) && present && access && busy == null && !Work.blocksPlay()) ||
                     (playReady() && (ready || running) && (running || gpu != null || !needsGpu(d))));
@@ -957,6 +1171,10 @@ public final class LauncherActivity extends Activity {
     }
 
     private void play(Spec.Distribution d) {
+        if (!launchForeground()) { selected=d; playRequestedPending=true; return; }
+        if (Launch.switchWaiting(this)) return;
+        if (Launch.running(this, d)) { resumeGame(d); return; }
+
         if ((initializing || scanningFiles) && busy == null && !Work.blocksPlay()) {
             selected = d;
             autoLaunchPending = false;
@@ -1104,6 +1322,7 @@ public final class LauncherActivity extends Activity {
     }
 
     private boolean startEdition(Spec.Distribution d) {
+        if (!launchForeground()) { selected=d; playRequestedPending=true; return false; }
         String renderer = effectiveRenderer(d);
         String problem = rendererProblem(d, renderer);
         if (problem != null) {
@@ -1116,6 +1335,9 @@ public final class LauncherActivity extends Activity {
             return true;
         } catch (ActivityNotFoundException e) {
             note(Texts.PLAY, Texts.t(this, Texts.NOT_IN_BUILD), true);
+            return false;
+        } catch (IllegalStateException e) {
+            note(Texts.PLAY, Texts.t(this, Texts.SWITCH_SLOW), true);
             return false;
         }
     }
@@ -1333,6 +1555,12 @@ public final class LauncherActivity extends Activity {
         return distribution.title;
     }
 
+    /** False only for a part with editions whose selected edition the last inspection did not find. */
+    private boolean editionInstalled(Spec.Part p) {
+        if (p.requiredByEdition.isEmpty() || !installed.editions.containsKey(p)) return true;
+        return installed.editions.get(p).contains(Install.selectedEdition(this));
+    }
+
     private void refreshFiles(boolean idle) {
         files.removeAllViews();
         boolean needsFiles = !initializing && Launch.present(this, selected) && !ready(selected) && !Launch.running(this, selected);
@@ -1346,6 +1574,16 @@ public final class LauncherActivity extends Activity {
         java.util.Set<String> shown = new java.util.HashSet<>();
         if (!initializing) for (Spec.Distribution d : spec.distributions) for (Spec.Part p : d.parts) {
             if (!shown.add(Install.key(d, p))) continue;
+            if (!editionInstalled(p)) {
+                /* Collapsed: an edition that is not installed shows where an import goes, not the stale
+                   archive or folder of an earlier installation. */
+                if (spec.distributions.size() > 1 || d.parts.size() > 1)
+                    card.addView(ui.label(Texts.of(this, p.folderTitle)
+                        + (d.parts.size() > 1 ? " — " + Texts.of(this, p.title) : ""), 15, ui.text));
+                card.addView(ui.label(Install.defaultImportTarget(this, spec, p).getPath(), 12, ui.muted));
+                card.addView(ui.label(Texts.t(this, Texts.EDITION_FILES_MISSING), 12, ui.muted));
+                continue;
+            }
             File folder = Install.folder(this, spec, d, p);
             String mount = Install.mount(this, d, p);
             List<String> missing = mount.isEmpty() ? missing(d, p) : new ArrayList<>();
@@ -1530,6 +1768,18 @@ public final class LauncherActivity extends Activity {
         setBusy(Texts.t(this, Texts.SEARCHING));
         background(() -> {
             List<Install.Found> found = Install.discover(spec.distributions, choosing, dir);
+            if (found.isEmpty() && choosing.parts.size() == 1) {
+                Spec.Part original = choosing.parts.get(0);
+                for (String edition : original.requiredByEdition.keySet()) {
+                    if (Install.editionSubfolder(original, edition).isEmpty()) continue;
+                    Spec.Part standalone = Install.editionPart(original, edition, true);
+                    if (!Install.present(original, dir) && Install.present(standalone, dir)) {
+                        found.clear();
+                        found.add(new Install.Found(choosing, standalone, dir));
+                        break;
+                    }
+                }
+            }
             for (Install.Found f : found) hooks.verifyInstallation(this, f.distribution.id, f.part.id, f.folder);
             List<List<Install.Found>> result = new ArrayList<>();
             result.add(found);
@@ -1557,14 +1807,17 @@ public final class LauncherActivity extends Activity {
             }
             List<File> sources = new ArrayList<>(), targets = new ArrayList<>();
             List<List<Glob>> needed = new ArrayList<>();
+            List<Install.Found> copied = new ArrayList<>();
             StringBuilder body = new StringBuilder();
             for (Install.Found f : found) {
                 String problem = hooks.installationProblem(this, f.distribution.id, f.part.id, f.folder);
                 if (problem != null) { refresh(); error(problem); return; }
-                if (!f.part.fixed) { Install.choose(this, f.distribution, f.part, f.folder); continue; }
-                File target = Install.folder(this, spec, f.distribution, f.part);
+                if (!f.part.fixed && f.part.importSubfolder.isEmpty()) { Install.choose(this, f.distribution, f.part, f.folder); continue; }
+                File target = f.part.importSubfolder.isEmpty() ? Install.folder(this, spec, f.distribution, f.part)
+                    : Install.standaloneTarget(Install.standaloneParent(this, spec, f.distribution, f.distribution.parts.get(0), f.part), f.part);
                 if (sameFile(f.folder, target)) continue;
                 sources.add(f.folder);
+                copied.add(f);
                 targets.add(target);
                 needed.add(f.part.needed);
                 body.append(Texts.of(this, f.part.title)).append(": ").append(f.folder.getPath()).append(" → ").append(target.getPath()).append('\n');
@@ -1576,13 +1829,25 @@ public final class LauncherActivity extends Activity {
                 if (found.isEmpty() && selected == choosing) selected = f.distribution;
             }
             refresh();
-            if (sources.isEmpty()) { note(Texts.t(this, Texts.READY), false); return; }
+            if (sources.isEmpty()) {
+                java.util.Set<String> detected = new java.util.LinkedHashSet<>();
+                for (Install.Found f : found) for (String edition : f.part.requiredByEdition.keySet())
+                    if (Install.editionPresent(f.part, f.folder, edition)) detected.add("whiplash".equals(edition) ? "Mooncrash" : "Prey");
+                note(detected.isEmpty() ? Texts.t(this, Texts.READY) : Texts.fmt(this, Texts.EDITIONS_FOUND, String.join(" + ", detected)), false);
+                return;
+            }
             for (File t : targets) if (t.exists()) { body.append('\n').append(Texts.t(this, Texts.REPLACE)); break; }
             ui.show(ui.dialog().setTitle(Texts.t(this, Texts.IMPORT_TITLE)).setMessage(withNotificationNote(body.toString().trim()))
-                .setPositiveButton(Texts.t(this, Texts.COPY), (dlg, w) -> startJob(new Install.CopyJob(this, sources, targets, needed)))
-                .setNeutralButton(Texts.t(this, Texts.MOVE), (dlg, w) -> startJob(new Install.MoveJob(this, sources, targets)))
+                .setPositiveButton(Texts.t(this, Texts.COPY), (dlg, w) -> startFolderImport(new Install.CopyJob(this, sources, targets, needed), copied))
+                .setNeutralButton(Texts.t(this, Texts.MOVE), (dlg, w) -> startFolderImport(new Install.MoveJob(this, sources, targets), copied))
                 .setNegativeButton(Texts.t(this, Texts.CANCEL), null));
         }, e -> { setBusy(null); error(Texts.failure(this, Failure.of(e))); });
+    }
+
+    private void startFolderImport(Work.Job job, List<Install.Found> found) {
+        if (job instanceof Install.CopyJob) ((Install.CopyJob) job).installs = found;
+        if (job instanceof Install.MoveJob) ((Install.MoveJob) job).installs = found;
+        startJob(job);
     }
 
     /** Off the UI thread: the other distributions' installations in a folder picked for one (one
@@ -1743,6 +2008,10 @@ public final class LauncherActivity extends Activity {
     }
 
     private File defaultTarget(Install.ArchivePart part) {
+        if (!part.part.importSubfolder.isEmpty()) {
+            File root = Install.standaloneParent(this, spec, part.distribution, part.distribution.parts.get(0), part.part);
+            return Install.standaloneTarget(root, part.part);
+        }
         return Install.defaultImportTarget(this, spec, part.part);
     }
 
@@ -1763,8 +2032,15 @@ public final class LauncherActivity extends Activity {
         if (chosen == null || !chosen.isDirectory()) { error(Texts.t(this, Texts.E_NO_PATH)); dropPending(); return; }
         List<File> targets = new ArrayList<>();
         for (Install.ArchivePart part : pendingPlan)
-            targets.add(part.part.fixed ? defaultTarget(part) : Install.target(chosen, spec.storage.isEmpty() ? part.part.id : spec.storage));
-        unpack(Install.distinct(pendingPlan, targets));
+            targets.add(part.part.fixed ? defaultTarget(part) : !part.part.importSubfolder.isEmpty() ? Install.standaloneTarget(chosen, part.part) : Install.target(chosen, spec.storage.isEmpty() ? part.part.id : spec.storage));
+        List<File> actual = Install.distinct(pendingPlan, targets);
+        StringBuilder body = new StringBuilder();
+        for (File target : actual) body.append(target.getAbsolutePath()).append('\n');
+        if (actual.stream().anyMatch(File::exists)) body.append('\n').append(Texts.t(this, Texts.REPLACE));
+        ui.show(ui.dialog().setTitle(Texts.t(this, Texts.IMPORT_TITLE)).setMessage(body.toString())
+            .setPositiveButton(Texts.t(this, Texts.UNPACK), (dlg, w) -> unpack(actual))
+            .setNegativeButton(Texts.t(this, Texts.CANCEL), (dlg, w) -> dropPending())
+            .setOnCancelListener(dlg -> dropPending()));
     }
 
     private void unpack(List<File> targets) {
@@ -1817,12 +2093,12 @@ public final class LauncherActivity extends Activity {
             }
         } else source = file.getAbsolutePath();
         String mountedSource = source;
-        File index = Install.archiveIndex(this, part.distribution, part.part);
-        File sidecar = new File(State.privateFolder(this), "mount-" + part.distribution.id + "-" + part.part.id);
-        startJob(new MountJob(zip, part, index, sidecar, () -> State.update(this, State.CHOICES, values -> {
-            values.setProperty(Install.key(part.distribution, part.part), sidecar.getAbsolutePath());
-            values.setProperty(Install.key(part.distribution, part.part) + ".mount", mountedSource);
-        })));
+        File index = new File(State.privateFolder(this), "mount-"+part.distribution.id+"-"+part.part.id+"-"+java.util.UUID.randomUUID()+".zmi");
+        File sidecar = new File(State.privateFolder(this), "mount-" + part.distribution.id + "-" + part.part.id + "-" + java.util.UUID.randomUUID());
+        startJob(new MountJob(zip, part, index, sidecar, () -> {
+            try { Install.registerMount(this,part.distribution,part.part,sidecar,index,mountedSource); }
+            catch(IOException error){throw new IllegalStateException(error);}
+        }));
     }
 
     /** Unpacks a stored archive's few compressed files beside it and writes the game's index. */
@@ -1845,7 +2121,8 @@ public final class LauncherActivity extends Activity {
         @Override void work() throws IOException {
             try {
                 StoredArchive.Plan plan = StoredArchive.plan(zip, part.root, part.part.needed);
-                if (sidecar.exists()) Install.delete(sidecar);
+                if (sidecar.exists()) throw new IOException("Mount destination already exists: " + sidecar);
+                if (!sidecar.mkdirs()) throw new IOException("Cannot create " + sidecar);
                 byte[] buffer = new byte[1 << 20];
                 for (StoredArchive.Item item : plan.items) {
                     if (item.stored()) continue;
@@ -1940,7 +2217,7 @@ public final class LauncherActivity extends Activity {
     private final Runnable watcher = new Runnable() {
         @Override public void run() {
             Work.Job job = Work.current;
-            if (job == null) { work.setVisibility(View.GONE); return; }
+            if (job == null) { work.setVisibility(View.GONE); dismissProgressDialog(); return; }
             work.setVisibility(job.finished ? View.GONE : View.VISIBLE);
             if (!job.finished) {
                 workTitle.setText(job.title.toUpperCase(java.util.Locale.getDefault()));
@@ -1949,12 +2226,51 @@ public final class LauncherActivity extends Activity {
                 String line = job.progressText(LauncherActivity.this);
                 workText.setText(job.file.isEmpty() ? line : line + " · " + job.file);
                 Ui.enable(workStop, !job.cancelled);
+                updateProgressDialog(job, line);
                 handler.postDelayed(this, 250);
-            } else if (visible) {
-                finished(job);
+            } else {
+                dismissProgressDialog();
+                if (visible) finished(job);
             }
         }
     };
+
+    /** Texture conversion runs long and is often started from a dialog: its progress gets a popup of
+     *  its own, so the player sees it without scrolling to the inline panel. Hide leaves the panel. */
+    private android.app.AlertDialog progressDialog;
+    private ProgressBar progressDialogBar;
+    private TextView progressDialogText;
+    private Work.Job progressDialogJob, progressDialogHidden;
+
+    private void updateProgressDialog(Work.Job job, String line) {
+        if (job.section != Texts.TEXTURES || job == progressDialogHidden || isFinishing() || isDestroyed()) return;
+        if (progressDialog == null || progressDialogJob != job) {
+            dismissProgressDialog();
+            LinearLayout content = new LinearLayout(this);
+            content.setOrientation(LinearLayout.VERTICAL);
+            content.setPadding(ui.dp(24), ui.dp(12), ui.dp(24), 0);
+            progressDialogBar = ui.progress();
+            content.addView(progressDialogBar, new LinearLayout.LayoutParams(-1, ui.dp(8)));
+            progressDialogText = ui.label("", 13, ui.text);
+            content.addView(progressDialogText);
+            progressDialogJob = job;
+            progressDialog = ui.show(ui.dialog().setTitle(job.title).setView(content).setCancelable(false)
+                .setPositiveButton(Texts.t(this, Texts.HIDE), (d, w) -> { progressDialogHidden = job; progressDialog = null; })
+                .setNegativeButton(Texts.t(this, Texts.STOP), (d, w) -> { progressDialogHidden = job; progressDialog = null; askStop(); }));
+        }
+        progressDialogBar.setIndeterminate(job.total <= 0);
+        progressDialogBar.setProgress(job.permille());
+        progressDialogText.setText(job.file.isEmpty() ? line : line + "\n" + job.file);
+        android.widget.Button stop = progressDialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE);
+        if (stop != null) stop.setEnabled(!job.cancelled);
+    }
+
+    private void dismissProgressDialog() {
+        android.app.AlertDialog shown = progressDialog;
+        progressDialog = null;
+        progressDialogJob = null;
+        if (shown != null && shown.isShowing()) try { shown.dismiss(); } catch (RuntimeException ignored) { }
+    }
 
     private void finished(Work.Job job) {
         Work.current = null;
@@ -1971,9 +2287,6 @@ public final class LauncherActivity extends Activity {
         } else {
             if (job instanceof Install.UnpackJob) {
                 Install.UnpackJob unpack = (Install.UnpackJob) job;
-                for (int i = 0; i < unpack.plans.size(); ++i)
-                    for (Install.ArchivePart served : unpack.plans.get(i).served())
-                        if (!served.part.fixed) Install.choose(this, served.distribution, served.part, unpack.targets.get(i));
                 note(job.section, Texts.t(this, Texts.DONE), false);
                 askDeleteArchive(unpack.targets.get(0), from, fromFile);
             } else if (job instanceof Cleanup.Job) {
@@ -1985,6 +2298,7 @@ public final class LauncherActivity extends Activity {
                 note(job.section, Texts.t(this, Texts.DONE), false);
             }
         }
+        if(job.section==Texts.GAME_FILES && !ImportJournal.retainedPath().isEmpty())note(Texts.GAME_FILES,Texts.fmt(this,Texts.RECOVERY_KEPT,ImportJournal.retainedPath()),false);
         textureScan = null;
         if (job.section == Texts.GAME_FILES || job instanceof Cleanup.Job) rescanFiles();
         refresh(Texts.PERM_FILES, Texts.PLAY, Texts.GAME_FILES, Texts.RENDERER, Texts.TEXTURES, Texts.SPACE);
@@ -2057,13 +2371,27 @@ public final class LauncherActivity extends Activity {
         List<Renderers.Status> statuses = rendererStatuses(selected);
         String explicit = Renderers.explicitChoice(this, spec, selected, hooks);
         java.util.Map<String, String> probe = Probe.report(this);
+        if (probe != null && probe.containsValue("crash")) {
+            TextView retryProbe = ui.button(Texts.t(this, Texts.RETRY_CHECK), Ui.SECONDARY, () -> {
+                Probe.retry(this, spec);
+                checkRenderer();
+            });
+            card.addView(ui.buttons(retryProbe));
+            Ui.enable(retryProbe, idle());
+        }
         /* A saved choice that can no longer run here is switched to a working renderer, once, with a toast
            (Renderers.replacement; only on a final verdict of the driver check). */
-        if (explicit != null) {
-            Renderers.Status switched = Renderers.replacement(statuses, explicit, spec.defaultMode,
+        {
+            String previous = explicit != null ? explicit : spec.defaultMode;
+            String fallback = spec.defaultMode;
+            Spec.Mode failedMode = spec.mode(previous);
+            if (failedMode != null && probe != null && "crash".equals(probe.get(failedMode.driverKey() + ".status")))
+                for (Renderers.Status candidate : statuses)
+                    if ("vulkan".equals(candidate.mode.kind) && candidate.available && candidate.verified) { fallback = candidate.mode.id; break; }
+            Renderers.Status switched = Renderers.replacement(statuses, previous, fallback,
                 !Probe.running(this) && (!Probe.needed(spec) || probe != null));
             if (switched != null) {
-                Renderers.Status lost = Renderers.status(statuses, explicit);
+                Renderers.Status lost = Renderers.status(statuses, previous);
                 Renderers.choose(this, selected, hooks, switched.mode.id);
                 android.widget.Toast.makeText(this, Texts.fmt(this, Texts.R_SWITCHED, rendererTitle(lost.mode, probe),
                     lost.reason, rendererTitle(switched.mode, probe)), android.widget.Toast.LENGTH_LONG).show();
@@ -2161,7 +2489,9 @@ public final class LauncherActivity extends Activity {
             refresh(Texts.ABOUT);
         }, problem -> {
             setBusy(null);
-            note(Texts.RENDERER, Texts.fmt(this, panvk ? Texts.E_PANVK : Texts.E_TURNIP, String.valueOf(problem.getMessage())), true);
+            String text = VulkanDriver.damaged(problem) ? Texts.t(this, Texts.DRIVER_DAMAGED)
+                : Texts.fmt(this, panvk ? Texts.E_PANVK : Texts.E_TURNIP, String.valueOf(problem.getMessage()));
+            note(Texts.RENDERER, text, true);
         });
     }
 
@@ -2280,6 +2610,7 @@ public final class LauncherActivity extends Activity {
                 on -> State.put(this, State.CHOICES, key, on ? "1" : "0")));
         }
         for (Spec.Option o : list) {
+            if ("edition".equals(o.key)) continue;
             if (o.arm64Only && !android.os.Process.is64Bit()) continue;
             String key = "option." + o.key, value = Launch.option(this, o);
             if (spec.performanceHud && "fps_counter".equals(o.key)) {
@@ -2557,7 +2888,7 @@ public final class LauncherActivity extends Activity {
 
     private File textureRoot() {
         Spec.Part first = selected.parts.get(0);
-        return Install.folder(this, spec, selected, first);
+        return Install.editionRoot(this, first, Install.folder(this, spec, selected, first));
     }
 
     private String textureSourceKey() {

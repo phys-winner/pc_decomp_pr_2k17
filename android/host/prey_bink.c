@@ -1,3 +1,4 @@
+#include "prey_edition.h"
 /* Bink 2 (the game's own bink2w64.dll, lifted by tools/lift_bink.py) instead of the old stubs.
  *
  * The APK carries only the lifted code. At boot prey_bink_init() reads the player's
@@ -293,9 +294,9 @@ static void trace_async_wait(CPU *c) {
     /* Only the update at 0x180EFB38B tests the timeout result before touching
      * the planes. Seek, catch-up and destruction must drain the real job. */
     if (handle && handle == atomic_load(&neuromod_movie) &&
-        rd64(c->rsp) == UINT64_C(0x180EFB391)) c->rdx = 4000;
+        rd64(c->rsp) == (prey_is_whiplash ? UINT64_C(0x180F1E9A1) : UINT64_C(0x180EFB391))) c->rdx = 4000;
     if (atomic_load(&pending_count)) {
-        enum FirstFrameCall call = rd64(c->rsp) == UINT64_C(0x180EFB391) ? UPDATE_WAIT : WAIT;
+        enum FirstFrameCall call = rd64(c->rsp) == (prey_is_whiplash ? UINT64_C(0x180F1E9A1) : UINT64_C(0x180EFB391)) ? UPDATE_WAIT : WAIT;
         if (first_frame_call(handle, call)) c->rdx = 0;
         L_0001B000EBA0(c);
         first_frame_call(handle, RETURNED);
@@ -349,7 +350,7 @@ static void movie_should_skip(CPU *c) {
     /* Let Bink recover one late frame per update. A second skip would loop
      * back into an unlimited drain on the game thread (the original hitch). */
     if (c->rcx && c->rcx == atomic_load(&neuromod_movie) &&
-        rd64(c->rsp) == UINT64_C(0x180EFB413)) {
+        rd64(c->rsp) == (prey_is_whiplash ? UINT64_C(0x180F1EA23) : UINT64_C(0x180EFB413))) {
         c->rax = 0;
         c->rsp += 8;
         return;

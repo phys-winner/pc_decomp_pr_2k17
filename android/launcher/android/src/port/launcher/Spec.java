@@ -28,6 +28,8 @@ final class Spec {
         Object title, folderTitle;
         boolean fixed, mount;
         List<String> required = new ArrayList<>();
+        Map<String, List<String>> requiredByEdition = new LinkedHashMap<>();
+        String importSubfolder = "", importEdition = "";
         List<Glob> needed = new ArrayList<>();
         Map<String, Object> userFolders = new LinkedHashMap<>();
     }
@@ -142,6 +144,22 @@ final class Spec {
     final List<Category> categories = new ArrayList<>();
     final List<License> licenses = new ArrayList<>();
     final JSONObject theme, build;
+    JSONObject editionStyles;
+
+    JSONObject editionStyle(Context context) {
+        return editionStyles == null ? null : editionStyles.optJSONObject(Install.selectedEdition(context));
+    }
+
+    JSONObject editionTheme(Context context) {
+        JSONObject merged = new JSONObject();
+        JSONObject style = editionStyle(context);
+        JSONObject override = style == null ? null : style.optJSONObject("theme");
+        try {
+            for (Iterator<String> it = theme.keys(); it.hasNext();) { String key = it.next(); merged.put(key, theme.get(key)); }
+            if (override != null) for (Iterator<String> it = override.keys(); it.hasNext();) { String key = it.next(); merged.put(key, override.get(key)); }
+        } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
+        return merged;
+    }
 
     private static Spec loaded;
 
@@ -189,6 +207,7 @@ final class Spec {
             else licenses.add(new License(texts.getString(i), null));
         }
         theme = json.optJSONObject("theme") != null ? json.optJSONObject("theme") : new JSONObject();
+        editionStyles = json.optJSONObject("editionStyles");
         JSONObject hints = json.optJSONObject("hints");
         gameFilesHint = hints != null ? hints.opt("gameFiles") : null;
         optionsHint = hints != null ? hints.opt("options") : null;
@@ -262,6 +281,13 @@ final class Spec {
                 part.fixed = p.optBoolean("fixed", false);
                 part.mount = p.optBoolean("mount", false);
                 strings(p.optJSONArray("required"), part.required);
+                JSONObject editions = p.optJSONObject("requiredByEdition");
+                if (editions != null) for (Iterator<String> it = editions.keys(); it.hasNext();) {
+                    String edition = it.next();
+                    List<String> paths = new ArrayList<>();
+                    strings(editions.getJSONArray(edition), paths);
+                    part.requiredByEdition.put(edition, paths);
+                }
                 if (part.required.isEmpty()) throw new JSONException(dist.id + "/" + part.id + ": required is empty");
                 part.marker = p.optString("marker", part.required.get(0));
                 List<String> needed = new ArrayList<>();

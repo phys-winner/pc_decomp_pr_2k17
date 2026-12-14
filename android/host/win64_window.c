@@ -86,6 +86,9 @@ typedef struct guest_window {
     ANativeWindow *native;uint64_t generation,restore_focus_generation;unsigned char *extra;
 } guest_window;
 static const FrostpunkAndroidHost *platform;
+/* bootstrap's edition_host is a stack-local copy. Window queues and their pthread TLS
+ * destructors outlive prey_android_main, so retain the callback table by value. */
+static FrostpunkAndroidHost platform_storage;
 static window_class classes[CLASS_LIMIT];static unsigned class_count;
 static guest_window windows[WINDOW_LIMIT];static unsigned window_count;
 static message_queue queues[QUEUE_LIMIT];static guest_window *top_window;
@@ -104,6 +107,15 @@ static _Atomic unsigned window_traces;
 static unsigned api_users;static _Thread_local unsigned api_depth;
 static pthread_key_t queue_key;static pthread_once_t queue_once=PTHREAD_ONCE_INIT;
 static int host_focus,host_stopping,host_reconfiguring,primary_pointer=-1;static uint32_t mouse_buttons;
+/* Guest button edges are the union of physical mouse, relative overlay/gyro,
+ * and absolute touch gestures. A packet releases only its own source. */
+static uint32_t physical_mouse_buttons, overlay_mouse_buttons, gesture_mouse_buttons;
+static uint32_t source_buttons(int source, uint32_t buttons) {
+    if (source == 0) physical_mouse_buttons = buttons;
+    else if (source == 1) overlay_mouse_buttons = buttons;
+    else gesture_mouse_buttons = buttons;
+    return physical_mouse_buttons | overlay_mouse_buttons | gesture_mouse_buttons;
+}
 static int32_t mouse_x,mouse_y,mouse_dx,mouse_dy,mouse_dz;static int pointer_outside,pointer_valid;
 /* Stored in the queued MSG padding and stripped before guest delivery. */
 enum { CURSOR_PHYSICAL, CURSOR_TOUCH, CURSOR_SWIPE_LEFT, CURSOR_SWIPE_RIGHT };
@@ -125,6 +137,7 @@ static int prompt_contact;
 static int prompt_tap;
 static float prompt_x,prompt_y;
 extern void prey_android_submit_key(int keycode,int down) __attribute__((weak));
+extern int prey_android_key_pair(int keycode) __attribute__((weak));
 unsigned prey_any_key_prompts(void) { return atomic_load(&any_key_prompts); }
 void prey_any_key_prompt_state(unsigned prompt,int open) {
     if(open)atomic_fetch_or(&any_key_prompts,prompt);
@@ -256,7 +269,7 @@ static void cancel_input_locked(int discard_focus){
     memset(async_keys,0,sizeof(async_keys));memset(async_pressed,0,sizeof(async_pressed));
     uint32_t time=milliseconds();
     for(unsigned i=0;i<3;++i){unsigned mask=(unsigned[]){1u,2u,16u}[i];if(mouse_buttons&mask)push_edge_locked(1,12u+i,0,time);}
-    release_scans_locked(time);mouse_buttons=0;primary_pointer=-1;delivered_touch=completed_touch=0;pointer_outside=1;
+    release_scans_locked(time);physical_mouse_buttons=overlay_mouse_buttons=gesture_mouse_buttons=0;mouse_buttons=0;primary_pointer=-1;delivered_touch=completed_touch=0;pointer_outside=1;
     for(unsigned n=0;n<QUEUE_LIMIT;++n){message_queue *q=&queues[n];if(!q->active)continue;
         memset(q->keys,0,sizeof(q->keys));unsigned kept=0;
         for(unsigned i=0;i<q->count;++i){guest_msg *m=&q->messages[i];
@@ -381,7 +394,9 @@ void win64_window_configure(const FrostpunkAndroidHost *host) {
     pthread_mutex_lock(&pump_lifecycle);
     stop_pump_locked();pthread_mutex_lock(&pump_mutex);pthread_mutex_lock(&mutex);
     touch_reset_locked();
-    platform=host;pump_input_valid=0;host_stopping=host_focus=0;primary_pointer=-1;mouse_buttons=0;pointer_outside=0;delivered_touch=completed_touch=0;memset(async_keys,0,sizeof(async_keys));memset(async_pressed,0,sizeof(async_pressed));release_scans_locked(milliseconds());
+    memset(&platform_storage,0,sizeof platform_storage);
+    if(host)memcpy(&platform_storage,host,host->struct_size<sizeof platform_storage?host->struct_size:sizeof platform_storage);
+    platform=host?&platform_storage:NULL;pump_input_valid=0;host_stopping=host_focus=0;primary_pointer=-1;physical_mouse_buttons=overlay_mouse_buttons=gesture_mouse_buttons=0;mouse_buttons=0;pointer_outside=0;delivered_touch=completed_touch=0;memset(async_keys,0,sizeof(async_keys));memset(async_pressed,0,sizeof(async_pressed));release_scans_locked(milliseconds());
     host_reconfiguring=0;pthread_cond_broadcast(&changed);pthread_mutex_unlock(&mutex);pthread_mutex_unlock(&pump_mutex);pthread_mutex_unlock(&pump_lifecycle);pthread_mutex_unlock(&configuration_mutex);
 }
 ANativeWindow *win64_window_acquire(uint64_t hwnd,uint64_t *generation) {
@@ -468,7 +483,10 @@ static void touch_message_trace(unsigned msg,int32_t x,int32_t y,uint32_t time){
 static void touch_button_locked(guest_window *w,unsigned mask,int down,int32_t x,int32_t y,uint32_t time){
     static const unsigned masks[]={1,2,16},downs[]={WM_LBUTTONDOWN,WM_RBUTTONDOWN,WM_MBUTTONDOWN},ups[]={WM_LBUTTONUP,WM_RBUTTONUP,WM_MBUTTONUP},keys[]={1,2,4};
     for(unsigned i=0;i<3;++i)if(masks[i]==mask){
-        if(down)mouse_buttons|=mask;else mouse_buttons&=~mask;
+        uint32_t before=mouse_buttons;
+        mouse_buttons=source_buttons(2,down?gesture_mouse_buttons|mask:gesture_mouse_buttons&~mask);
+        if (!((before^mouse_buttons)&mask)) continue;
+        down=!!(mouse_buttons&mask);
         async_keys[keys[i]]=down?0x80:0;if(down)async_pressed[keys[i]]=1;
         push_edge_locked(1,12u+i,down?0x80u:0u,time);
         touch_message_trace(down?downs[i]:ups[i],x,y,time);
@@ -642,10 +660,18 @@ static void accept_event(const FrostpunkAndroidEvent *event) {
         (event->type==FP_ANDROID_MOTION && (event->action==AMOTION_EVENT_ACTION_DOWN || event->scroll_y)))
         prey_port_weapon_cycle(0);
     int input_restore=w && host_focus && event->window_generation==w->generation &&
-        (event->type==FP_ANDROID_KEY || event->type==FP_ANDROID_TEXT || event->type==FP_ANDROID_MOTION);
+        (event->type==FP_ANDROID_KEY || event->type==FP_ANDROID_TEXT || event->type==FP_ANDROID_MOTION ||
+         event->type==FP_ANDROID_PAD_RESTORE);
     /* SDL minimizes fullscreen HWNDs on focus loss; Android foregrounding must restore that virtual HWND. */
     if(w && w->native && w->visible && w->iconic &&
        ((event->type==FP_ANDROID_FOCUS && event->focused) || input_restore)) {
+        /* One line per restore. Later samples see iconic cleared and do not log.
+         * FOCUS still restores below without this line; size is the posted lParam. */
+        if(input_restore){
+            const char *reason=event->type==FP_ANDROID_PAD_RESTORE?"pad":event->type==FP_ANDROID_MOTION?"touch":"key";
+            fprintf(stderr,"PREY_FOCUS_RESTORE reason=%s iconic=%d focused=%d gen=%llu size=%dx%d\n",
+                reason,w->iconic,w->focused,(unsigned long long)w->generation,(int)w->width,(int)w->height);
+        }
         w->iconic=0;w->style&=~0x20000000u;
         event_locked(w,WM_SIZE,0,point_parameter(w->width,w->height),time);
         if(input_restore && !w->focused){w->focused=1;event_locked(w,WM_ACTIVATE,1,0,time);event_locked(w,WM_SETFOCUS,0,0,time);}
@@ -708,7 +734,9 @@ static void accept_event(const FrostpunkAndroidEvent *event) {
             event_locked(w,WM_MOUSEWHEEL,mouse_buttons|((uint32_t)(uint16_t)delta<<16),point_parameter(mouse_x,mouse_y),time);
         }
         /* Buttons 1 left, 2 right, 4 middle (MK_MBUTTON is 16 in mouse_buttons). */
-        unsigned before=mouse_buttons,wanted=(event->buttons&3u)|((event->buttons&4u)?16u:0u);
+        unsigned before=mouse_buttons;
+        unsigned wanted=source_buttons(event->source == AINPUT_SOURCE_TOUCHSCREEN ? 1 : 0,
+            (event->buttons&3u)|((event->buttons&4u)?16u:0u));
         if ((wanted & ~before) && !event->scroll_y) prey_port_weapon_cycle(0);
         if(touch_trace && (dx || dy || (before&19u)!=wanted))
             fprintf(stderr,"PREY_TOUCH relative=%d,%d buttons=%u time=%u\n",dx,dy,wanted,time);
@@ -752,7 +780,8 @@ static void accept_event(const FrostpunkAndroidEvent *event) {
             int physical_width=event->width>0?event->width:w->surface_width,physical_height=event->height>0?event->height:w->surface_height;
             float sx=physical_width>0?(float)w->width/physical_width:1,sy=physical_height>0?(float)w->height/physical_height:1;
             int32_t x=coordinate(event->x,sx),y=coordinate(event->y,sy);uint32_t before=mouse_buttons,after=before;
-            if(mouse){after=(event->buttons&AMOTION_EVENT_BUTTON_PRIMARY?1:0)|(event->buttons&AMOTION_EVENT_BUTTON_SECONDARY?2:0)|(event->buttons&AMOTION_EVENT_BUTTON_TERTIARY?16:0);}
+            if(mouse){after=source_buttons(0,action==AMOTION_EVENT_ACTION_CANCEL?0:
+                (event->buttons&AMOTION_EVENT_BUTTON_PRIMARY?1:0)|(event->buttons&AMOTION_EVENT_BUTTON_SECONDARY?2:0)|(event->buttons&AMOTION_EVENT_BUTTON_TERTIARY?16:0));}
             else if(action==AMOTION_EVENT_ACTION_DOWN)after|=1;
             else if(action==AMOTION_EVENT_ACTION_UP || action==AMOTION_EVENT_ACTION_POINTER_UP || action==AMOTION_EVENT_ACTION_CANCEL){after&=~1u;primary_pointer=-1;}
             /* Absolute touch drives WM_MOUSEMOVE and clicks, not the DirectInput
@@ -785,13 +814,19 @@ static void accept_event(const FrostpunkAndroidEvent *event) {
     }
     pthread_cond_broadcast(&changed);pthread_mutex_unlock(&mutex);
     if(tutorial_back && prey_android_submit_key){
+        if(prey_android_key_pair)prey_android_key_pair(AKEYCODE_ESCAPE);
+        else {
         prey_android_submit_key(AKEYCODE_ESCAPE,1);
         prey_android_submit_key(AKEYCODE_ESCAPE,0);
+        }
         fprintf(stderr,"PREY_TOUCH_TUTORIAL outside_escape\n");
     }
     if(prompt_enter){
+        if(prey_android_key_pair)prey_android_key_pair(AKEYCODE_ENTER);
+        else {
         prey_android_submit_key(AKEYCODE_ENTER,1);
         prey_android_submit_key(AKEYCODE_ENTER,0);
+        }
         fprintf(stderr,"PREY_TOUCH_%s_ENTER\n",prompt_enter & PREY_PROMPT_POST_LOAD ? "POST_LOAD" : "ATTRACT");
     }
     if(replacement)host->release_window(replacement);if(release)host->release_window(release);

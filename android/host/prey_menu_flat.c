@@ -1,10 +1,11 @@
+#include "prey_edition.h"
 /* Retail Scaleform movies with the port's touch adaptations (tools/gfx_mods.py).
  *
  * GFx opens movies through the game's file opener 0x1819209E0, which returns a GFx File
  * (vtable 0x181DB64D8) whose every method forwards to ICryPak (file+16) with the CryPak handle
  * (file+24): +296 FReadRaw, +360 FGetSize, +416 FSeek, +424 FTell, +432 FClose, +448 FError.
  * For a movie with edits, the opener reads the retail bytes once, checks length and FNV-1a hash,
- * applies the edits (whole replaced script tags plus the header length) and closes the CryPak
+ * restores a bounds-checked difference stream and closes the CryPak
  * handle; file+16 then points at a small guest object whose vtable holds host sentinels
  * (prey_gfx_dispatch), file+24 at the host buffer. Nothing is written to the paks, and a movie
  * that differs from the expected retail bytes stays untouched (PREY_GFX_MOD unrecognized).
@@ -23,17 +24,15 @@
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 
-extern void L_0001819209E0(CPU *);
-extern void L_000180E8EE30(CPU *);
-extern void L_000180E8F040(CPU *);
 
-typedef struct { uint32_t offset, length; const uint8_t *data; uint32_t size; } GfxEdit;
-typedef struct { const char *name; uint32_t len; uint64_t hash; uint32_t new_len; const GfxEdit *edits; uint32_t count; } GfxMod;
+#include "prey_gfx_delta.h"
 #include "prey_gfx_mods.inc"
+#include "prey_whiplash_gfx_mods.inc"
+static GfxPack gfx_pack={gfx_delta_encoded,sizeof(gfx_delta_encoded)-1,gfx_delta_dictionary_size,gfx_delta_dictionary_compressed_size,NULL,PTHREAD_MUTEX_INITIALIZER};
 
 #define GFX_SENTINEL UINT64_C(0xE5EF0000)
 #define GFX_SLOTS 64u
-#define FILE_VTABLE UINT64_C(0x181DB64D8)
+#define FILE_VTABLE (prey_edition()->addresses.movie_file_vtable)
 
 typedef struct { uint32_t magic; uint32_t pos, size; uint8_t *data; const char *name; } MemoryMovie;
 #define MOVIE_MAGIC 0x5846474Du /* 'MGFX' */
@@ -100,40 +99,27 @@ static void close_original(CPU *cpu, uint64_t file) {
     c.rsp=((cpu->rsp-64)&~UINT64_C(15))-8;
     wr64(c.rsp,0);
     c.rcx=pak; c.rdx=handle;
-    dispatch(&c,rd64(rd64(pak)+432));
+    dispatch(&c,rd64(rd64(pak)+432-prey_edition()->offsets.cry_pak_slot_bias));
 }
 
 static void apply_mod(CPU *cpu, const GfxMod *mod, uint64_t file, uint32_t len) {
     if (len!=mod->len) { fprintf(stderr,"PREY_GFX_MOD unrecognized %s len=%u\n",mod->name,len); return; }
     uint8_t *retail=read_whole(cpu,file,len);
     if (!retail) { file_call(cpu,file,0x70,0,0); fprintf(stderr,"PREY_GFX_MOD read_failed %s\n",mod->name); return; }
-    uint64_t hash=UINT64_C(14695981039346656037);
-    for (uint32_t i=0;i<len;++i) hash=(hash^retail[i])*UINT64_C(1099511628211);
-    if (hash!=mod->hash) {
-        free(retail);
-        file_call(cpu,file,0x70,0,0);
-        fprintf(stderr,"PREY_GFX_MOD unrecognized %s hash=%016" PRIx64 "\n",mod->name,hash);
+    MemoryMovie *m=calloc(1,sizeof *m);
+    uint8_t *out=gfx_restore(mod,&gfx_pack,retail,len);
+    free(retail);
+    uint64_t pak=pak_object();
+    if (!m || !out || !pak) {
+        free(m); free(out); file_call(cpu,file,0x70,0,0);
+        fprintf(stderr,"PREY_GFX_MOD fallback %s invalid_delta_or_original\n",mod->name);
         return;
     }
-    MemoryMovie *m=calloc(1,sizeof *m);
-    uint8_t *out=malloc(mod->new_len);
-    uint64_t pak=pak_object();
-    if (!m || !out || !pak) { free(m); free(out); free(retail); file_call(cpu,file,0x70,0,0); return; }
-    uint32_t from=0,to=0;
-    for (uint32_t i=0;i<mod->count;++i) {
-        const GfxEdit *e=&mod->edits[i];
-        memcpy(out+to,retail+from,e->offset-from); to+=e->offset-from;
-        memcpy(out+to,e->data,e->size); to+=e->size;
-        from=e->offset+e->length;
-    }
-    memcpy(out+to,retail+from,len-from); to+=len-from;
-    free(retail);
-    if (to!=mod->new_len) { free(m); free(out); file_call(cpu,file,0x70,0,0); fprintf(stderr,"STOP gfx mod size %s\n",mod->name); return; }
-    m->magic=MOVIE_MAGIC; m->size=to; m->data=out; m->name=mod->name;
+    m->magic=MOVIE_MAGIC; m->size=mod->new_len; m->data=out; m->name=mod->name;
     close_original(cpu,file);
     wr64(file+16,pak);
     wr64(file+24,(uint64_t)(uintptr_t)m);
-    fprintf(stderr,"PREY_GFX_MOD applied %s %u -> %u edits=%u\n",mod->name,len,to,mod->count);
+    fprintf(stderr,"PREY_GFX_MOD applied %s %u -> %u delta=%u\n",mod->name,len,mod->new_len,mod->delta->size);
 }
 
 static MemoryMovie *movie_of(uint64_t handle) {
@@ -144,7 +130,7 @@ static MemoryMovie *movie_of(uint64_t handle) {
 int prey_gfx_dispatch(CPU *c, uint64_t target) {
     if (target<GFX_SENTINEL || target>=GFX_SENTINEL+GFX_SLOTS*8 || (target&7)) return 0;
     unsigned offset=(unsigned)(target-GFX_SENTINEL);
-    switch (offset) {
+    switch (offset+prey_edition()->offsets.cry_pak_slot_bias) {
     case 296: { /* FReadRaw(this, data, elem, count, handle) */
         MemoryMovie *m=movie_of(win64_argument(c,4));
         uint64_t elem=c->r8, count=c->r9, want=elem*count;
@@ -190,7 +176,7 @@ void prey_flat_open(CPU *cpu) {
     const char *name=strrchr(path_copy,'/'); name=name?name+1:path_copy;
     int is_movie=!strncasecmp(path_copy,"Libs/UI/",8) && strrchr(name,'.') && !strcasecmp(strrchr(name,'.'),".gfx");
     if (is_movie) { prey_pt_event("movie_open",name); prey_pt_world_label(name); }
-    L_0001819209E0(cpu);
+    (prey_edition()->originals.movie_open)(cpu);
     uint64_t file=cpu->rax;
     if (!file || strncasecmp(path_copy,"Libs/UI/",8) || rd64(file)!=FILE_VTABLE || !rd64(file+24)) return;
     CPU saved=*cpu;
@@ -207,8 +193,10 @@ void prey_flat_open(CPU *cpu) {
         pthread_mutex_unlock(&movie_lock);
         if (fresh && len && len<64u*1024*1024) dump_movie(cpu,name,file,len);
     }
-    for (unsigned i=0;i<sizeof gfx_mods/sizeof *gfx_mods;++i)
-        if (!strcasecmp(name,gfx_mods[i].name)) { apply_mod(cpu,&gfx_mods[i],file,len); break; }
+    const GfxMod *mods=prey_edition_is_base() ? gfx_mods : whiplash_gfx_mods;
+    size_t count=prey_edition_is_base() ? sizeof gfx_mods/sizeof *gfx_mods : sizeof whiplash_gfx_mods/sizeof *whiplash_gfx_mods;
+    for (size_t i=0;i<count;++i)
+        if (!strcasecmp(name,mods[i].name)) { apply_mod(cpu,&mods[i],file,len); break; }
     if (is_movie) prey_pt_event("movie_ready",name);
     *cpu=saved;
     cpu->rax=file;
@@ -216,5 +204,5 @@ void prey_flat_open(CPU *cpu) {
 
 /* Kept as pass-through hooks (bootstrap.c names them): the earlier same-length byte patches
  * matched the pre-patch.pak movies only. */
-void prey_flat_read(CPU *cpu) { L_000180E8F040(cpu); }
-void prey_flat_destroy(CPU *cpu) { L_000180E8EE30(cpu); }
+void prey_flat_read(CPU *cpu) { (prey_edition()->originals.movie_read)(cpu); }
+void prey_flat_destroy(CPU *cpu) { (prey_edition()->originals.movie_destroy)(cpu); }

@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 #include "pipeline.h"
+#include "ui_scope.h"
 
 namespace rdvk {
 
@@ -44,6 +45,7 @@ struct SavedState {
     bool viewport_set = false;
     d3d::RECT scissor{};
     bool scissor_set = false;
+    PreyUiScope viewport_scope{}, scissor_scope{};
     StageBindings stage[STAGES];
     View* uav[MAX_UAV] = {};
     View* uav_gfx[MAX_UAV] = {};
@@ -109,6 +111,18 @@ public:
     bool fp_skip_draw();
     void fp_clamp_dispatch(uint32_t& x, uint32_t& y);
     void present(SwapChainObject* swapchain, uint32_t interval);
+    void ui_read(Resource* resource);
+    void ui_write(Resource* resource);
+    void ui_drain_depth(SwapChainObject* chain);
+    void ui_clear_depth_alias(View* view, uint32_t flags, float depth, uint8_t stencil);
+    void ui_fallback(SwapChainObject* chain, const char* reason);
+    void ui_frame_end(SwapChainObject* chain);
+    void ui_poll(SwapChainObject* chain);
+    void ui_trace(const char* operation, Resource* resource, bool write = false);
+    bool ui_copy(Resource* dst, uint32_t dst_sub, uint32_t x, uint32_t y, uint32_t z,
+                 Resource* src, uint32_t src_sub, const d3d::BOX* box);
+    bool ui_resolve_scene(SwapChainObject* chain);
+
     /* Raw barriers for the presenter; reset of the per-command-buffer caches after a submission. */
     void barrier(const VkImageMemoryBarrier& b, VkPipelineStageFlags src, VkPipelineStageFlags dst);
     void flush_barriers();
@@ -181,6 +195,39 @@ public:
 
 private:
     friend struct PipelineCache;
+    struct UiOperation {
+        Context& c;
+        View* rt[MAX_RT]; View* ds;
+        d3d::VIEWPORT viewport; d3d::RECT scissor;
+        bool engaged = false, mapped = false, depth_write = false, draw = false, emitted = false;
+        explicit UiOperation(Context& context, const char* operation, View** explicit_view = nullptr, const uint32_t* depth_clear = nullptr);
+        ~UiOperation();
+    };
+    template<typename Command>
+    __attribute__((always_inline)) void with_ui(const char* operation, View** view, Command&& command, const uint32_t* depth_clear = nullptr) {
+        /* Disabled draws execute the original body after one branch, without
+         * constructing/restoring a UI transaction on the command hot path. */
+        if (ui_enabled.load(std::memory_order_relaxed)) {
+            UiOperation ui(*this,operation,view,depth_clear);
+            command();
+        } else command();
+    }
+    template<typename Command>
+    __attribute__((always_inline)) void with_ui_draw(const char* operation, Command&& command) {
+        /* Specialize the outlined command for a real callback or an empty one.
+         * The disabled specialization retains the original draw instructions. */
+        if (ui_enabled.load(std::memory_order_relaxed)) {
+            UiOperation ui(*this,operation);
+            command([&] { ui.emitted = true; });
+        } else command([] {});
+    }
+    bool ui_prepare(SwapChainObject* chain, View* color, View* depth, bool full_clear = false);
+    View* ui_depth_view(SwapChainObject* chain, View* depth);
+    bool ui_depth_writes(const View* view) const;
+    bool ui_blit(Texture* dst, Texture* src, VkImageAspectFlags aspect);
+    View* ui_pass_rt_[MAX_RT] = {};
+    View* ui_pass_ds_ = nullptr;
+
     void hunt_sync();
     void hunt_dump();
     void hunt_state();
@@ -213,7 +260,7 @@ private:
     void bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* layout, const Shader* const* shaders, uint32_t count);
     void transition(Texture* t, const VkImageSubresourceRange& range, VkImageLayout layout, bool rebind = false);
     void transition_view(View* v, VkImageLayout layout);
-    void sweep_attachments();
+    void sweep_attachments(Texture* present_source = nullptr);
     VkImageLayout srv_layout(const View* v) const;
     void use(Resource* r) { r->last_use = gpu.serial(); }
     Shader* shader_for_views(Stage stage);
@@ -259,6 +306,7 @@ private:
     d3d::VIEWPORT viewport_{};
     d3d::RECT scissor_{};
     bool viewport_set_ = false, scissor_set_ = false;
+    PreyUiScope viewport_scope_{}, scissor_scope_{};
     StageBindings stage_[STAGES];
     View* uav_[MAX_UAV] = {};
     View* uav_gfx_[MAX_UAV] = {};

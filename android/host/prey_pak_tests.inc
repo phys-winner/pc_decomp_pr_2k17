@@ -1,8 +1,5 @@
 #include <zlib.h>
 
-void L_000181B67E80(CPU *);
-void L_000180E68F10(CPU *);
-void L_000180E6A570(CPU *);
 
 static int test_pak_twofish(void) {
     static const uint8_t kat[16] = {0x9f,0x58,0x9f,0x5c,0xf6,0x12,0x2c,0x32,
@@ -15,7 +12,7 @@ static int test_pak_twofish(void) {
         if (i < 4) {
             cpu.rcx = (uintptr_t)key; cpu.rdx = 16 + (i % 3) * 8;
             cpu.r9 = (uintptr_t)schedule; cpu.rsp = sp;
-            L_000181B67E80(&cpu);
+            (prey_edition()->originals.twofish_schedule)(&cpu);
             if (cpu.rax) { ++failed; break; }
         } else for (unsigned j = 0; j < sizeof schedule; ++j) schedule[j] = test_next();
         for (unsigned j = 0; j < sizeof io; ++j) initial[j] = i ? test_next() : 0;
@@ -26,7 +23,7 @@ static int test_pak_twofish(void) {
         cpu.rsp = sp; cpu.r8 = (uintptr_t)schedule;
         CPU a = cpu, b = cpu;
         memcpy(io, initial, sizeof io);
-        L_000181B68450(&a);
+        (prey_edition()->originals.twofish_block)(&a);
         memcpy(expected, io, sizeof io);
         memcpy(io, initial, sizeof io);
         native_181B68450(&b);
@@ -52,9 +49,9 @@ static void pak_test_compare(CPU *c) {
     void *o = (void *)(uintptr_t)rd64(c->rcx + 16);
     size_t n = rd32(c->rcx + 24);
     CPU b = *c;
-    if (n > sizeof osave) { ++pak_test_active->failed; __real_L_000180E68A40(c); return; }
+    if (n > sizeof osave) { ++pak_test_active->failed; (prey_edition()->originals.inflate_fast)(c); return; }
     memcpy(zsave,z,sizeof zsave); memcpy(ssave,s,sizeof ssave); memcpy(osave,o,n);
-    __real_L_000180E68A40(c);
+    (prey_edition()->originals.inflate_fast)(c);
     memcpy(zref,z,sizeof zref); memcpy(sref,s,sizeof sref); memcpy(oref,o,n);
     memcpy(z,zsave,sizeof zsave); memcpy(s,ssave,sizeof ssave); memcpy(o,osave,n);
     native_180E68A40(&b);
@@ -89,7 +86,7 @@ static int test_pak_stream(unsigned kind, PakTest *test) {
     }
     CPU cpu = {0};
     wr64(z + 40, s); wr32(s + 28, 15); wr64(s + 48, (uintptr_t)window);
-    cpu.rcx = z; cpu.rsp = sp; L_000180E6A570(&cpu);
+    cpu.rcx = z; cpu.rsp = sp; (prey_edition()->originals.inflate_reset)(&cpu);
     unsigned sent = 0, produced = 0, calls = test->calls;
     pak_test_active = test;
     int ok = 0;
@@ -103,7 +100,7 @@ static int test_pak_stream(unsigned kind, PakTest *test) {
         memset(chunk, 0xa5, sizeof chunk);
         wr64(z + 16, (uintptr_t)chunk); wr32(z + 24, room);
         cpu.rsp = sp; cpu.rcx = z; cpu.rdx = 0;
-        L_000180E68F10(&cpu);
+        (prey_edition()->originals.inflate)(&cpu);
         unsigned n = room - rd32(z + 24);
         if (n > N - produced || memcmp(chunk, plain + produced, n)) break;
         produced += n;

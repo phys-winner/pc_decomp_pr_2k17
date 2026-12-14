@@ -50,7 +50,7 @@ final class TouchControls extends View implements SensorEventListener {
     }
 
     /** Control behaviours beyond TouchInput's held action bits. */
-    private static final int MORE = -1, WEAPON = -2, SETTINGS = -3, EDITOR = -4, PREVIOUS = -5, NEXT = -6;
+    private static final int MORE = -1, WEAPON = -2, SETTINGS = -3, EDITOR = -4, PREVIOUS = -5, NEXT = -6, SCREENSHOT = -7;
     private static final int PIE_ACTIONS = 0, PIE_SLOTS = 1;
     private static final int ACCENT = 0xFFFFAE42;
     private static final long SPRINT_TAP_MS = 300, HINT_MS = 5500, ACTION_PULSE_MS = 100;
@@ -81,6 +81,7 @@ final class TouchControls extends View implements SensorEventListener {
     /** Prey's PC default keys as Android key codes (win64_window.c turns them into Win32 keys). Fire is the
      *  left and Psi the right mouse button; the stick gives W/A/S/D. */
     private static final int[] MOVE_KEYS = {KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_D};
+    private static final int[] HOLD_BINDING_INDICES = {2, 15}; // use, specialUse
     private static final int[] ACTION_BITS = new int[16 + TouchInput.SLOTS], ACTION_KEYS = new int[ACTION_BITS.length],
         DEFAULT_KEYS = new int[ACTION_BITS.length];
     /** Prey's action names (actionmaps.xml) of the first touch actions, in ACTION_BITS order; the
@@ -100,7 +101,9 @@ final class TouchControls extends View implements SensorEventListener {
             WEAPON_KEYS[i] = GameActivity.nativeWeaponBinding(WEAPON_BINDINGS[i], WEAPON_DEFAULTS[i]);
         for (int i = 0; i < ACTION_NAMES.length; ++i) {
             if (ACTION_NAMES[i] == null) continue;
-            try { ACTION_KEYS[i] = GameActivity.nativeActionKey(ACTION_NAMES[i], DEFAULT_KEYS[i]); }
+            try { ACTION_KEYS[i] = (i == 2 || i == 15) ?
+                GameActivity.nativeWeaponBinding(ACTION_NAMES[i], DEFAULT_KEYS[i]) :
+                GameActivity.nativeActionKey(ACTION_NAMES[i], DEFAULT_KEYS[i]); }
             catch (UnsatisfiedLinkError | RuntimeException error) { ACTION_KEYS[i] = DEFAULT_KEYS[i]; }
         }
     }
@@ -122,6 +125,7 @@ final class TouchControls extends View implements SensorEventListener {
     }
 
     private final Host host;
+    private final QteTouch qte = new QteTouch(this);
     private final boolean output;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Rect safe = new Rect();
@@ -212,15 +216,21 @@ final class TouchControls extends View implements SensorEventListener {
         if (parts.length > n + 4 && parts[parts.length-1].startsWith("id=")) {
             try { serial = Integer.parseInt(parts[parts.length-1].substring(3)); } catch (RuntimeException ignored) { }
         }
-        boolean active = valid && (parts[1].equals("endgame") || play || (serial == 0 && (parts.length > n + 3 && parts[n + 3].equals("1"))));
+        String[] labels = new String[valid ? n : 0];
+        if (valid) for (int i = 0; i < n; ++i) {
+            labels[i] = decodeChoice(parts[i + 3]);
+            if (labels[i].trim().isEmpty() || labels[i].trim().startsWith("@")) valid = false;
+        }
+        // A visible retail layout already owns its tappable buttons, even in play mode.
+        boolean active = valid && (parts[1].equals("endgame") ||
+                (parts[1].equals("dialog") && parts.length > n + 3 && parts[n + 3].equals("1")));
         if (active != choosing || (active && !state.equals(choiceToken))) {
             releaseInput(); choosing = active; selectedChoice = 0; choicePointer = -1;
             updateGyro(); invalidate();
         }
         choiceToken = state; choiceSerial = serial;
         if (active) {
-            choiceKind = parts[1]; choiceLabels = new String[n];
-            for (int i = 0; i < n; ++i) choiceLabels[i] = decodeChoice(parts[i + 3]);
+            choiceKind = parts[1]; choiceLabels = labels;
             invalidate();
         }
         return active;
@@ -463,7 +473,8 @@ final class TouchControls extends View implements SensorEventListener {
             if (Math.abs(moveX) >= Math.abs(moveY) * .45f) next |= moveX < 0 ? 2 : 8;
             if (Math.abs(moveY) >= Math.abs(moveX) * .45f) next |= moveY > 0 ? 1 : 4;
         }
-        for (int i = 0; i < ACTION_BITS.length; ++i) if ((held & ACTION_BITS[i]) != 0) next |= 1L << (4 + i);
+        for (int i = 0; i < ACTION_BITS.length; ++i)
+            if ((held & ACTION_BITS[i]) != 0 && !qte.ownsKey(actionKey(i))) next |= 1L << (4 + i);
         long changed = next ^ keysDown;
         keysDown = next;
         for (int i = 0; i < 4 + ACTION_KEYS.length; ++i) if ((changed & (1L << i)) != 0) {
@@ -478,6 +489,14 @@ final class TouchControls extends View implements SensorEventListener {
             ((held & TouchInput.WHEEL) != 0 ? 4 : 0);
         if (hacking) for (int i = 0; i < 4; ++i)
             if ((held & HACK_ACTIONS[i]) != 0 && hackKeys[i] < 0 && hackKeys[i] >= -4) mouse |= -hackKeys[i];
+        if (!hacking) for (int i : HOLD_BINDING_INDICES) {
+            int key = ACTION_KEYS[i];
+            if ((held & ACTION_BITS[i]) != 0 && key >= -4 && key < 0) {
+                mouse |= -key;
+                if (key == -4) mouse |= 8; // literal mouse3, not the weapon-wheel opener
+            }
+        }
+        mouse &= ~qte.mouseMask();
         if (dx != 0 || dy != 0 || mouse != buttons) GameActivity.submitInput(0, false, dx, dy, mouse);
         buttons = mouse;
     }
@@ -593,6 +612,11 @@ final class TouchControls extends View implements SensorEventListener {
     }
 
     void setGameState(int mask, boolean nativeOpen, int context) {
+        boolean qteWasActive = qte.active();
+        if (output) qte.update(focused && playing && !editing && !choosing && !hacking &&
+            !GameActivity.nativeTouchModal() && GameActivity.nativeUiMode() == 1,
+            host.russian(), host.settings().getBoolean("phoneVibration", true));
+        if (!qteWasActive && qte.active()) input.cancel();
         if (hacking || choosing) nativeOpen = false;
         if (zeroG != ((context & 8) != 0)) { zeroG = (context & 8) != 0; refreshTargets(); }
         repairPrompt = (context & 32) != 0;
@@ -758,8 +782,10 @@ final class TouchControls extends View implements SensorEventListener {
         int direction = action == WeaponGesture.NEXT ? 1 : action == WeaponGesture.PREVIOUS ? -1 : 0;
         GameActivity.nativePulseBinding(WEAPON_KEYS[action], buttons, direction);
     }
+    static native void nativeContact(boolean active);
     void release() { releaseInput(); }
     private void releaseInput() {
+        qte.cancel();
         choicePointer = -1; choiceTarget = 0;
         centreId = -1;
         lightAfterWheel = false;
@@ -782,7 +808,8 @@ final class TouchControls extends View implements SensorEventListener {
     /** The activity's focus: the overlay's own window never takes it. */
     void focusChanged(boolean value) {
         focused = value;
-        if (!value) releaseInput(); else updateGyro();
+        qte.focusChanged(value);
+        if (!value) { if (output) nativeContact(false); release(); } else updateGyro();
     }
 
     // ---------------------------------------------------------------- editor
@@ -862,6 +889,7 @@ final class TouchControls extends View implements SensorEventListener {
     }
     @Override protected void onDetachedFromWindow() {
         removeCallbacks(hintCheck); removeCallbacks(pauseHold);
+        if (output) nativeContact(false);
         release(); super.onDetachedFromWindow();
     }
     private float width() { return Math.max(1, getWidth() - safe.left - safe.right); }
@@ -870,6 +898,7 @@ final class TouchControls extends View implements SensorEventListener {
     /** What a control does; 0 hides it. */
     private int action(int control) {
         switch (control) {
+        case TouchLayout.SCREENSHOT: return SCREENSHOT;
         case TouchLayout.FIRE: case TouchLayout.FIRE2: return TouchInput.FIRE;
         case TouchLayout.ALT: return TouchInput.ALT;
         case TouchLayout.JUMP: return TouchInput.JUMP;
@@ -918,6 +947,7 @@ final class TouchControls extends View implements SensorEventListener {
     }
     private boolean visible(int control) {
         if (editing) return true;
+        if (control == TouchLayout.SCREENSHOT) return playing && !hidden[control] && !wheelMode && !hacking;
         if (control == TouchLayout.SPECIAL) return specialVisible();
         if (hacking) return playing && (control == TouchLayout.PAUSE || hackIndex(control) >= 0);
         if (wheelMode) {
@@ -929,6 +959,7 @@ final class TouchControls extends View implements SensorEventListener {
     }
     private static int icon(int control) {
         switch (control) {
+        case TouchLayout.SCREENSHOT: return TouchIcons.CAMERA;
         case TouchLayout.FIRE: case TouchLayout.FIRE2: return TouchIcons.FIRE;
         case TouchLayout.ALT: return TouchIcons.ALT;
         case TouchLayout.JUMP: return TouchIcons.JUMP;
@@ -948,6 +979,7 @@ final class TouchControls extends View implements SensorEventListener {
     }
     private String label(int control) {
         switch (control) {
+        case TouchLayout.SCREENSHOT: return ScreenshotCapture.label();
         case TouchLayout.FIRE: return text("Fire", "Огонь");
         case TouchLayout.FIRE2: return text("Fire, left thumb", "Огонь левой рукой");
         case TouchLayout.ALT: return text("Psi / aim", "Пси / прицел");
@@ -989,6 +1021,14 @@ final class TouchControls extends View implements SensorEventListener {
         occupied.clear();
         layoutScale = TouchLayout.fitScale(scale, height() / dp);
         float left = safe.left, top = safe.top, right = getWidth() - safe.right, bottom = getHeight() - safe.bottom;
+        // The stick has no button action. Fixed input accepts 1.25x its radius,
+        // even when hidden; reserve that area for the default camera.
+        ArrayList<float[]> cameraReserved = new ArrayList<>();
+        if (playing && !wheelMode && !editing && (stickMode == STICK_FIXED || hacking || !hidden[TouchLayout.STICK])) {
+            float[] at = stickAnchor();
+            float r = stickRadius() * (stickMode == STICK_FIXED ? 1.25f : 1);
+            cameraReserved.add(new float[]{at[0] - r, at[1] - r, at[0] + r, at[1] + r});
+        }
         // A player's own placement is kept as dropped; defaults avoid it.
         for (int pass = 0; pass < 2; ++pass) for (int control : TouchLayout.ORDER) {
             boolean custom = !hacking && !Float.isNaN(customX[control]);
@@ -1009,7 +1049,8 @@ final class TouchControls extends View implements SensorEventListener {
                 at[0] = left + nx * width(); at[1] = top + customY[control] * height();
             }
             float[] r = custom ? TouchLayout.place(at[0], at[1], size, left, top, right, bottom, 4 * dp, 0, null, null) :
-                TouchLayout.place(at[0], at[1], size, left, top, right, bottom, 4 * dp, 4 * dp, occupied, null);
+                TouchLayout.place(at[0], at[1], size, left, top, right, bottom, 4 * dp, 4 * dp, occupied,
+                    control == TouchLayout.SCREENSHOT ? cameraReserved : null);
             if (r == null) { shown[control] = false; continue; }
             occupied.add(r);
             controlX[control] = (r[0] + r[2]) * .5f; controlY[control] = (r[1] + r[3]) * .5f; controlR[control] = size * .5f;
@@ -1060,6 +1101,7 @@ final class TouchControls extends View implements SensorEventListener {
         for (int c = 0; c < TouchLayout.COUNT; ++c) if (shown[c]) drawControl(canvas, c);
         if (pieOpen) drawPie(canvas);
         else if (!wheelMode && !hacking) drawHint(canvas);
+        qte.draw(canvas, safe);
     }
     private boolean pressed(int control) {
         int a = action(control);
@@ -1177,7 +1219,21 @@ final class TouchControls extends View implements SensorEventListener {
     @Override public boolean onTouchEvent(MotionEvent event) {
         if (!event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) return false;
         int action = event.getActionMasked(), index = event.getActionIndex();
+        if (output && action == MotionEvent.ACTION_DOWN) {
+            nativeContact(true);
+            // Pad ownership may have hidden a still-live ending choice since the poll.
+            // Restore it before any gameplay key, look delta or pointer can be emitted.
+            GameActivity.refreshTouchChoice(this);
+        }
+        try { return routeTouchEvent(event); }
+        finally {
+            if (output && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)) nativeContact(false);
+        }
+    }
+    private boolean routeTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked(), index = event.getActionIndex();
         if (action == MotionEvent.ACTION_CANCEL) { releaseInput(); return true; }
+        if (!editing && qte.touch(event)) return true;
         if (choosing && !editing) {
             float cx = event.getX(index), cy = event.getY(index);
             if ((action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) && choicePointer < 0) {
@@ -1186,8 +1242,9 @@ final class TouchControls extends View implements SensorEventListener {
                 int p = event.findPointerIndex(choicePointer);
                 if (p < 0 || Math.hypot(event.getX(p) - choiceX, event.getY(p) - choiceY) > 24 * dp) choiceTarget = 0;
             } else if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) && event.getPointerId(index) == choicePointer) {
-                if (choiceTarget == choiceHit(cx, cy)) choiceTap(choiceTarget);
-                choicePointer = -1;
+                int target = choiceTarget;
+                choicePointer = -1; choiceTarget = 0;
+                if ((event.getFlags() & MotionEvent.FLAG_CANCELED) == 0 && target == choiceHit(cx, cy)) choiceTap(target);
             }
             return true;
         }
@@ -1240,6 +1297,7 @@ final class TouchControls extends View implements SensorEventListener {
         }
         if (control >= 0) {
             int a = action(control);
+            if (a == SCREENSHOT) { ScreenshotCapture.request(); return; }
             if (a == PREVIOUS || a == NEXT) {
                 switchWeapon(a == PREVIOUS ? WeaponGesture.PREVIOUS : WeaponGesture.NEXT);
                 haptic(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -1653,6 +1711,7 @@ final class TouchControls extends View implements SensorEventListener {
     }
     @Override protected void onVisibilityChanged(View changed, int visibility) {
         super.onVisibilityChanged(changed, visibility);
+        if (output && visibility != View.VISIBLE) nativeContact(false);
         updateGyro();
     }
     @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { }
@@ -1722,6 +1781,7 @@ final class TouchControls extends View implements SensorEventListener {
             else if (a == TouchInput.WHEEL) switchWeapon(weaponTap);
             else if (a == PREVIOUS || a == NEXT) switchWeapon(a == PREVIOUS ? WeaponGesture.PREVIOUS : WeaponGesture.NEXT);
             else if (a == TouchInput.SPRINT) input.toggle(TouchInput.SPRINT);
+            else if (a == SCREENSHOT) ScreenshotCapture.request();
             else if (a > 0) pulseAction(a, null);
         }
         invalidate();

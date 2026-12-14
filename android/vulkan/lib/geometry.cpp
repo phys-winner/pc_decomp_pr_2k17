@@ -1,4 +1,5 @@
 /* Reduced index buffers are private to exact world draws. Game resources keep their original bytes. */
+#include "native_worker.h"
 #include "geometry.h"
 #include <algorithm>
 #include <chrono>
@@ -336,6 +337,7 @@ std::vector<uint32_t> simplify(Work& job) {
 }
 void worker_main() {
     pthread_setname_np(pthread_self(), "fp-geometry");
+    native_worker("rdvk-geometry");
     setpriority(PRIO_PROCESS, gettid(), 10);       /* never competes with the game's own threads */
     for (;;) {
         Job job;

@@ -11,6 +11,7 @@ void prey_note_opened_file(int fd, const char *relative);
 void prey_note_file_bytes(const char *relative, const void *data, size_t bytes);
 #include "zip_files.h"
 #include <dirent.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -355,6 +356,7 @@ static uint64_t new_handle(object *o,uint32_t access,int inherit) {
     return h->id;
 }
 static void iocp_forget_port_locked(uint64_t port);
+static void iocp_forget_file_locked(uint64_t file);
 static int close_handle(uint64_t id) {
     handle *found=find_handle(id);
     if(!found)return (int)error_value(ERROR_INVALID_HANDLE,0);
@@ -362,6 +364,7 @@ static int close_handle(uint64_t id) {
     handle **p=&handles; while(*p!=found)p=&(*p)->next;
     *p=found->next; handle_table[(id-HANDLE_FIRST)/8]=NULL;
     if(found->obj->type==OBJ_SEMAPHORE)fast_handle_set(id,NULL);
+    if(found->obj->type==OBJ_FILE)iocp_forget_file_locked(id);
     if(found->obj->type==OBJ_IOCP){
         found->obj->u.iocp.closed=1;pthread_cond_broadcast(&found->obj->u.iocp.wake);
         iocp_forget_port_locked(id);
@@ -715,6 +718,45 @@ static struct component_miss *miss_slot(const struct stat *parent, const char *n
     return &misses[hash % 256];
 }
 
+/* QA diagnostic only: bounded fingerprint set, no paths and no positive cache. */
+static pthread_once_t io_diag_once = PTHREAD_ONCE_INIT;
+static _Atomic int io_diag_on;
+static _Atomic uint64_t io_scans, io_repeats, io_unique, io_ns, io_overflow;
+static _Atomic uint64_t io_keys[16384];
+void prey_io_scan_report(void) {
+    if (!io_diag_on) return;
+    fprintf(stderr, "PREY_IO_SCAN successful=%" PRIu64 " unique_keys=%" PRIu64 " repeated=%" PRIu64 " total_ms=%.3f overflow=%" PRIu64 " cumulative=1 fingerprint_bits=64\n",
+        atomic_load(&io_scans), atomic_load(&io_unique), atomic_load(&io_repeats), atomic_load(&io_ns) / 1e6, atomic_load(&io_overflow));
+}
+static void io_diag_init(void) {
+    char value[PROP_VALUE_MAX] = {0};
+    io_diag_on = __system_property_get("debug.prey.iocache_diag", value) > 0 && !strcmp(value, "1");
+    if (io_diag_on) atexit(prey_io_scan_report);
+}
+static uint64_t io_clock(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+static void io_scan_success(int directory, const char *wanted, uint64_t start) {
+    atomic_fetch_add_explicit(&io_scans, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&io_ns, io_clock() - start, memory_order_relaxed);
+    struct stat parent;
+    if (fstat(directory, &parent)) { atomic_fetch_add(&io_overflow, 1); return; }
+    uint64_t key = UINT64_C(1469598103934665603) ^ (uint64_t)parent.st_dev;
+    key = (key ^ (uint64_t)parent.st_ino) * UINT64_C(1099511628211);
+    for (const unsigned char *p = (const unsigned char *)wanted; *p; ++p)
+        key = (key ^ (unsigned char)tolower(*p)) * UINT64_C(1099511628211);
+    if (!key) key = 1;
+    for (unsigned i = 0; i < 16; ++i) {
+        _Atomic uint64_t *slot = &io_keys[(key + i) % 16384];
+        uint64_t seen = 0;
+        if (atomic_compare_exchange_strong_explicit(slot, &seen, key, memory_order_relaxed, memory_order_relaxed)) {
+            atomic_fetch_add_explicit(&io_unique, 1, memory_order_relaxed); return;
+        }
+        if (seen == key) { atomic_fetch_add_explicit(&io_repeats, 1, memory_order_relaxed); return; }
+    }
+    atomic_fetch_add_explicit(&io_overflow, 1, memory_order_relaxed);
+}
 static int resolve_component(int directory,const char *wanted,char actual[NAME_MAX+1]) {
     size_t n=strlen(wanted);if(!n || n>NAME_MAX){errno=ENAMETOOLONG;return 0;}
     struct stat st;
@@ -729,6 +771,8 @@ static int resolve_component(int directory,const char *wanted,char actual[NAME_M
             return 0;
         }
     }
+    pthread_once(&io_diag_once, io_diag_init);
+    uint64_t scan_start = io_diag_on ? io_clock() : 0;
     int copy = dup(directory);
     if (copy < 0) return 0;
     DIR *entries = fdopendir(copy);
@@ -739,6 +783,7 @@ static int resolve_component(int directory,const char *wanted,char actual[NAME_M
     while((entry=readdir(entries)))if(!strcasecmp(entry->d_name,wanted)){strcpy(actual,entry->d_name);found=1;break;}
     int scan_error = errno;
     closedir(entries);
+    if (found && io_diag_on) io_scan_success(directory, wanted, scan_start);
     if (!found) {
         if (slot && !scan_error) {
             slot->dev = st.st_dev;
@@ -939,6 +984,7 @@ static uint64_t create_file(CPU *c,int wide,int regular_only) {
     if (S_ISREG(st.st_mode)) o->u.file.pak_size = st.st_size;
     o->u.file.share=share;o->u.file.dev=st.st_dev;o->u.file.ino=st.st_ino;o->u.file.overlapped=(flags&0x40000000u)!=0;
     uint64_t id=new_handle(o,desired,inherit);if(!id){o->refs=1;release_object(o);return INVALID_HANDLE;}
+    prey_file_trace_fd(fd,writable);
     if(disposition==2||disposition==4)win64_set_error(existed?ERROR_ALREADY_EXISTS:0);return id;
 }
 static object *file_object(uint64_t id) {
@@ -1357,15 +1403,25 @@ static uint64_t map_view(CPU *c,int extended) {
     win64_region_add((uint64_t)(uintptr_t)base,(size_t)bytes,writing||copying);return (uint64_t)(uintptr_t)base;
 }
 
-#define IOCP_ASSOC_CAP 256
-static struct { uint64_t file, port, key; int used; } iocp_assoc[IOCP_ASSOC_CAP];
-static void iocp_remember_locked(uint64_t file, uint64_t port, uint64_t key) {
+#define IOCP_ASSOC_CAP iocp_assoc_cap
+typedef struct { uint64_t file, port, key; int used; } IocpAssociation;
+static IocpAssociation *iocp_assoc;
+static int iocp_assoc_cap;
+static int iocp_remember_locked(uint64_t file, uint64_t port, uint64_t key) {
     int free_slot=-1;
     for(int i=0;i<IOCP_ASSOC_CAP;++i){
-        if(iocp_assoc[i].used && iocp_assoc[i].file==file){iocp_assoc[i].port=port;iocp_assoc[i].key=key;return;}
+        if(iocp_assoc[i].used && iocp_assoc[i].file==file){iocp_assoc[i].port=port;iocp_assoc[i].key=key;return 1;}
         if(!iocp_assoc[i].used && free_slot<0)free_slot=i;
     }
-    if(free_slot>=0){iocp_assoc[free_slot].file=file;iocp_assoc[free_slot].port=port;iocp_assoc[free_slot].key=key;iocp_assoc[free_slot].used=1;}
+    if(free_slot<0){
+        if(iocp_assoc_cap>INT_MAX/2)return 0;
+        int capacity=iocp_assoc_cap?iocp_assoc_cap*2:256;
+        IocpAssociation *grown=realloc(iocp_assoc,(size_t)capacity*sizeof(*grown));
+        if(!grown)return 0;
+        memset(grown+iocp_assoc_cap,0,(size_t)(capacity-iocp_assoc_cap)*sizeof(*grown));
+        free_slot=iocp_assoc_cap;iocp_assoc= grown;iocp_assoc_cap=capacity;
+    }
+    iocp_assoc[free_slot]=(IocpAssociation){file,port,key,1};return 1;
 }
 static void iocp_forget_port_locked(uint64_t port) {
     for(int i=0;i<IOCP_ASSOC_CAP;++i)if(iocp_assoc[i].used && iocp_assoc[i].port==port)iocp_assoc[i].used=0;
@@ -1396,7 +1452,9 @@ static void reset_event_locked(uint64_t id) {
     if(h && h->obj->type==OBJ_EVENT)h->obj->u.event.signaled=0;
 }
 void win64_iocp_remember(uint64_t file, uint64_t port, uint64_t key) {
-    pthread_once(&kernel_once,initialize);pthread_mutex_lock(&kernel_mutex);iocp_remember_locked(file,port,key);pthread_mutex_unlock(&kernel_mutex);
+    pthread_once(&kernel_once,initialize);pthread_mutex_lock(&kernel_mutex);
+    if(!iocp_remember_locked(file,port,key))win64_set_error(ERROR_NOT_ENOUGH_MEMORY);
+    pthread_mutex_unlock(&kernel_mutex);
 }
 void win64_iocp_forget(uint64_t file) {
     pthread_once(&kernel_once,initialize);pthread_mutex_lock(&kernel_mutex);iocp_forget_file_locked(file);pthread_mutex_unlock(&kernel_mutex);
@@ -1442,6 +1500,8 @@ static pthread_t pak_thread;
 static int pak_started, pak_stop;
 
 static void *pak_adviser(void *unused) {
+    extern void prey_sched_native_worker(const char *, int);
+    prey_sched_native_worker("pak-adviser", 0);
     pthread_setname_np(pthread_self(), "PreyPakAdvice");
     pthread_mutex_lock(&pak_mutex);
     while (!pak_stop || pak_count) {
@@ -1717,6 +1777,7 @@ static void note_bank_io(object *o,int writing,uint32_t count,int overlapped) {
 }
 int win64_kernel_call(CPU *c,const char *name) {
     pthread_once(&kernel_once,initialize);pthread_mutex_lock(&kernel_mutex);
+    if(!strcmp(name,"CreateProcessA"))RETURN(error_value(ERROR_ACCESS_DENIED,0));
     if(!strcmp(name,"MulDiv")){
         int64_t product=(int64_t)(int32_t)c->rcx*(int32_t)c->rdx, divisor=(int32_t)c->r8;
         if(!divisor)RETURN(UINT32_MAX);
@@ -1738,7 +1799,7 @@ int win64_kernel_call(CPU *c,const char *name) {
         }
         if(!existing)RETURN(error_value(ERROR_INVALID_PARAMETER,0));
         handle *h=find_handle(existing);if(!h||h->obj->type!=OBJ_IOCP||h->obj->u.iocp.closed)RETURN(error_value(ERROR_INVALID_HANDLE,0));
-        iocp_remember_locked(file,existing,c->r8);
+        if(!iocp_remember_locked(file,existing,c->r8))RETURN(error_value(ERROR_NOT_ENOUGH_MEMORY,0));
         static int associated;if(associated<4){fprintf(stderr,"PREY_IOCP associate file=0x%" PRIx64 " key=0x%" PRIx64 "\n",file,c->r8);++associated;}
         win64_set_error(0);RETURN(existing);
     }

@@ -3,6 +3,10 @@
 
 /* Map PreyDll, run DllMain, then EntryMain. Returns only if EntryMain returns. */
 int prey_android_main(const FrostpunkAndroidHost *host);
+/* After the guest saved and shut down: flush caches/logs, record normal launcher exit, _exit. */
+_Noreturn void prey_android_clean_exit(uint32_t code);
+/* Host/common entry, also callable by edition switching without linking against libprey_app. */
+_Noreturn void prey_process_exit(uint32_t code);
 int prey_qualcomm_vulkan(void);
 enum {
     /* Retail Low and 50% render scale on every GPU and panel. */

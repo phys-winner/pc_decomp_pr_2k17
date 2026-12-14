@@ -1,8 +1,8 @@
 # Prey (2017) for Android ARM64
 
-**Version: 0.1-dev** · An unofficial, experimental Android port using static recompilation and a native Vulkan renderer.
+**Version: 0.2-dev (versionCode 5)** · An unofficial, experimental Android port using static recompilation and a native Vulkan renderer.
 
-This project is compatible with the **base game of [Prey (2017) on Steam (App ID 480490)](https://store.steampowered.com/app/480490/Prey/)**. **Support for the Mooncrash DLC will be added later.** The Whiplash/Mooncrash executable is not supported by this version.
+This project is compatible with the **base game of [Prey (2017) on Steam (App ID 480490)](https://store.steampowered.com/app/480490/Prey/)**. The APK also contains a separate experimental **Mooncrash (`whiplash`)** edition, available when its required files are installed.
 
 Project repository: [phys-winner/pc_decomp_pr_2k17](https://github.com/phys-winner/pc_decomp_pr_2k17).
 
@@ -25,7 +25,7 @@ Development testing has covered Adreno 735 (realme RMX3851), Mali-G615 (Lenovo T
 
 ## Install and supply game files
 
-1. Install the development APK on your Android device. Local publication artifacts are placed in `pub/`, using the naming convention `prey-0.1-dev-<commit>.apk`, with a matching `.apk.sha256` checksum file.
+1. Install the development APK on your Android device. Local publication artifacts are placed in `pub/`, using the naming convention `prey-0.2-dev-<commit>.apk`, with a matching `.apk.sha256` checksum file.
 2. Copy your Steam base-game installation to the device, preserving the directory layout, or select it through the launcher. The default shared-storage folder is `/storage/emulated/0/Prey_2017`.
 3. Keep at least the following content from the base installation:
 
@@ -51,11 +51,25 @@ The expected base-game `PreyDll.dll` SHA-256 is:
 
 The lifter validates this input. Other executable revisions and store editions have not been established as compatible. Use the `Danielle` base-game files, rather than files from `Whiplash`.
 
+## Handheld frontends and shortcuts
+
+The public intent starts `prey` (Prey) or `whiplash` (Mooncrash) with saved options. Omit `edition`
+to use the last played edition. Missing setup opens the normal launcher; a running game is brought
+forward without switching or killing it. Long-press the app icon for installed-edition shortcuts.
+
+```sh
+adb shell am start -n com.prey.staticrecomp/.Launch -a com.prey.staticrecomp.action.LAUNCH --es edition prey
+adb shell am start -n com.prey.staticrecomp/.Launch -a com.prey.staticrecomp.action.LAUNCH --es edition whiplash
+```
+
+See [frontend setup](android/launcher/docs/FRONTENDS.md) for ES-DE XML and Daijishō player commands.
+Only the `edition` string is accepted; paths, options, game arguments and commands are rejected.
+
 ## Graphics and controls
 
 The initial graphics preset is **Low**, with **50% render scale**. Higher render scales increase GPU time and memory use. The launcher exposes bilinear scaling and FSR 1; FSR 1 can improve sharpness at an additional GPU cost.
 
-The optional **Potato graphics** launcher switch forces all saved graphics quality settings to Low at each start, selects bilinear upscaling, and reduces draw distances, LOD detail, and shadow costs below the regular Low preset. It disables anisotropic filtering and fog/particle shadows while preserving the selected render resolution. This option is off by default.
+The optional **Potato graphics** launcher switch forces all saved graphics quality settings to Low at each start, selects bilinear upscaling, and reduces draw distances, LOD detail, and shadow costs below the regular Low preset. It disables anisotropic filtering and fog/particle shadows while preserving the selected render resolution. Auto render scale stays at 50% when this switch is enabled or disabled; explicit saved choices (including 20% from older APKs) stay unchanged. This option is off by default.
 
 | GPU / driver | Development guidance |
 | --- | --- |
@@ -67,7 +81,7 @@ Drivers without the required BC texture formats need the launcher's converted te
 
 Touch controls include movement, aiming, contextual actions, the weapon wheel, and configurable port settings. Gamepad, mouse, and gyroscope input are also implemented. Some interactions use a hold gesture; for example, the touch pause control requires a short stationary hold.
 
-## Known limitations in 0.1-dev
+## Known limitations in 0.2-dev
 
 - Mooncrash is not supported yet; support will be added later.
 - Scene loading, first-use UI, and some elevator sequences can still hitch, particularly on Mali hardware.
@@ -127,7 +141,21 @@ For an existing checkout, run `git submodule update --init --recursive`. Do not 
 
 Normal APK, renderer, texture converter, and lifter builds use project-local sources rather than an external Frostpunk checkout.
 
-`tools/lift_prey.py` accepts the path to the base-game DLL and produces the main lift plus the optimized source shape. `tools/lift_bink.py` handles Bink. `tools/stage_host.py` is a historical initial-staging helper that copies from a companion Frostpunk checkout and rewrites host files. It is not required for routine builds and must not be run on an existing checkout without review.
+`tools/lift_prey.py` accepts the path to the base-game DLL and produces the main lift plus the optimized source shape. It also writes `generated/config/PreyDll.pdata.functions.txt` (Whiplash: `generated/config/Whiplash.pdata.functions.txt`) from that DLL's exception directory when the catalog is missing or older than the DLL. `tools/lift_extras.py` writes `generated/host/prey_extra_lifted.c` the same way. Those outputs are not published. `tools/lift_bink.py` handles Bink. `tools/stage_host.py` is a historical initial-staging helper that copies from a companion Frostpunk checkout and rewrites host files. It is not required for routine builds and must not be run on an existing checkout without review.
+
+Menu adaptations are original-dependent copy/insert/xor differences. Supply your own
+decompressed movie dumps in `build/gfx/dump` and `build/whiplash-features/gfx-build/dump`,
+and FFDec 26.5.0 in `build/tools/ffdec-26.5.0` (or set `FFDEC`). Regenerate with
+`python -X utf8 tools/gfx_mods.py` and `python -X utf8 tools/whiplash_gfx_build.py --build`;
+check both with the corresponding `--check` commands. The Whiplash builder also needs
+its locally extracted inventory, `build/whiplash-features/gfx-movies.json`.
+`prey_gfx_deltas.inc` holds one combined compressed stream with a shared 32 KiB dictionary
+and independently inflatable movie frames. Original/result length and FNV-1a checks plus
+bounds checks make a failed adaptation fall back to the original movie. Native decoder
+tests use ASan/UBSan; all-movie round trips skip when local game dumps are absent.
+Before preparing a source archive, run `python -X utf8 tools/check_publish.py` to check
+tracked files and non-ignored untracked files for private information. This privacy check
+does not determine redistribution rights for recovered game code or metadata.
 
 Once the shared dependencies, generated sources, shader library, and compiled objects are prepared, the APK packaging command is:
 

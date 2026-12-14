@@ -317,7 +317,7 @@ final class Renderers {
     /** The renderer of the last start that never showed the game's first frame; null if none, or
      *  if the game itself refused the start (Launch.failed: files, access), which is no renderer's fault. */
     static String failed(Context context, Spec.Distribution d) {
-        Properties launch = State.read(context, State.launch(d.id));
+        Properties launch = Launch.diagnosticRecord(context, d);
         return Launch.reachedFrame(context, d, launch) ? null : failed(launch, Launch.build(context));
     }
 

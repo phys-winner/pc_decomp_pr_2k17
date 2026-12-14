@@ -1,11 +1,12 @@
 """Collect private shader inputs, verify host payloads against an RDVK cache, or compile all keys.
 
-collect GAME_DIR checks every original occurrence against its content-addressed dump, reusing
-existing files. verify CACHE translates its records; compile translates shaderlib-keys.txt. Build the host
+collect GAME_DIR [GAME_DIR ...] (or --edition all) checks every original occurrence
+against its content-addressed dump, reusing existing files. verify CACHE translates its records; compile translates shaderlib-keys.txt. Build the host
 executable first with tools/shaderlib_host/build.py. Outputs default to build/shader-offline.
 """
 import argparse
 import hashlib
+import json
 from collections import Counter
 from pathlib import Path
 import struct
@@ -14,6 +15,8 @@ import time
 import zlib
 
 from shader_cache_inventory import PAKS, Pak, fnv64, lzss, rsa_key, shader_stage
+
+SHADER_PAKS = [*PAKS, "Engine/ShadersBin_D3D11.pak", "Engine/Shaders.pak"]
 
 DEFAULT = Path(__file__).resolve().parents[1] / "build/shader-offline"
 
@@ -44,15 +47,18 @@ def containers(data):
 
 def pak_blobs(game, dll):
     key = rsa_key(dll)
-    for rel in PAKS:
+    for rel in SHADER_PAKS:
         pak = Pak(game / rel, key)
         try:
             for e in pak.entries:
-                if not e.name.lower().endswith(".fxcb"):
-                    continue
                 data = pak.read(e)
+                if zlib.crc32(data) != e.crc:
+                    raise ValueError(f"CRC mismatch {rel}:{e.name}")
+                if not e.name.lower().endswith(".fxcb"):
+                    yield from containers(data)
+                    continue
                 magic, version, count, directory = struct.unpack_from("<4siiI", data)
-                if (zlib.crc32(data) != e.crc or magic != b"CPCK" or version != 10
+                if (magic != b"CPCK" or version != 10
                         or count < 0 or directory + count * 12 > len(data)):
                     raise ValueError(f"invalid cache {rel}:{e.name}")
                 for i in range(count):
@@ -69,34 +75,46 @@ def pak_blobs(game, dll):
                     yield from containers(raw)
         finally:
             pak.f.close()
+        print(f"scanned {game.name}/{rel}", flush=True)
 
 
-def collect(game, out):
-    dll = game / "Binaries/Danielle/x64/Release/PreyDll.dll"
+def collect(games, out):
+    if isinstance(games, Path):
+        games = [games]
     dump = out / "dxbc"
     dump.mkdir(parents=True, exist_ok=True)
     seen = {}
     stages = Counter()
-    for source, blobs in (("DLL", containers(dll.read_bytes())), ("PAK", pak_blobs(game, dll))):
-        before = len(seen)
-        occurrences = 0
-        for blob in blobs:
-            key = f"{fnv64(blob):016x}"
-            if key in seen:
-                if seen[key] != blob:
-                    raise ValueError(f"DXBC key collision {key} in {source}")
-            else:
-                path = dump / (key + ".dxbc")
-                if path.exists():
-                    if path.read_bytes() != blob:
-                        raise ValueError(f"conflicting cached DXBC at {path}")
+    inventories = []
+    for game in games:
+        dll = game / "Binaries/Danielle/x64/Release/PreyDll.dll"
+        edition_seen = set()
+        for source, blobs in (("DLL", containers(dll.read_bytes())), ("PAK", pak_blobs(game, dll))):
+            before = len(seen)
+            occurrences = 0
+            for blob in blobs:
+                key = f"{fnv64(blob):016x}"
+                if key in seen:
+                    if seen[key] != blob:
+                        raise ValueError(f"DXBC key collision {key} in {source}")
                 else:
-                    with path.open("xb") as f:
-                        f.write(blob)
-                seen[key] = blob
-                stages[shader_stage(blob)] += 1
-            occurrences += 1
-        print(f"{source} occurrences={occurrences} added={len(seen)-before}", flush=True)
+                    path = dump / (key + ".dxbc")
+                    if path.exists():
+                        if path.read_bytes() != blob:
+                            raise ValueError(f"conflicting cached DXBC at {path}")
+                    else:
+                        with path.open("xb") as f:
+                            f.write(blob)
+                    seen[key] = blob
+                    stages[shader_stage(blob)] += 1
+                edition_seen.add(key)
+                occurrences += 1
+            print(f"{source} occurrences={occurrences} added={len(seen)-before}", flush=True)
+        inventories.append({"game": str(game), "keys": sorted(edition_seen),
+                            "stages": dict(Counter(shader_stage(seen[k]) for k in edition_seen)),
+                            "inputs": {str(p.relative_to(game)): hashlib.sha256(p.read_bytes()).hexdigest()
+                                       for p in [dll, *(game / rel for rel in SHADER_PAKS)]}})
+    (out / "shaderlib-inventory.json").write_text(json.dumps(inventories, indent=2), encoding="utf-8")
     (out / "shaderlib-keys.txt").write_text("".join(k + "\n" for k in sorted(seen)), encoding="ascii")
     print(f"keys={len(seen)} dxbc_bytes={sum(map(len, seen.values()))} stages={dict(stages)}")
 
@@ -143,8 +161,13 @@ def run(args):
     dest = args.out / f"payload-{args.alignment}"
     exe = args.exe or args.out / "host/shaderlib.exe"
     start = time.perf_counter()
-    subprocess.run([exe, str(args.alignment), args.out / "dxbc", dest],
-                   input="".join(k + "\n" for k in keys), text=True, check=True)
+    translated = subprocess.run([exe, str(args.alignment), args.out / "dxbc", dest],
+                                input="".join(k + "\n" for k in keys), text=True, capture_output=True)
+    log = args.out / f"translation-{args.alignment}.log"
+    log.write_text(translated.stdout + translated.stderr, encoding="utf-8")
+    if translated.returncode:
+        print(translated.stderr)
+        translated.check_returncode()
     seconds = time.perf_counter() - start
     total = mismatches = 0
     for i, key in enumerate(keys):
@@ -169,6 +192,52 @@ ENTRY = struct.Struct("<QQIIII")  # key, secondary hash, DXBC bytes, absolute of
 MAGIC = b"RDVKSL01"
 TAG = 0x24100001
 ALIGNMENTS = (4, 16, 64, 256)
+
+
+def library_records(path):
+    """Validated indexed records, keyed by (SSBO alignment, DXBC hash)."""
+    data = path.read_bytes()
+    magic, tag, count = HEADER.unpack_from(data)
+    if (magic, tag) != (MAGIC, TAG) or not 1 <= count <= len(ALIGNMENTS):
+        raise ValueError("bad library header")
+    dirs = [VARIANT.unpack_from(data, HEADER.size + i * VARIANT.size) for i in range(count)]
+    alignments = [a for a, _, _ in dirs]
+    if alignments[0] != 4 or alignments != sorted(set(alignments)):
+        raise ValueError("bad library variant order")
+    payload_start = HEADER.size + count * VARIANT.size + sum(n for _, n, _ in dirs) * ENTRY.size
+    expected_index = HEADER.size + count * VARIANT.size
+    result = {}
+    for alignment, n, index in dirs:
+        if index != expected_index:
+            raise ValueError("bad library index offset")
+        expected_index += n * ENTRY.size
+        last_key = -1
+        if alignment not in ALIGNMENTS or index + n * ENTRY.size > len(data):
+            raise ValueError("bad library index")
+        for j in range(n):
+            key, second, size, offset, packed, raw = ENTRY.unpack_from(data, index + j * ENTRY.size)
+            if key <= last_key or offset < payload_start or offset + packed > len(data):
+                raise ValueError("bad library key order/payload range")
+            last_key = key
+            compressed = data[offset:offset + packed]
+            payload = zlib.decompress(compressed)
+            if len(compressed) != packed or len(payload) != raw or struct.unpack_from("<IQ", payload) != (size, second):
+                raise ValueError("bad library payload")
+            spirv_size(payload)
+            identity = alignment, f"{key:016x}"
+            if identity in result:
+                raise ValueError("duplicate library record")
+            result[identity] = (second, size, compressed, payload)
+    return result
+
+
+def verify_base_records(base, merged):
+    original = library_records(base)
+    actual = library_records(merged)
+    for identity, record in original.items():
+        if actual.get(identity) != record:
+            raise ValueError(f"base record changed: {identity}")
+    print(f"base_records_identical={len(original)}")
 
 
 def pack(out, delta_limit):
@@ -226,6 +295,9 @@ def pack(out, delta_limit):
         for packed in unique:
             f.write(packed)
     verify_library(out, tmp)
+    base_library = out / "rdvk-shaderlib-base.bin"
+    if base_library.exists():
+        verify_base_records(base_library, tmp)
     tmp.replace(dest)
 
 
@@ -281,7 +353,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=DEFAULT)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("collect").add_argument("game", type=Path)
+    collect_cmd = sub.add_parser("collect")
+    collect_cmd.add_argument("game", type=Path, nargs="*")
+    collect_cmd.add_argument("--edition", choices=("base", "whiplash", "all"))
     for name in ("verify", "compile", "signatures"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--alignment", type=int, default=4)
@@ -299,7 +373,14 @@ def main():
         verify_library(args.out, args.out / "rdvk-shaderlib.bin")
         return 0
     if args.command == "collect":
-        collect(args.game, args.out)
+        games = args.game
+        if args.edition:
+            from prey_editions import edition
+            games += [edition(n)["dll"].parents[4] for n in
+                      (("base", "whiplash") if args.edition == "all" else (args.edition,))]
+        if not games:
+            parser.error("collect requires game directories or --edition")
+        collect(games, args.out)
         return 0
     return run(args)
 

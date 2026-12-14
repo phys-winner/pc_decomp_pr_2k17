@@ -46,3 +46,9 @@
 .env
 .env.*
 local.properties
+# Retired full-tag game payload; only original-dependent deltas may be published.
+/android/host/prey_gfx_blobs.inc
+# DLL-derived outputs. Regenerated under generated/ from the player's PreyDll.dll.
+/android/host/prey_extra_lifted.c
+/config/PreyDll.pdata.functions.txt
+/config/Whiplash.pdata.functions.txt

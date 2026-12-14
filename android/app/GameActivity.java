@@ -40,19 +40,22 @@ import com.prey.staticrecomp.launcher.PreyLauncherChoices;
  * The game's activity. The launcher base (com.prey.staticrecomp.launcher) is the home-screen
  * entry and starts this activity with the chosen renderer and the game folder; Launch.attach puts
  * them into the process environment (PORT_RENDERER, PORT_PART_GAME, PORT_TURNIP_DRIVER, ...)
- * before NativeActivity loads libprey_app.so. Started without the launcher (am start), the
+ * before NativeActivity loads libprey_common.so. Started without the launcher (am start), the
  * native defaults apply.
  */
 public final class GameActivity extends NativeActivity {
     // NativeActivity opens the library for ANativeActivity_onCreate via dlopen.
     // ART must load the same DSO through this class loader to resolve Java natives.
-    static { System.loadLibrary("prey_app"); }
+    static { System.loadLibrary("prey_common"); }
 
     private Launch launch;
     private String launchRenderScale;
+    private String launchUiResolution;
     private TouchControls touch;
     private com.prey.staticrecomp.launcher.FpsOverlay fps;
     private android.widget.FrameLayout fpsPanel;
+    private ShaderProgress shaderProgress;
+    private AudioRoutes audioRoutes;
     private int fpsLevel;
     private WindowManager.LayoutParams touchWindow;
     /** Dialogs of the port (settings, layout editor) keep the touch controls hidden while open. */
@@ -76,6 +79,7 @@ public final class GameActivity extends NativeActivity {
         @Override public void run() {
             if (touch == null || isFinishing() || isDestroyed()) return;
             int mode = nativeUiMode();
+            nativeEditionMainMenu(); // Ask the game thread to refresh the loaded-level guard.
             long now = android.os.SystemClock.uptimeMillis();
             if (mode != uiModeSeen) {
                 if (uiModeSeen == 1 && mode == 0) {
@@ -99,6 +103,7 @@ public final class GameActivity extends NativeActivity {
             if (want != gameplay() && (now - uiModeSince >= 120 || portDialogs > 0 || tutorial || modal)) setGameplay(want);
             maybePromptGamepad(mode, now);
             updateMenuSensor();
+            if (shaderProgress != null) shaderProgress.update(resumed && hasWindowFocus() && mode <= 0 && !want && portDialogs == 0);
             if (++pointerChecks % 20 == 0) updatePointerCapture();
             uiHandler.postDelayed(this, 50);
         }
@@ -107,9 +112,22 @@ public final class GameActivity extends NativeActivity {
     private AlertDialog mooncrashDialog;
     private TouchLayoutEditor layoutEditor;
     static native void submitInput(int key, boolean down, float dx, float dy, int buttons);
+    /** Also called synchronously after a real touch DOWN restores touch ownership. */
+    static boolean refreshTouchChoice(TouchControls controls) {
+        return controls.setChoiceState(nativeChoiceState(), nativeUiMode() == 1);
+    }
     /** The newest intervals between presented frames in microseconds, oldest first; returns how many
      *  intervals were recorded so far (frames presented minus one). */
     static native long nativeFrameTimes(int[] intervalsUs);
+    static native int nativeBottleneck();
+    private String bottleneckLine() {
+        switch (nativeBottleneck()) {
+        case 1: return "CPU-bound (estimate)";
+        case 2: return "GPU-bound (estimate)";
+        case 3: return "Balanced / frame cap (estimate)";
+        default: return null;
+        }
+    }
     /** Stops or resumes the game's AAudio output while the activity is in the background. */
     static native void nativeAudioPaused(boolean paused);
     /** 1 the game is in play (cursor hidden), 0 a screen with a pointer, -1 not known yet. */
@@ -218,6 +236,7 @@ public final class GameActivity extends NativeActivity {
     static native boolean nativeTouchModal();
     static native int nativeHackPadKey(String action, int fallback);
     static native void nativeHackPadDisconnected();
+    private static native void nativePadFocus(boolean focused);
 
     /* ------------------------------------------------------------ vibration */
     private android.os.Vibrator phoneVibrator;
@@ -276,14 +295,20 @@ public final class GameActivity extends NativeActivity {
             int limit = 60;
             if (prop != null && !prop.isEmpty()) limit = Integer.parseInt(prop.trim());
             else if (option != null && !option.isEmpty()) limit = Integer.parseInt(option.trim());
-            float want = limit == 45 ? 90f : limit == 30 ? 60f : 120f;
             android.view.Display display = getWindowManager().getDefaultDisplay();
             android.view.Display.Mode current = display.getMode(), best = null;
+            java.util.ArrayList<android.view.Display.Mode> modes = new java.util.ArrayList<>();
             for (android.view.Display.Mode m : display.getSupportedModes()) {
                 if (m.getPhysicalWidth() != current.getPhysicalWidth() || m.getPhysicalHeight() != current.getPhysicalHeight()) continue;
-                if (Math.abs(m.getRefreshRate() - want) < 1f) { best = m; break; }
+                modes.add(m);
             }
-            if (best == null) { Log.i("PreyPort", "PREY_DISPLAY_MODE none for " + want + " Hz"); return; }
+            float[] rates = new float[modes.size()];
+            for (int i = 0; i < rates.length; ++i) rates[i] = modes.get(i).getRefreshRate();
+            int index = com.prey.staticrecomp.launcher.FrameRates.best(rates, limit);
+            if (index < 0) return;
+            best = modes.get(index);
+            setPortEnv("PREY_DISPLAY_HZ", Float.toString(best.getRefreshRate()));
+            setPortEnv("PREY_PREFERRED_HZ", Float.toString(best.getRefreshRate()));
             WindowManager.LayoutParams attrs = getWindow().getAttributes();
             attrs.preferredDisplayModeId = best.getModeId();
             attrs.preferredRefreshRate = best.getRefreshRate();
@@ -295,6 +320,9 @@ public final class GameActivity extends NativeActivity {
     }
 
     @Override protected void onCreate(Bundle state) {
+        setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
+        if (getWindowManager().getDefaultDisplay() != null)
+            setPortEnv("PREY_DISPLAY_HZ", Float.toString(getWindowManager().getDefaultDisplay().getRefreshRate()));
         graphics = new PortPreferences("prey-port");
         touchLayout = new PortPreferences("prey-touch-layout");
         try {
@@ -304,19 +332,29 @@ public final class GameActivity extends NativeActivity {
             Log.w("PreyPort", "launcher state unavailable", error);
             launch = null;
         }
+        activeEdition = Launch.option(this, "edition");
         russian = "ru".equals(Launch.language(this));
         launchRenderScale = launch != null ? launch.option("render_scale") : Os.getenv("PORT_OPTION_RENDER_SCALE");
-        profileDirectory = com.prey.staticrecomp.launcher.PreyStorage.configureProfile(this, nativeProfileName());
+        launchUiResolution = launch != null ? launch.option("ui_resolution") : Os.getenv("PORT_OPTION_UI_RESOLUTION");
+        String selectedProfile = nativeProfileName();
+        profileDirectory = com.prey.staticrecomp.launcher.PreyStorage.configureProfile(this, selectedProfile);
+        setPortEnv("PREY_QA_PROFILE_SELECTED", "profile-qa".equals(selectedProfile) ? "1" : "0");
         publishBuildIdentity();
         prepareGraphicsPreset();
         // app.c turns the game's own force feedback option on in the profile when the phone vibrates.
         setPortEnv("PORT_PHONE_VIBRATION", portPrefs().getBoolean("phoneVibration", true) ? "1" : "0");
         publishPreorderEnv();
         setPortEnv("PORT_OPTION_RENDER_SCALE", Integer.toString(getRenderScalePercent()));
+        setPortEnv("PORT_OPTION_UI_RESOLUTION", Integer.toString(getUiResolutionPercent()));
         setPortEnv("PORT_RESOLUTION_HEIGHT", Integer.toString(getResolutionHeight()));
         publishPortSettings();
         fpsLevel = startFpsLevel();
+        preferRefreshRate();
         super.onCreate(state);
+        getWindow().getDecorView().post(() -> {
+            if (!isFinishing() && !isDestroyed() && touch == null) addTouchControls();
+        });
+        audioRoutes = new AudioRoutes(this);
         nativeVirtualGamepad(portPrefs().getBoolean("phoneVibration", true));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         preferRefreshRate();
@@ -360,16 +398,88 @@ public final class GameActivity extends NativeActivity {
     }
 
     /** The retail Mooncrash menu action is intercepted before it can restart the game. */
-    public void onMooncrashUnavailable() {
+    public void onPreyUnavailable() { editionUnavailable(true); }
+    public void onMooncrashUnavailable() { editionUnavailable(false); }
+    private volatile boolean editionSwitchPending;
+    private String activeEdition;
+    private static native boolean nativeQuitForEdition();
+    private static native int nativeEditionQuitResult();
+    private static native int nativeCancelEditionQuit();
+    private static native boolean nativeEditionMainMenu();
+    private String deferredEdition;
+    private java.util.function.BooleanSupplier applyEditionSettings;
+
+    private boolean editionMenuAllowed() {
+        if (nativeEditionMainMenu()) return true;
+        android.widget.Toast.makeText(this, com.prey.staticrecomp.launcher.Texts.switchMainMenu(this), android.widget.Toast.LENGTH_LONG).show();
+        return false;
+    }
+
+    private void editionUnavailable(boolean prey) {
+        final String edition = prey ? "base" : "whiplash";
         runOnUiThread(() -> {
-            if (isFinishing() || isDestroyed() || (mooncrashDialog != null && mooncrashDialog.isShowing())) return;
+            if (!resumed) { deferredEdition = edition; return; }
+            if (!editionMenuAllowed()) return;
+            if (applyEditionSettings != null && !applyEditionSettings.getAsBoolean()) return;
+            if (editionSwitchPending || isFinishing() || isDestroyed() || (mooncrashDialog != null && mooncrashDialog.isShowing())) return;
             mooncrashDialog = new AlertDialog.Builder(this)
-                .setTitle("Prey: Mooncrash")
-                .setMessage(tr("The game is not installed and is not yet supported by this port.",
-                               "Игра не установлена и пока не поддерживается этим портом."))
-                .setPositiveButton(android.R.string.ok, null)
+                .setTitle(com.prey.staticrecomp.launcher.Texts.switchLabel(this, edition))
+                .setMessage(com.prey.staticrecomp.launcher.Texts.switchPrompt(this, edition))
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> new Thread(() -> {
+                    boolean installed = Launch.editionInstalled(this, edition);
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (!resumed) { deferredEdition = edition; return; }
+                        if (installed) switchEdition(edition);
+                        else mooncrashDialog = new AlertDialog.Builder(this)
+                            .setMessage(com.prey.staticrecomp.launcher.Texts.switchMissing(this, edition))
+                            .setPositiveButton(android.R.string.ok, (d, w) -> switchEdition(edition))
+                            .setNegativeButton(android.R.string.cancel, null).show();
+                    });
+                }, "edition-check").start())
+                .setNegativeButton(android.R.string.cancel, null)
                 .show();
         });
+    }
+
+    private void switchEdition(String edition) {
+        if (editionSwitchPending) return;
+        if (!resumed) { deferredEdition = edition; return; }
+        if (!editionMenuAllowed()) return;
+        try {
+            if (!Launch.switchEdition(this, edition)) return;
+            editionSwitchPending = true;
+            final long deadline = android.os.SystemClock.elapsedRealtime() + 20000;
+            uiHandler.post(new Runnable() {
+                boolean queued;
+                public void run() {
+                    if (!queued && Launch.editionQuitAcknowledged(GameActivity.this)) {
+                        if (!nativeQuitForEdition()) { rejectedEditionQuit(); return; }
+                        queued = true;
+                    }
+                    if (queued) {
+                        int result=nativeEditionQuitResult();
+                        if(result==2){Launch.editionQuitResult(GameActivity.this,true);return;}
+                        if(result<0){rejectedEditionQuit();return;}
+                    }
+                    if (android.os.SystemClock.elapsedRealtime() >= deadline || isDestroyed()) {
+                        cancelEditionQuit(); return;
+                    }
+                    uiHandler.postDelayed(this, 100);
+                }
+            });
+        } catch (RuntimeException error) { Log.e("PreyPort", "edition switch", error); }
+    }
+
+    private boolean cancelEditionQuit() {
+        boolean accepted = nativeCancelEditionQuit() == 2;
+        Launch.editionQuitResult(this, accepted);
+        if (!accepted) editionSwitchPending = false;
+        return accepted;
+    }
+    private void rejectedEditionQuit() {
+        if (cancelEditionQuit()) return;
+        if(resumed) android.widget.Toast.makeText(this, com.prey.staticrecomp.launcher.Texts.switchMainMenu(this), android.widget.Toast.LENGTH_LONG).show();
     }
 
     /** The game's Port settings row calls this from the native UI bridge. */
@@ -381,14 +491,28 @@ public final class GameActivity extends NativeActivity {
 
     /** Called on the guest thread. The exit import may end this process as soon as we return. */
     public int onGameExit(int code) {
+        ScreenshotCapture.awaitIdle();
         guestExited = true;
+        if (editionSwitchPending && nativeEditionQuitResult()==2) Launch.editionQuitResult(this,true);
         PreyLauncherChoices.recordExit(this, code);
         Log.i("PreyPort", "PREY_GAME_EXIT code=" + code);
-        finishAndRemoveTask();
+        if (editionSwitchPending) finish();
+        else if (getIntent().getBooleanExtra("frontend", false)) { moveTaskToBack(true); finish(); }
+        else finishAndRemoveTask();
         return 1;
     }
 
     private String tr(String en, String ru) { return russian ? ru : en; }
+    public boolean receiveScreenshot(int id, byte[] bytes, int width, int height, int channels, String edition, String metadata) {
+        return ScreenshotCapture.receive(id, bytes, width, height, channels, edition, metadata);
+    }
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_F12 || event.getKeyCode() == KeyEvent.KEYCODE_SYSRQ) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) ScreenshotCapture.request();
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
 
     private int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
 
@@ -450,11 +574,16 @@ public final class GameActivity extends NativeActivity {
     private void addTouchControls() {
         /* Window order is drawing order: the FPS counter under the touch controls, the tools on top. */
         fpsPanel = new android.widget.FrameLayout(this);
+        shaderProgress = new ShaderProgress(this);
+        android.widget.FrameLayout.LayoutParams progressParams = new android.widget.FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.RIGHT);
+        progressParams.rightMargin = dp(12);
+        fpsPanel.addView(shaderProgress, progressParams);
         WindowManager.LayoutParams fpsWindow = panel(-1, -1, Gravity.TOP | Gravity.START);
         fpsWindow.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         fpsWindow.y = dp(64);
         getWindowManager().addView(fpsPanel, fpsWindow);
         touch = new TouchControls(this, touchHost, true);
+        touch.focusChanged(hasWindowFocus());
         touch.setVisibility(View.GONE);
         touchWindow = panel(-1, -1, Gravity.FILL);
         touchWindow.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
@@ -577,14 +706,17 @@ public final class GameActivity extends NativeActivity {
         }
     }
 
-    private static native boolean nativeSplitVisible();
+    private static native int nativeSplitVisible();
+    private static native void nativeSplitFocus(boolean focused);
+    private static native boolean nativeSplitAction(int action, int steps, boolean repeat, int instance);
+    private int splitPanelInstance;
     private LinearLayout splitPanel;
     private View splitHeld;
     private int splitKey;
     private long splitDownAt, splitSubmittedAt;
 
     private boolean splitAvailable() {
-        return resumed && portDialogs == 0 && hasWindowFocus() && nativeSplitVisible()
+        return resumed && portDialogs == 0 && hasWindowFocus() && nativeSplitVisible() != 0
                 && android.os.SystemClock.uptimeMillis() - splitSubmittedAt > 250;
     }
 
@@ -602,15 +734,15 @@ public final class GameActivity extends NativeActivity {
             }
             long held = android.os.SystemClock.uptimeMillis() - splitDownAt;
             int steps = held < 1600 ? 1 : held < 3000 ? 10 : 100;
-            for (int i = 0; i < steps; i++) press(splitKey);
+            nativeSplitAction(splitKey == KeyEvent.KEYCODE_W ? 1 : 2, steps, true, splitPanelInstance);
             uiHandler.postDelayed(this, steps == 100 ? 200 : 100);
         }
     };
 
     private void endSplit(int key) {
+        if (!nativeSplitAction(key == KeyEvent.KEYCODE_ENTER ? 3 : 4, 1, false, splitPanelInstance)) return;
         splitSubmittedAt = android.os.SystemClock.uptimeMillis();
         showSplitControls(false);
-        press(key);
     }
 
     private void showSplitControls(boolean show) {
@@ -622,7 +754,10 @@ public final class GameActivity extends NativeActivity {
             }
             return;
         }
-        if (splitPanel != null) return;
+        int instance = nativeSplitVisible();
+        if (splitPanel != null && instance != splitPanelInstance) showSplitControls(false);
+        if (splitPanel != null || instance == 0) return;
+        splitPanelInstance = instance;
         String lang = Os.getenv("PORT_OPTION_GAME_LANGUAGE");
         if (lang == null || lang.isEmpty() || lang.equals("auto")) lang = Launch.language(this);
         String confirm = "Confirm", cancel = "Cancel";
@@ -657,7 +792,7 @@ public final class GameActivity extends NativeActivity {
         view.setBackground(background);
         view.setOnClickListener(v -> {
             if (!splitAvailable() || nativeUiMode() != 0) return;
-            if (repeats) press(key);
+            if (repeats) nativeSplitAction(key == KeyEvent.KEYCODE_W ? 1 : 2, 1, false, splitPanelInstance);
             else endSplit(key);
         });
         if (repeats) view.setOnTouchListener((v, event) -> {
@@ -695,7 +830,8 @@ public final class GameActivity extends NativeActivity {
         for (int id : android.view.InputDevice.getDeviceIds()) {
             android.view.InputDevice device = android.view.InputDevice.getDevice(id);
             if (device != null && !device.isVirtual() &&
-                    (device.getSources() & android.view.InputDevice.SOURCE_MOUSE) == android.view.InputDevice.SOURCE_MOUSE) return true;
+                    (device.supportsSource(android.view.InputDevice.SOURCE_MOUSE) ||
+                     device.supportsSource(android.view.InputDevice.SOURCE_MOUSE_RELATIVE))) return true;
         }
         return false;
     }
@@ -714,7 +850,7 @@ public final class GameActivity extends NativeActivity {
     private PortPreferences portPrefs() { return graphics; }
 
     /** Launcher option potato_graphics (port.json): in-game specs all Low, bilinear upscaling,
-     *  extra cvars below Low (win64.c prey_potato_args); Auto render scale is 20%. */
+     *  extra cvars below Low (win64.c prey_potato_args); render scale is independent. */
     private boolean potatoGraphics() {
         String value = null;
         try { if (launch != null) value = launch.option("potato_graphics"); }
@@ -810,6 +946,7 @@ public final class GameActivity extends NativeActivity {
         fps = com.prey.staticrecomp.launcher.FpsOverlay.create(this, Integer.toString(level), GameActivity::nativeFrameTimes,
             () -> Os.getenv("PORT_RENDERER"), () -> 0, null);
         if (fps != null) {
+            fps.setBottleneck(this::bottleneckLine);
             fpsPanel.addView(fps);
             fps.start();
         }
@@ -935,8 +1072,19 @@ public final class GameActivity extends NativeActivity {
     public int getResolutionHeight() { return prefInt(portPrefs(), "resolutionHeight", 0); }
     public int getRenderScalePercent() {
         int override = prefInt(portPrefs(), "render_scale", 0);
-        return override >= 20 && override <= 100 ? override : launcherRenderScale();
+        return GraphicsPreset.renderScale(launchRenderScale, override);
     }
+    public int getUiResolutionPercent() {
+        int saved = prefInt(portPrefs(), "ui_resolution", -1);
+        if (saved > 0) return validUiResolution(saved) ? saved : 0;
+        int value = 0;
+        try { value = Integer.parseInt(launchUiResolution); } catch (RuntimeException ignored) {}
+        return validUiResolution(value) ? value : 0;
+    }
+    private static boolean validUiResolution(int value) {
+        return value == 25 || value == 35 || value == 50 || value == 75 || value == 100;
+    }
+    private static final int[] UI_RESOLUTIONS = {0, 25, 35, 50, 75, 100};
     private static final int[] DISPLAY_HEIGHTS = {0, 720, 900, 1080};
 
     // Called synchronously by the two retail list widgets. Each edit also feeds
@@ -962,14 +1110,7 @@ public final class GameActivity extends NativeActivity {
         return next;
     }
     private int launcherRenderScale() {
-        String value = launchRenderScale;
-        if (value != null && !"auto".equals(value)) try {
-            int scale = Integer.parseInt(value);
-            if (scale >= 20 && scale <= 100) return scale;
-        } catch (NumberFormatException ignored) { }
-        if (potatoGraphics()) return 20;
-        android.view.Display.Mode mode = getWindowManager().getDefaultDisplay().getMode();
-        return nativeDefaultRenderScale((long) mode.getPhysicalWidth() * mode.getPhysicalHeight());
+        return GraphicsPreset.renderScale(launchRenderScale, 0);
     }
 
     private void showCheats(java.util.ArrayList<Integer> selected) {
@@ -981,7 +1122,23 @@ public final class GameActivity extends NativeActivity {
                 tr("Toggle infinite neuromods", "Переключить бесконечные нейромоды"),
                 tr("Toggle half speed", "Переключить замедление времени вдвое"),
                 tr("Give crafting materials", "Дать материалы для фабрикатора"),
-                tr("Restore full health", "Восстановить здоровье полностью")};
+                tr("Restore full health", "Восстановить здоровье полностью"),
+                tr("Travel: Ending", "Перейти: Финал"),
+                tr("Travel: Cargo Bay", "Перейти: Грузовой отсек"),
+                tr("Travel: Life Support", "Перейти: Жизнеобеспечение"),
+                tr("Travel: Power Plant", "Перейти: Электростанция"),
+                tr("Travel: Arboretum", "Перейти: Дендрарий"),
+                tr("Travel: Talos I Bridge", "Перейти: Мостик «Талоса-1»"),
+                tr("Travel: Deep Storage", "Перейти: Хранилище данных"),
+                tr("Travel: Crew Quarters", "Перейти: Жилая секция"),
+                tr("Travel: Character selection", "Перейти: Выбор персонажа"),
+                tr("Travel: Lobby", "Перейти: Холл"),
+                tr("Travel: Hardware Labs", "Перейти: Аппаратная лаборатория"),
+                tr("Travel: Psychotronics", "Перейти: Лаборатория психотроники"),
+                tr("Travel: Shuttle Bay", "Перейти: Отсек для шаттла"),
+                tr("Travel: Your Apartment", "Перейти: Ваши апартаменты"),
+                tr("Travel: G.U.T.S.", "Перейти: САГИТТа"),
+                tr("Travel: Talos I Exterior", "Перейти: Обшивка «Талоса-1»")};
         java.util.ArrayList<String> labels = new java.util.ArrayList<>();
         java.util.ArrayList<Integer> ids = new java.util.ArrayList<>();
         for (int i = 0; i < names.length; ++i) if ((available & (1 << i)) != 0) {
@@ -998,7 +1155,11 @@ public final class GameActivity extends NativeActivity {
                 message = nativeQueueCheat(id) ? tr("Command queued", "Команда в очереди") :
                         tr("Command unavailable", "Команда недоступна");
             } else {
-                selected.add(id);
+                // Stage ordinary cheats before a single final transition.
+                if (id >= 10) selected.removeIf(value -> value >= 10);
+                int at = 0;
+                while (at < selected.size() && selected.get(at) < 10) ++at;
+                selected.add(at, id);
                 message = tr("Press Apply to use cheat", "Нажмите «Применить», чтобы использовать чит");
             }
             android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show();
@@ -1027,6 +1188,11 @@ public final class GameActivity extends NativeActivity {
         int[] weaponButtons = {prefs.getBoolean("weaponButtons", false) ? 1 : 0};
         int[] allButtons = {prefs.getBoolean("showAllGameButtons", false) ? 1 : 0};
         int[] render = {prefs.getInt("render_scale", 0)};
+        int[] uiResolution = {0};
+        int uiChoice = prefInt(prefs, "ui_resolution", -1);
+        boolean[] uiResolutionEdited = {false};
+        for (int i = 1; i < UI_RESOLUTIONS.length; ++i)
+            if (UI_RESOLUTIONS[i] == uiChoice) uiResolution[0] = i;
         int[] controls = {Math.max(50, Math.min(150, prefs.getInt("touch_scale", 100)))};
         int[] counter = {fpsLevel > 0 ? 1 : 0};
         int[] look = {Math.round(100 * Math.max(.2f, Math.min(4, prefFloat(prefs, "touchSensitivity", 1))))};
@@ -1046,6 +1212,12 @@ public final class GameActivity extends NativeActivity {
                 () -> render[0] == 0 ? tr("Auto: ", "Авто: ") + launcherPercent + "%" : render[0] + "%", step -> {
                     int next = render[0] == 0 ? (step > 0 ? 20 : 100) : render[0] + 5 * step;
                     render[0] = next < 20 || next > 100 ? 0 : next;
+                });
+        String[] uiResolutionLabels = {tr("Launcher / Auto", "Лаунчер / Авто"), "25%", "35%", "50%", "75%", "100%"};
+        stepper(panel, tr("Interface resolution (restart)", "Разрешение интерфейса (после перезапуска)"),
+                () -> uiResolutionLabels[uiResolution[0]], step -> {
+                    uiResolution[0] = Math.floorMod(uiResolution[0] + step, uiResolutionLabels.length);
+                    uiResolutionEdited[0] = true;
                 });
         choice(panel, tr("Resolution (restart)", "Разрешение (после перезапуска)"), new String[]{tr("Display default", "Как у экрана"),
             "720p", "900p", "1080p"}, resolution);
@@ -1086,6 +1258,10 @@ public final class GameActivity extends NativeActivity {
                 () -> percent(strength[0]), step -> strength[0] = Math.max(10, Math.min(200, strength[0] + 10 * step)));
 
         heading(panel, tr("Game", "Игра"));
+        String otherEdition = "whiplash".equals(activeEdition) ? "base" : "whiplash";
+        if (nativeEditionMainMenu()) panel.addView(button(com.prey.staticrecomp.launcher.Texts.switchLabel(this, otherEdition),
+            () -> editionUnavailable("base".equals(otherEdition))));
+        else panel.addView(text(com.prey.staticrecomp.launcher.Texts.switchMainMenu(this), 13, 0xff9a9a9a));
         choice(panel, tr("Pre-order bonus (restart)", "Бонус за предзаказ (после перезапуска)"), onOff, preorder);
         java.util.ArrayList<Integer> selectedCheats = new java.util.ArrayList<>();
         View picker = button(tr("Choose cheat", "Выбрать чит"), () -> showCheats(selectedCheats));
@@ -1145,19 +1321,19 @@ public final class GameActivity extends NativeActivity {
         };
         footer.addView(button(tr("Touch layout", "Раскладка"), () -> openLayoutEditor(controls[0])), gap.get());
         footer.addView(button(tr("Cancel", "Отмена"), dialog::dismiss), gap.get());
-        footer.addView(button(tr("Apply", "Применить"), () -> {
+        java.util.function.BooleanSupplier applySettings = () -> {
             java.util.Map<String, String> launcherChoices = new java.util.HashMap<>();
             for (RunnableChoice choice : choices) choice.save(launcherChoices);
             String rendererProblem = com.prey.staticrecomp.launcher.PreyLauncherHooks.rendererProblem(this, launcherChoices.get("renderer"));
             if (rendererProblem != null) {
                 android.widget.Toast.makeText(this, rendererProblem, android.widget.Toast.LENGTH_LONG).show();
-                return;
+                return false;
             }
             // The launcher shows and exports the same FPS counter choice.
             if (counter[0] != (fpsLevel > 0 ? 1 : 0)) launcherChoices.put("fps_counter", Integer.toString(counter[0]));
             if (!PreyLauncherChoices.save(this, launcherChoices)) {
                 android.widget.Toast.makeText(this, tr("Could not save launcher choices", "Не удалось сохранить параметры запуска"), android.widget.Toast.LENGTH_LONG).show();
-                return;
+                return false;
             }
             PortPreferences.Editor edit = prefs.edit().putInt("touch_scale", controls[0])
                 .putString("fps_counter", Integer.toString(counter[0]))
@@ -1186,7 +1362,11 @@ public final class GameActivity extends NativeActivity {
                 .putInt("vibrationStrength", strength[0]);
             if (render[0] == 0) edit.remove("render_scale");
             else edit.putInt("render_scale", render[0]);
-            edit.apply();
+            if (uiResolutionEdited[0]) {
+                if (uiResolution[0] == 0) edit.remove("ui_resolution");
+                else edit.putInt("ui_resolution", UI_RESOLUTIONS[uiResolution[0]]);
+            }
+            if (!edit.commit()) return false;
             publishPreorderEnv();
             publishPortSettings();
             for (int id : selectedCheats) if (!nativeQueueCheat(id)) {
@@ -1205,10 +1385,13 @@ public final class GameActivity extends NativeActivity {
             if (vibration[0] == 0 && phoneVibrator != null) { phoneVibrator.cancel(); rumbleAmplitude = 0; }
             if (counter[0] != (fpsLevel > 0 ? 1 : 0)) applyFpsCounter(counter[0]);
             dialog.dismiss();
-        }), gap.get());
+            return true;
+        };
+        applyEditionSettings = applySettings;
+        footer.addView(button(tr("Apply", "Применить"), () -> applySettings.getAsBoolean()), gap.get());
         shell.addView(footer);
         dialog.setContentView(shell);
-        dialog.setOnDismissListener(d -> portDialogs = Math.max(0, portDialogs - 1));
+        dialog.setOnDismissListener(d -> { applyEditionSettings = null; portDialogs = Math.max(0, portDialogs - 1); });
         dialog.show();
         android.view.Window window = dialog.getWindow();
         if (window != null) {
@@ -1233,6 +1416,8 @@ public final class GameActivity extends NativeActivity {
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {
+        nativePadFocus(focused && resumed);
+        nativeSplitFocus(focused && resumed);
         if (!focused) showSplitControls(false);
         if (touch != null) touch.focusChanged(focused);
         super.onWindowFocusChanged(focused);
@@ -1241,7 +1426,14 @@ public final class GameActivity extends NativeActivity {
 
     @Override protected void onResume() {
         super.onResume();
+        ScreenshotCapture.active(this, true);
         resumed = true;
+        nativePadFocus(hasWindowFocus());
+        nativeSplitFocus(hasWindowFocus());
+        if (deferredEdition != null) {
+            String target = deferredEdition; deferredEdition = null;
+            uiHandler.post(() -> editionUnavailable("base".equals(target)));
+        }
         InputManager inputManager = getSystemService(InputManager.class);
         if (inputManager != null && !gamepadListenerRegistered) {
             inputManager.registerInputDeviceListener(gamepadListener, uiHandler);
@@ -1254,7 +1446,10 @@ public final class GameActivity extends NativeActivity {
     }
 
     @Override protected void onPause() {
+        ScreenshotCapture.active(this, false);
         resumed = false;
+        nativePadFocus(false);
+        nativeSplitFocus(false);
         InputManager inputManager = getSystemService(InputManager.class);
         if (inputManager != null && gamepadListenerRegistered) {
             inputManager.unregisterInputDeviceListener(gamepadListener);
@@ -1265,11 +1460,14 @@ public final class GameActivity extends NativeActivity {
         if (phoneVibrator != null) { phoneVibrator.cancel(); rumbleAmplitude = 0; }
         if (touch != null) touch.release();
         if (fps != null) fps.stop();
+        if (shaderProgress != null) shaderProgress.update(false);
         nativeAudioPaused(true);
         super.onPause();
     }
 
     @Override protected void onDestroy() {
+        if (audioRoutes != null) audioRoutes.close();
+        ScreenshotCapture.destroy(this);
         showSplitControls(false);
         if (layoutEditor != null) { layoutEditor.dismiss(); layoutEditor = null; }
         if (fps != null) fps.stop();
@@ -1280,8 +1478,7 @@ public final class GameActivity extends NativeActivity {
             getWindowManager().removeViewImmediate(touch);
         }
         super.onDestroy();
-        // A returned guest entry point leaves its native globals and helper threads behind.
-        if (guestExited) android.os.Process.killProcess(android.os.Process.myPid());
+        // The native exit path flushes and uses _exit; do not race it with SIGKILL here.
     }
 
     @Override public void onBackPressed() {

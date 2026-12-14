@@ -16,7 +16,7 @@
 
 #include "rdvk_memory.h"
 
-#define RDVK_ABI 108
+#define RDVK_ABI 110
 #define RDVK_HOOK_MAX 256
 #define RDVK_SENTINEL UINT64_C(0xE6100000)
 #define RDVK_SENTINEL_BYTES UINT64_C(0x100000)
@@ -60,6 +60,9 @@ typedef struct rdvk_host {
     rdvk_memory_stats *memory_stats;
     uint64_t (*warm_little)(int pin);
     int (*world_drawing)(void);   /* 1 while recent frames drew the world */
+    uint32_t (*screenshot_take)(void);
+    int (*screenshot_valid)(uint32_t);
+    void (*screenshot_pixels)(uint32_t, const unsigned char*, size_t, unsigned, unsigned, unsigned, const char*);
 } rdvk_host;
 
 typedef struct rdvk_library {
@@ -71,6 +74,8 @@ typedef struct rdvk_library {
     /* A d3d11.dll / dxgi.dll export called by the guest (D3D11CreateDevice, CreateDXGIFactory1...):
      * 1 when handled, the result in rax. */
     int (*import_call)(CPU *c, const char *dll, const char *name);
+    void (*clean_exit)(void);
+    void (*screenshot_retire)(void);
 } rdvk_library;
 
 #ifdef __cplusplus
@@ -82,6 +87,8 @@ const rdvk_library *prey_rdvk_library(void);
 int prey_rdvk_active(void);
 int prey_rdvk_dispatch(CPU *c, uint64_t target);
 int prey_rdvk_import(CPU *c, const char *dll, const char *name);
+void prey_rdvk_clean_exit(void);
+void prey_rdvk_screenshot_retire(void);
 #ifdef __cplusplus
 }
 #endif

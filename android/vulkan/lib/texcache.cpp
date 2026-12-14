@@ -143,7 +143,8 @@ std::string env(const char* name) { const char* v = getenv(name); return v ? v :
 
 void load_cache() {
     std::string root = env("PORT_TEXTURE_CACHE_ROOT");
-    const std::string game = env("PORT_PART_GAME");
+    const std::string active = env("PREY_ACTIVE_GAME_ROOT");
+    const std::string game = active.empty() ? env("PORT_PART_GAME") : active;
     if (root.empty()) root = game;
     if (root.empty()) { log("RDVK_TEXCACHE no cache folder (PORT_TEXTURE_CACHE_ROOT and PORT_PART_GAME unset)"); return; }
     const std::string folder = root + "/" + FOLDER;

@@ -6,8 +6,17 @@
 #include "prey_boot.h"
 #include "prey_platform.h"
 #include "prey_ws2.h"
-#include "recomp_dispatch.h"
-#include "recomp_hosted.h"
+#include "prey_edition.h"
+#define HLE_BASE 0xE5E30000ull
+#define HLE_STRIDE 8
+uint32_t prey_import_count;
+#define HLE_COUNT prey_import_count
+#define HLE_SENTINEL(i) (HLE_BASE + (uint64_t)(i) * HLE_STRIDE)
+#define recomp_dispatch_count (prey_edition()->dispatch_count)
+#define recomp_dispatch_table (prey_edition()->dispatch_table)
+#define recomp_imports (prey_edition()->imports)
+#define recomp_hosted (prey_edition()->hosted)
+#define RECOMP_HOSTED_COUNT (prey_edition()->hosted_count)
 #include "win64.h"
 #include "win64_environment.h"
 #include "win64_kernel.h"
@@ -35,6 +44,8 @@
 #include <android/native_window.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/syscall.h>
 #include <math.h>
 #include <stdarg.h>
 #include <inttypes.h>
@@ -58,14 +69,13 @@
 #endif
 
 #define ORIGINAL_BASE UINT64_C(0x180000000)
-#define DLL_ENTRY_RVA 0x1b77fd4u
-#define ENTRY_MAIN UINT64_C(0x1800a8ce0)
-#define IMAGE_BYTES 0x2e1d000u
+#define DLL_ENTRY_RVA (prey_edition()->dll_entry_rva)
+#define ENTRY_MAIN (prey_edition()->entry_main)
+uint32_t prey_image_bytes;
+#define IMAGE_BYTES prey_image_bytes
 #define MAX_IMAGE (64u * 1024u * 1024u)
 #define STACK_BYTES (8u * 1024u * 1024u)
 #define TEB_BYTES 0x2000u
-#define BASE_SHA256 "7d6e322f61b28331095a400f0ba5f09bd9a39c57bf993602285dd6acb05311a7"
-#define WHIPLASH_SHA256 "f2b778478cb96eb12b691a0afaaea9f0c3f72753c1547ffbb1579308a214c113"
 
 int64_t g_image_delta;
 extern uint64_t es3_eh_image_base;
@@ -85,8 +95,8 @@ static int recent_on;
 /* Per import slot: its direct handler once known (win64_import_fast), and call counts for
  * debug.prey.importstats=1 (PREY_IMPORT_STATS every 4M import calls). */
 int (*win64_import_fast(const char *dll, const char *name))(CPU *);
-static int (*hle_fast[HLE_COUNT])(CPU *);
-static uint64_t hle_calls[HLE_COUNT];
+static int (*hle_fast[4096])(CPU *);
+static uint64_t hle_calls[4096];
 static int import_stats_on;
 
 static _Noreturn void fail(int code, const char *format, ...) {
@@ -104,37 +114,38 @@ static _Noreturn void fail(int code, const char *format, ...) {
 _Thread_local CPU *prey_cpu;
 static uintptr_t prey_native_base;
 
+/* Fixed little-endian uint64_t record in prey-fault.raw (216 bytes).
+ * PREYFLT1, signal, si_code, address, native PC/LR/SP, native library base,
+ * Linux TID, CPU-present, guest RIP, then RAX/RCX/RDX/RBX/RSP/RBP/RSI/RDI,
+ * R8..R15. Open once before installing handlers; offline tools symbolize PCs.
+ * No stdio locks, guest stack probing, formatting or loader calls on a fault. */
+static int prey_fault_fd = -1;
 static void prey_fault_handler(int sig, siginfo_t *info, void *unused) {
     CPU *c = prey_cpu;
-    uintptr_t addr = info ? (uintptr_t)info->si_addr : 0;
+    uint64_t record[27] = {UINT64_C(0x31544c4659455250), (uint64_t)sig};
+    record[2] = info ? (uint64_t)(int64_t)info->si_code : 0;
+    record[3] = info ? (uintptr_t)info->si_addr : 0;
 #ifdef __aarch64__
-    if (unused && prey_native_base) {
-        const ucontext_t *ctx=unused;
-        fprintf(stderr,"PREY_FAULT_NATIVE pc=0x%" PRIxPTR " offset=0x%" PRIxPTR "\n",
-                (uintptr_t)ctx->uc_mcontext.pc, (uintptr_t)ctx->uc_mcontext.pc-prey_native_base);
+    if (unused) {
+        const ucontext_t *ctx = unused;
+        record[4] = ctx->uc_mcontext.pc;
+        record[5] = ctx->uc_mcontext.regs[30];
+        record[6] = ctx->uc_mcontext.sp;
     }
+#else
+    (void)unused;
 #endif
+    record[7] = prey_native_base;
+    record[8] = (uint64_t)syscall(SYS_gettid);
+    record[9] = c != NULL;
     if (c) {
-        fprintf(stderr,
-            "STOP guest fault sig=%d addr=0x%" PRIxPTR
-            " rip=0x%" PRIx64
-            " rax=0x%" PRIx64 " rcx=0x%" PRIx64 " rdx=0x%" PRIx64
-            " rbx=0x%" PRIx64 " rsi=0x%" PRIx64 " rdi=0x%" PRIx64
-            " r8=0x%" PRIx64 " r9=0x%" PRIx64 " r10=0x%" PRIx64
-            " r11=0x%" PRIx64 " r12=0x%" PRIx64 " r14=0x%" PRIx64
-            " r15=0x%" PRIx64 "\n",
-            sig, addr, c->rip, c->rax, c->rcx, c->rdx, c->rbx, c->rsi, c->rdi,
-            c->r8, c->r9, c->r10, c->r11, c->r12, c->r14, c->r15);
-        if (c->rsp >= stack_lo && c->rsp <= stack_hi && stack_hi - c->rsp >= 8) {
-            fprintf(stderr, "PREY_FAULT_STACK rsp=0x%" PRIx64, c->rsp);
-            for (unsigned i=0; i<24 && stack_hi-c->rsp >= (i+1)*8; ++i)
-                fprintf(stderr, " 0x%" PRIx64, rd64(c->rsp+i*8));
-            fputc('\n', stderr);
-        }
-    } else {
-        fprintf(stderr, "STOP guest fault sig=%d addr=0x%" PRIxPTR " cpu=0\n", sig, addr);
+        record[10] = c->rip;
+        record[11] = c->rax; record[12] = c->rcx; record[13] = c->rdx; record[14] = c->rbx;
+        record[15] = c->rsp; record[16] = c->rbp; record[17] = c->rsi; record[18] = c->rdi;
+        record[19] = c->r8; record[20] = c->r9; record[21] = c->r10; record[22] = c->r11;
+        record[23] = c->r12; record[24] = c->r13; record[25] = c->r14; record[26] = c->r15;
     }
-    fflush(stderr);
+    if (prey_fault_fd >= 0) (void)write(prey_fault_fd, record, sizeof record);
     _Exit(71);
 }
 
@@ -145,6 +156,12 @@ void prey_audio_restore_missing(void) {
 }
 
 static void prey_fault_install(void) {
+    char path[1024];
+    const char *dir = getenv("PREY_PORT_DIR");
+    if (!dir || !*dir) dir = "/data/data/com.prey.staticrecomp/files";
+    snprintf(path, sizeof path, "%s/prey-fault.raw", dir);
+    prey_fault_fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0660);
+    if (prey_fault_fd < 0) fprintf(stderr,"PREY_FAULT raw_open_failed=%d\n",errno);
     Dl_info native={0};
     if (dladdr((void *)prey_fault_handler,&native)) prey_native_base=(uintptr_t)native.dli_fbase;
     struct sigaction action;
@@ -412,16 +429,16 @@ static void log_missing(const CPU *c, uint64_t target) {
 }
 
 #define MAIN_BUCKET_SHIFT 12u
-#define MAIN_BUCKET_COUNT ((IMAGE_BYTES + ((1u << MAIN_BUCKET_SHIFT) - 1u)) >> MAIN_BUCKET_SHIFT)
+#define MAIN_BUCKET_COUNT ((MAX_IMAGE + ((1u << MAIN_BUCKET_SHIFT) - 1u)) >> MAIN_BUCKET_SHIFT)
 static uint32_t main_bucket_index[MAIN_BUCKET_COUNT + 1];
 static int main_bucket_ready;
 #define LOOKUP_CACHE_SLOTS 32768u
 static _Atomic uint64_t lookup_cache[LOOKUP_CACHE_SLOTS];
-static char lookup_anchor_byte;
-static intptr_t lookup_anchor(void) { return (intptr_t)(uintptr_t)&lookup_anchor_byte; }
-void (*prey_switch_block(uint64_t target))(CPU *);
-void prey_switch_tail_self_test(void);
-void (*prey_native_block(uint64_t target))(CPU *);   /* prey_native.c: opt-in native kernels */
+intptr_t prey_lookup_anchor; /* Edition-local code anchor; cache words remain 8 bytes. */
+static intptr_t lookup_anchor(void) { return prey_lookup_anchor; }
+#define prey_switch_block (prey_edition()->switch_block)
+#define prey_switch_tail_self_test (prey_edition()->switch_self_test)
+PreyGuestFn (*prey_native_lookup)(uint64_t); /* Bound once to the edition kernel lookup. */
 void prey_lua_protected(CPU *c);
 void prey_flat_open(CPU *c);
 void prey_flat_read(CPU *c);
@@ -435,10 +452,11 @@ void prey_bink_init(CPU *c);
 int prey_bink_import(CPU *c, uint64_t target);
 void (*prey_bink_lookup(uint64_t target))(CPU *);
 void prey_force_feedback_event(CPU *c);   /* prey_input_bridge.c */
-void (*prey_extra_block(uint64_t va))(CPU *);   /* prey_extra_lifted.c (tools/lift_extras.py) */
+#define prey_extra_block (prey_edition()->extra_block)
+/* generated/host/prey_extra_lifted.c (tools/lift_extras.py) */
 
 static void (*image_lookup(uint64_t target))(CPU *) {
-    uint32_t lo = 0, hi = recomp_dispatch_count;
+    uint32_t lo = 0, hi;
     unsigned cache_slot = 0;
     uint64_t cache_tag = 0;
     void (*function)(CPU *) = NULL;
@@ -455,19 +473,34 @@ static void (*image_lookup(uint64_t target))(CPU *) {
             lo = main_bucket_index[bucket];
             hi = main_bucket_index[bucket + 1];
         }
+    } else hi = recomp_dispatch_count;
+
+    if (target == prey_edition()->ui.display) { extern void prey_ui_display(CPU *); function = prey_ui_display; }
+    else if (target == prey_edition()->ui.command_playback) { extern void prey_ui_command_playback(CPU *); function = prey_ui_command_playback; }
+    else if (target == prey_edition()->ui.playback) { extern void prey_ui_playback(CPU *); function = prey_ui_playback; }
+    else if (target == prey_edition()->glyph.address[0]) { extern void prey_ui_glyph_select(CPU *); function = prey_ui_glyph_select; }
+    else if (target == prey_edition()->glyph.address[1]) { extern void prey_ui_glyph_batch(CPU *); function = prey_ui_glyph_batch; }
+    else if (target == prey_edition()->glyph.address[2]) { extern void prey_ui_glyph_validate(CPU *); function = prey_ui_glyph_validate; }
+    else if (target == prey_edition()->addresses.lua_protected_call) function = prey_lua_protected;
+    else if (target == prey_edition()->addresses.fscommand) function = prey_fscommand;
+    else if (target == prey_edition()->addresses.force_feedback) function = prey_force_feedback_event;
+    else if (target == prey_edition()->addresses.movie_open && prey_edition()->addresses.movie_file_vtable) function = prey_flat_open;
+    else if (target == prey_edition()->addresses.movie_get_ascii && prey_edition()->originals.movie_argument) function = prey_movie_get_ascii;
+    else if (target == prey_edition()->addresses.options_dropdown && prey_edition()->originals.options_dropdown) function = prey_options_dropdown;
+    else if (!prey_edition_is_base() && target == prey_edition()->addresses.sized_free_thunk) {
+        extern void prey_sized_free(CPU *); function = prey_sized_free;
     }
-    switch (target) {
-    case UINT64_C(0x180D36C80): function=prey_lua_protected; break;
-    case UINT64_C(0x1819209E0): function=prey_flat_open; break;
-    case UINT64_C(0x180E8F040): function=prey_flat_read; break;
-    case UINT64_C(0x180E8EE30): function=prey_flat_destroy; break;
-    case UINT64_C(0x1819661D0): function=prey_movie_get_ascii; break;
-    case UINT64_C(0x181395FF0): function=prey_options_dropdown; break;
-    case UINT64_C(0x1802FC410): function=prey_fscommand; break;
-    case UINT64_C(0x1809D6350): function=prey_force_feedback_event; break;
-    default: function=prey_switch_block(target); break;
+    else if (!prey_edition_is_base() && target == prey_edition()->addresses.occlusion_first) {
+        extern void prey_occlusion_first(CPU *); function = prey_occlusion_first;
     }
-    if (!function) function = prey_native_block(target);
+    else if (!prey_edition_is_base() && target == prey_edition()->addresses.occlusion_second) {
+        extern void prey_occlusion_second(CPU *); function = prey_occlusion_second;
+    }
+    else if (!prey_edition_is_base()) function = NULL;
+    else if (target == prey_edition()->addresses.movie_read) function = prey_flat_read;
+    else if (target == prey_edition()->addresses.movie_destroy) function = prey_flat_destroy;
+    else function = prey_switch_block(target);
+    if (!function) function = prey_native_lookup(target);
     if (!function) {
         while (lo < hi) {
             uint32_t mid = lo + (hi - lo) / 2;
@@ -486,7 +519,8 @@ static void (*image_lookup(uint64_t target))(CPU *) {
 }
 
 /* Indirect guest calls (tools/direct_calls.py: `{ static uint64_t _site; dispatch_site(c, _ct, &_site); }`).
- * One word per call site: (image offset of the target + 1) << 32 | (lifted function - anchor).  A
+ * One word per call site: (image offset of the target + 1) << 32 | (lifted function - site).
+ * The static site lives inside the edition library, so ASLR distance from common is irrelevant. A
  * hit calls the lifted body as dispatch() would for a plain target; a miss runs dispatch() and then
  * remembers the target if the host does not handle it (recomp_hosted.h is the list the direct-call
  * rewrite uses too) and no hosted block replaces it.  The word is written whole, so a reader on
@@ -494,11 +528,13 @@ static void (*image_lookup(uint64_t target))(CPU *) {
 /* Open-addressing set of recomp_hosted (filled before any guest code runs): the binary search it
  * replaces was ~25 % of dispatch_site's own time in the Lobby fight (every miss of a polymorphic
  * site and every call of a hosted target ran it). */
-#define HOSTED_SLOTS 4096u
+/* A freshly scanned base host now includes the hot-kernel lifted fragments.
+ * Leave room for those addresses; older production descriptors remain valid. */
+#define HOSTED_SLOTS 16384u
 static uint64_t hosted_set[HOSTED_SLOTS];
-static unsigned hosted_slot(uint64_t va) { return (unsigned)((va * UINT64_C(0x9E3779B97F4A7C15)) >> 52) & (HOSTED_SLOTS - 1u); }
-__attribute__((constructor)) static void hosted_set_init(void) {
-    _Static_assert(RECOMP_HOSTED_COUNT * 2 < HOSTED_SLOTS, "hosted_set too small");
+static unsigned hosted_slot(uint64_t va) { return (unsigned)((va * UINT64_C(0x9E3779B97F4A7C15)) >> 50) & (HOSTED_SLOTS - 1u); }
+static void hosted_set_init(void) {
+    if (RECOMP_HOSTED_COUNT * 2 >= HOSTED_SLOTS) stop("hosted_set too small");
     for (size_t i = 0; i < RECOMP_HOSTED_COUNT; ++i) {
         unsigned s = hosted_slot(recomp_hosted[i]);
         while (hosted_set[s] && hosted_set[s] != recomp_hosted[i]) s = (s + 1) & (HOSTED_SLOTS - 1u);
@@ -513,16 +549,15 @@ static int hosted_target(uint64_t va) {
         if (!v) return 0;
     }
 }
-void prey_android_mooncrash_unavailable(void);
-
 /* Only the retail shell's two call sites are virtualized. Steam ownership and
  * DLC installation remain unchanged; the menu action cannot restart into Whiplash. */
 static inline int prey_mooncrash_menu_call(CPU *c) {
     if (c->rdx == UINT64_C(0x5423956B5A25B645) && return_pc(c) == UINT64_C(0x18138C31E)) {
         c->rax = 1;             /* Use the Play Mooncrash entry rather than Buy. */
     } else if (c->rdx == GVA(0x181E2C440) && return_pc(c) == UINT64_C(0x18138AF7C)) {
-        fprintf(stderr, "PREY_MOONCRASH launch blocked: not installed\n");
+        extern void prey_android_mooncrash_unavailable(void);
         prey_android_mooncrash_unavailable();
+        fprintf(stderr, "PREY_MOONCRASH select Mooncrash in launcher Edition card\n");
         c->rax = 0;
     } else return 0;
     c->rsp += 8;
@@ -548,13 +583,14 @@ static void queue_shell_preload(CPU *c) {
 }
 
 void dispatch_site(CPU *c, uint64_t target, uint64_t *site) {
+
     if (__builtin_expect(c->rdx == c->rsp + 0x50, 0) && return_pc(c) == UINT64_C(0x1811A07E1))
         queue_shell_preload(c);
     if (prey_mooncrash_menu_call(c)) return;
     uint64_t offset = target - ORIGINAL_BASE;
     uint64_t entry = __atomic_load_n(site, __ATOMIC_RELAXED);
-    if (entry && offset < IMAGE_BYTES && (uint32_t)(entry >> 32) == (uint32_t)(offset + 1)) {
-        void (*function)(CPU *) = (void (*)(CPU *))(uintptr_t)(lookup_anchor() + (intptr_t)(int32_t)(uint32_t)entry);
+    if (entry && offset < MAX_IMAGE && (uint32_t)(entry >> 32) == (uint32_t)(offset + 1)) {
+        void (*function)(CPU *) = (void (*)(CPU *))(uintptr_t)((intptr_t)(uintptr_t)site + (intptr_t)(int32_t)(uint32_t)entry);
         c->rip = target;
         function(c);
         return;
@@ -566,7 +602,7 @@ void dispatch_site(CPU *c, uint64_t target, uint64_t *site) {
     if (entry && offset < IMAGE_BYTES && !hosted_target(target) && !prey_switch_block(target)) {
         void (*function)(CPU *) = image_lookup(target);
         if (function) {
-            intptr_t delta = (intptr_t)(uintptr_t)function - lookup_anchor();
+            intptr_t delta = (intptr_t)(uintptr_t)function - (intptr_t)(uintptr_t)site;
             if (delta >= INT32_MIN && delta <= INT32_MAX)
                 __atomic_store_n(site, ((offset + 1) << 32) | (uint32_t)(int32_t)delta, __ATOMIC_RELAXED);
             c->rip = target;
@@ -578,7 +614,7 @@ void dispatch_site(CPU *c, uint64_t target, uint64_t *site) {
     if (offset >= IMAGE_BYTES || hosted_target(target) || prey_switch_block(target)) return;
     void (*function)(CPU *) = image_lookup(target);
     if (!function) return;
-    intptr_t delta = (intptr_t)(uintptr_t)function - lookup_anchor();
+    intptr_t delta = (intptr_t)(uintptr_t)function - (intptr_t)(uintptr_t)site;
     if (delta < INT32_MIN || delta > INT32_MAX) return;
     __atomic_store_n(site, ((offset + 1) << 32) | (uint32_t)(int32_t)delta, __ATOMIC_RELAXED);
 }
@@ -802,7 +838,7 @@ static void prey_dec_ret_self_test(void) {
  * zero-length path the same function already takes (skip the token loop). */
 static char prey_empty_body[1];
 
-static void prey_http_body_guard(CPU *c) {
+void prey_http_body_guard(CPU *c) {
     uint64_t body;
     if (!c || !c->rdx) return;
     body = rd64(c->rdx + 8);
@@ -858,7 +894,7 @@ static void prey_half_tick(CPU *c) {
         fflush(stderr);
         _Exit(73);
     }
-    sum = rdss(c->rcx + 0x160ull) + rdss(GVA(0x181C7EB24));
+    sum = rdss(c->rcx + 0x160ull) + rdss(GVA(prey_edition()->addresses.float_half));
     sse_load_ss(&c->xmm[0], sum);
     wrss(c->rcx + 0x160ull, c->xmm[0].f32[0]);
     SET32(c->rax, 0xffffffffu);
@@ -884,7 +920,7 @@ static void prey_half_tick_self_test(void) {
     memcpy(object + 0x160, &first, 4);
     bits = 7;
     memcpy(object + 0x164, &bits, 4);
-    constant = rdss(GVA(0x181C7EB24));
+    constant = rdss(GVA(prey_edition()->addresses.float_half));
     memset(&c, 0, sizeof c);
     memset(stack, 0, sizeof stack);
     c.rsp = (uint64_t)(uintptr_t)&stack[4];
@@ -1022,7 +1058,7 @@ static int dispatch_image(CPU *c, uint64_t target) {
         return 1;
     }
     /* A jump-table arm during load lands in the middle of the split range. */
-    if (target == UINT64_C(0x181455A88)) {
+    if (prey_edition_is_base() && target == UINT64_C(0x181455A88)) {
         static const unsigned char code[] = {0xf6,0x42,0x08,0x04,0x74,0x09,0x48,0x8d,0x4d,0x58,
             0xe8,0xc9,0xae,0xff,0xff,0x48,0x8b,0xce,0xe8,0xb1,0x07,0x00,0x00,0xe9,0x66,0xff,0xff,0xff};
         if (memcmp(win64_pointer(target, sizeof code, 0), code, sizeof code)) return 0;
@@ -1039,7 +1075,7 @@ static int dispatch_image(CPU *c, uint64_t target) {
         return 1;
     }
     /* Load Game's confirmation callbacks are leaf thunks omitted by .pdata. */
-    if (target == UINT64_C(0x1813A7C70) || target == UINT64_C(0x1813A7C80)) {
+    if (prey_edition_is_base() && (target == UINT64_C(0x1813A7C70) || target == UINT64_C(0x1813A7C80))) {
         static const unsigned char confirm[] = {0xb2,0x01,0xe9,0x79,0xdd,0xff,0xff};
         static const unsigned char cancel[] = {0x33,0xd2,0xe9,0x69,0xdd,0xff,0xff};
         int accept = target == UINT64_C(0x1813A7C70);
@@ -1219,8 +1255,8 @@ static __attribute__((noinline)) void log_load_probe(const CPU *c, uint64_t targ
         uint64_t gnet = 0;
         if (ctors >= 4) return;
         ++ctors;
-        if (prey_page_readable(GVA(0x18224D990)))
-            gnet = rd64(GVA(0x18224D990));
+        if (prey_page_readable(GVA(prey_edition()->addresses.network)))
+            gnet = rd64(GVA(prey_edition()->addresses.network));
         fprintf(stderr, "PREY_CTOR rcx=0x%" PRIx64 " gnet=0x%" PRIx64 "\n", c->rcx, gnet);
         fflush(stderr);
         return;
@@ -1271,8 +1307,8 @@ static __attribute__((noinline)) void log_load_probe(const CPU *c, uint64_t targ
                 if (sess > 0x10000ull && prey_page_readable(sess + 0xD8ull))
                     sflags = rd32(sess + 0xD8ull);
             }
-            if (prey_page_readable(GVA(0x18224D990)))
-                gnet = rd64(GVA(0x18224D990));
+            if (prey_page_readable(GVA(prey_edition()->addresses.network)))
+                gnet = rd64(GVA(prey_edition()->addresses.network));
             fprintf(stderr, "PREY_CTX_ENTER flags=0x%x host=%.48s level=%.48s rules=%.48s"
                     " pair=0x%" PRIx64 " ctx=0x%" PRIx64 " ok=%d net=0x%" PRIx64
                     " sess=0x%" PRIx64 " sflags=0x%x gnet=0x%" PRIx64 "\n",
@@ -1431,7 +1467,6 @@ static __attribute__((noinline)) void log_xa_site(const CPU *c, uint64_t saved_r
  * eax==1 path. c1-40 left 7E at 0. c1-41 forced 7E and 7C together and still
  * never created the window. The stub still returns 2 so the node is kept,
  * and 22E50's result is reported to 1A980 as 1 so the success tail runs. */
-static int xa_keep_pending;
 
 static __attribute__((noinline)) void log_xa_keep(const char *what, uint64_t caller, uint64_t rax) {
     static int n;
@@ -1456,7 +1491,8 @@ static int bank_vtable(uint64_t object, uint64_t *vt_out) {
     uint64_t vt;
     if (object <= 0x10000ull) return 0;
     vt = rd64(object);
-    if (vt != UINT64_C(0x181EC7930) && vt != UINT64_C(0x181EC78E8)) return 0;
+    if (vt != prey_edition()->addresses.bank_live_vtable &&
+        vt != prey_edition()->addresses.bank_base_vtable) return 0;
     *vt_out = vt;
     return 1;
 }
@@ -1490,7 +1526,7 @@ static void prey_bank_prepare(CPU *c) {
     comp = c->rdx;
     rcx = c->rcx;
     param = win64_threads_bank_parameter();
-    global_bank = rd64(GVA(0x182C36788));
+    global_bank = rd64(GVA(prey_edition()->addresses.audio_bank));
     bank = vt = event = wake = 0;
     count = cmd = 0;
     post = -1;
@@ -1500,10 +1536,10 @@ static void prey_bank_prepare(CPU *c) {
         int rcx_ok = bank_vtable(rcx, &rcx_vt);
         int param_ok = bank_vtable(param, &param_vt);
         int rcx_state = 0, param_state = 0;
-        event = rd64(comp + 8);
+        event = rd64(comp + prey_edition()->offsets.bank_completion_event);
         cmd = rd32(comp);
-        if (rcx_ok) rcx_wake = rd64(rcx + 0x1318);
-        if (param_ok) param_wake = rd64(param + 0x1318);
+        if (rcx_ok) rcx_wake = rd64(rcx + prey_edition()->offsets.bank_wake);
+        if (param_ok) param_wake = rd64(param + prey_edition()->offsets.bank_wake);
         /* A wake equal to the completion handle must not be signaled. */
         if (rcx_wake && rcx_wake != event) rcx_state = win64_kernel_event_state(rcx_wake);
         if (param != rcx && param_wake && param_wake != event)
@@ -1518,7 +1554,7 @@ static void prey_bank_prepare(CPU *c) {
             bank = param; vt = param_vt; wake = param_wake; waiting = param_state;
         }
         if (bank) {
-            count = rd32(bank + 0x1370);
+            count = rd32(bank + prey_edition()->offsets.bank_count);
             if (waiting == 1 && wake && wake != event)
                 post = win64_kernel_set_event(wake) ? 3 : 4;
             else if (wake == event)
@@ -1529,7 +1565,7 @@ static void prey_bank_prepare(CPU *c) {
                 post = 5;
         }
     }
-    bank_cs_depth = bank ? win64_critical_release_depth(GVA(0x182C36828)) : 0;
+    bank_cs_depth = bank ? win64_critical_release_depth(GVA(prey_edition()->addresses.audio_bank_critical_section)) : 0;
     thread[0] = 0;
 #if defined(__ANDROID__)
     if (pthread_getname_np(pthread_self(), thread, sizeof thread) != 0) thread[0] = 0;
@@ -1592,9 +1628,35 @@ static __attribute__((noinline)) void import_stats_tick(size_t slot) {
                 hle_fast[top[k]] != NULL, recomp_imports[top[k]].dll, recomp_imports[top[k]].name);
 }
 
+/* Common Wwise IOThread keep-alive, used by dispatch and edition wrappers. */
+int prey_audio_keep_begin(CPU *c, uint64_t ret, uint64_t *head) {
+    const PreyEditionAddresses *a = &prey_edition()->addresses;
+    *head = 0;
+    if (!a->audio_io_thread || !a->audio_device_list) return 0;
+    if (rd64(GVA(a->audio_io_thread))) {
+        c->rax = 0; c->rsp += 8;
+        log_xa_keep("alive", ret, c->rax);
+        return 1;
+    }
+    *head = rd64(GVA(a->audio_device_list));
+    if (*head > 0x10000ull) {
+        wr64(GVA(a->audio_device_list), 0);
+        log_xa_keep("spawn", ret, *head);
+    }
+    return 0;
+}
+void prey_audio_keep_end(uint64_t head) {
+    if (head > 0x10000ull) wr64(GVA(prey_edition()->addresses.audio_device_list), head);
+}
+void prey_audio_keep_alive(CPU *c, PreyGuestFn original) {
+    uint64_t head;
+    if (prey_audio_keep_begin(c, return_pc(c), &head)) return;
+    original(c);
+    prey_audio_keep_end(head);
+}
+
 int prey_rdvk_dispatch(CPU *c, uint64_t target);
 void dispatch(CPU *c, uint64_t target) {
-    if (prey_mooncrash_menu_call(c)) return;
     /* Hot paths first: the native renderer's COM methods (D3D11/DXGI vtables of libprey_rdvk.so)
      * and imports that already have a direct handler.  Everything below the fast paths is
      * diagnostics and repairs keyed on image targets or on startup call sites (window init, module
@@ -1604,12 +1666,13 @@ void dispatch(CPU *c, uint64_t target) {
     if (__builtin_expect(!init_depth, 1)) {
         if (target - UINT64_C(0xE6100000) < UINT64_C(0x100000)) {   /* RDVK_SENTINEL range */
             if (prey_rdvk_dispatch(c, target)) { c->rsp += 8; return; }
-        } else if (target - HLE_BASE < (uint64_t)HLE_COUNT * HLE_STRIDE && !((target - HLE_BASE) % HLE_STRIDE) &&
+        } else if (target - HLE_BASE < sizeof(hle_fast) / sizeof(hle_fast[0]) * HLE_STRIDE && !((target - HLE_BASE) % HLE_STRIDE) &&
                    !import_stats_on) {
             int (*fast)(CPU *) = __atomic_load_n(&hle_fast[(target - HLE_BASE) / HLE_STRIDE], __ATOMIC_ACQUIRE);
             if (fast) { fast(c); c->rsp += 8; return; }
         }
     }
+    if (prey_mooncrash_menu_call(c)) return;
     void (*function)(CPU *) = NULL;
     int entered = 0;
     int hide_nodes = 0;
@@ -1618,6 +1681,12 @@ void dispatch(CPU *c, uint64_t target) {
     uint64_t saved_ret = return_pc(c);
     if (saved_cpu != c) prey_cpu = c;
     note_target(target);
+    if (__builtin_expect(target == prey_edition()->addresses.bank_wait, 0) && (uint32_t)c->r8 == 1) {
+        prey_bank_prepare(c);
+        if (!bank_preparing) bank_wait_frame = 1;
+    }
+    if (target == UINT64_C(0x181B44200) && prey_edition_is_base()) prey_http_body_guard(c);
+    if (prey_edition_is_base()) {
     log_signout_entry(c, target);
     if (__builtin_expect(target == UINT64_C(0x1804BF670) ||
                          target == UINT64_C(0x1802B17F0) ||
@@ -1631,7 +1700,7 @@ void dispatch(CPU *c, uint64_t target) {
         log_chan("call", c, target);
     if (__builtin_expect(gate_site(saved_ret), 0))
         log_gate("call", c, saved_ret, target);
-    if (target == UINT64_C(0x181B44200)) prey_http_body_guard(c);
+
     /* L_000181A22F50 is only called from L_000181A1A680. An empty device
      * list takes 0x181A22FE8: cl=1, call 1A980 (that creates AK::IOThread),
      * return al=0, and 1A680 then does not clear 7E. A state-1 node skips
@@ -1642,22 +1711,8 @@ void dispatch(CPU *c, uint64_t target) {
      * runs, then put the node back. Later calls already have a thread
      * handle: return al=0 and leave both the thread and the list alone. */
     if (__builtin_expect(target == UINT64_C(0x181A22F50), 0)) {
-        if (rd64(GVA(0x182C36A80)) != 0) {
-            c->rax = 0;
-            c->rsp += 8;
-            log_xa_keep("alive", saved_ret, c->rax);
-            goto dispatch_tail;
-        }
-        saved_head = rd64(GVA(0x182C36D28));
-        if (saved_head > 0x10000ull) {
-            wr64(GVA(0x182C36D28), 0);
-            hide_nodes = 1;
-            log_xa_keep("spawn", saved_ret, saved_head);
-        }
-    }
-    if (__builtin_expect(target == UINT64_C(0x181A21410), 0) && (uint32_t)c->r8 == 1) {
-        prey_bank_prepare(c);
-        if (!bank_preparing) bank_wait_frame = 1;
+        if (prey_audio_keep_begin(c, saved_ret, &saved_head)) goto dispatch_tail;
+        hide_nodes = saved_head > 0x10000ull;
     }
     /* The sink factory's XAudio2 creator: build the native AAudio sink instead. */
     if (__builtin_expect(target == UINT64_C(0x181A52010), 0) && prey_aasink_create(c)) {
@@ -1673,6 +1728,7 @@ void dispatch(CPU *c, uint64_t target) {
     }
     if (target == UINT64_C(0x180E04480))
         mod_method = mod_method_rax = mod_cb = mod_cb_rax = mod_obj = mod_ctrl = 0;
+    }
     if (target >= HLE_BASE && target - HLE_BASE < (uint64_t)HLE_COUNT * HLE_STRIDE) {
         size_t i;
         /* The import's own handler, once it has one: no name-keyed lookup (c1-152 main thread:
@@ -1692,7 +1748,7 @@ void dispatch(CPU *c, uint64_t target) {
             int (*fast)(CPU *) = win64_import_fast(recomp_imports[i].dll, recomp_imports[i].name);
             if (fast) __atomic_store_n(&hle_fast[i], fast, __ATOMIC_RELEASE);
         }
-    } else if (target == UINT64_C(0x181B52400)) {
+    } else if (prey_edition_is_base() && target == UINT64_C(0x181B52400)) {
         prey_half_tick(c);
         c->rsp += 8;
     } else if (target >= ORIGINAL_BASE && target < ORIGINAL_BASE + IMAGE_BYTES) {
@@ -1724,14 +1780,15 @@ void dispatch(CPU *c, uint64_t target) {
         function(c);
     }
 dispatch_tail:
-    if (target == UINT64_C(0x181A21410) && bank_wait_frame) {
+    if (target == prey_edition()->addresses.bank_wait && bank_wait_frame) {
         int depth = bank_cs_depth;
         bank_wait_frame = 0;
         bank_cs_depth = 0;
-        if (depth) win64_critical_restore_depth(GVA(0x182C36828), depth);
+        if (depth) win64_critical_restore_depth(GVA(prey_edition()->addresses.audio_bank_critical_section), depth);
     }
+    if (prey_edition_is_base()) {
     if (hide_nodes)
-        wr64(GVA(0x182C36D28), saved_head);
+        prey_audio_keep_end(saved_head);
     if (target == UINT64_C(0x1804BF670) && saved_ret == UINT64_C(0x1804C117B))
         log_probe_ret("PREY_ENTLOAD_RET", (unsigned)(c->rax & 0xffu), c->rax);
     if (target == UINT64_C(0x1805AB5E0) && saved_ret == UINT64_C(0x1805C95FC))
@@ -1785,25 +1842,11 @@ dispatch_tail:
                     i, s.ret, s.target, s.rax);
         }
     }
-    if (__builtin_expect(target == UINT64_C(0x181A5A880) &&
-                         saved_ret == UINT64_C(0x181A22ECB), 0)) {
-        c->rax = 2;
-        xa_keep_pending = 1;
-        log_xa_keep("stub", saved_ret, c->rax);
     }
-    if (__builtin_expect(target == UINT64_C(0x181A22E50) &&
-                         saved_ret == UINT64_C(0x181A1AA88) &&
-                         xa_keep_pending, 0)) {
-        /* 22E50 skipped the replace because the stub returned 2, so eax is
-         * 2 here. 1A980 at 0x181A1AA88 treats that as failure: sete stores
-         * 7E=0 and it skips L_0001819DF260. c1-35 took the eax==1 tail and
-         * created the window. Report success. The pump still calls
-         * 0x181A1A680 for a state-1 node; that call is skipped above. */
-        c->rax = 1;
-        xa_keep_pending = 0;
-        log_xa_keep("pass", saved_ret, c->rax);
-    }
-    if (__builtin_expect(xa_site(target), 0))
+    extern int prey_audio_reset_return(CPU *,uint64_t,uint64_t);
+    int reset_stage=prey_audio_reset_return(c,target,saved_ret);
+    if (reset_stage) log_xa_keep(reset_stage==1 ? "stub" : "pass",saved_ret,c->rax);
+    if (prey_edition_is_base() && __builtin_expect(xa_site(target), 0))
         log_xa_site(c, saved_ret, target);
     if (saved_cpu != c) prey_cpu = saved_cpu;
 }
@@ -2393,7 +2436,7 @@ int prey_android_main(const FrostpunkAndroidHost *host) {
     int width = 0, height = 0;
     void *vulkan;
     PFN_vkGetInstanceProcAddr get;
-    static const unsigned char entry_main_bytes[] = {0x40, 0x53, 0x48, 0x81, 0xEC, 0x40, 0x01, 0x00, 0x00};
+    const unsigned char *entry_main_bytes;
     const win64_environment_entry environment[] = {
         {"USERPROFILE", "C:\\Users\\Android"},
         {"APPDATA", "C:\\PreyProfile\\AppData"},
@@ -2401,6 +2444,17 @@ int prey_android_main(const FrostpunkAndroidHost *host) {
         {"TMP", "C:\\PreyProfile\\Temp"},
         {"USERNAME", "Android"}
     };
+    if (!host || !host->game_path || !host->profile_path) stop("android host paths");
+    FrostpunkAndroidHost edition_host = *host;
+    edition_host.game_path = prey_edition_prepare_root(host->game_path);
+    host = &edition_host;
+    /* Renderer source validation must use the same edition root as guest I/O.
+     * PORT_PART_GAME remains the launcher's shared ZIP mount root. */
+    if (!strcmp(prey_edition_select(), "whiplash"))
+        setenv("PREY_ACTIVE_GAME_ROOT", host->game_path, 1);
+    prey_edition_load();
+    hosted_set_init();
+    entry_main_bytes = prey_edition()->entry_prologue;
     if (!host || !host->game_path || !host->profile_path) stop("android host paths");
     fprintf(stderr, "PREY_BOOT game=%s profile=%s\n", host->game_path, host->profile_path);
     if (chdir(host->game_path)) stop("chdir game errno=%d", errno);
@@ -2494,7 +2548,7 @@ int prey_android_main(const FrostpunkAndroidHost *host) {
     configure_memory_budget(get, adreno);
     win64_display_configure((uint32_t)width, (uint32_t)height, 60);
     fprintf(stderr, "PREY_DISPLAY %dx%d\n", width, height);
-    prey_profile_resolution(host->profile_path, width, height);
+
     if (!win64_openal_configure(NULL, host->profile_path)) stop("audio stub configure");
     check_dispatch_table();
     if (snprintf(dll_path, sizeof dll_path, "%s/Binaries/Danielle/x64/Release/PreyDll.dll", host->game_path) >= (int)sizeof dll_path)
@@ -2511,11 +2565,7 @@ int prey_android_main(const FrostpunkAndroidHost *host) {
     sha256(bytes, (size_t)length, digest);
     for (int i = 0; i < 32; ++i) snprintf((char *)hex + i * 2, 3, "%02x", digest[i]);
     fprintf(stderr, "PREY_MODULE_SHA256 %s\n", hex);
-    if (!strcmp((char *)hex, WHIPLASH_SHA256)) {
-        fprintf(stderr, "PREY_MODULE_REJECTED whiplash\n");
-        stop("Whiplash PreyDll refused");
-    }
-    if (strcmp((char *)hex, BASE_SHA256)) stop("PreyDll hash is not the base game");
+    if (strcmp((char *)hex, prey_edition()->dll_sha256)) stop("PreyDll hash does not match selected edition");
     error = parse_pe(bytes, (size_t)length, &pe);
     if (error) stop("PE validation: %s", error);
     if (pe.base != ORIGINAL_BASE || pe.entry != DLL_ENTRY_RVA || pe.image_size != IMAGE_BYTES)
@@ -2527,7 +2577,14 @@ int prey_android_main(const FrostpunkAndroidHost *host) {
         uint32_t raw_size = u32(s + 16);
         if (raw_size) memcpy(image + u32(s + 12), bytes + u32(s + 20), raw_size);
     }
-    if (memcmp(image + 0xa8ce0, entry_main_bytes, sizeof entry_main_bytes)) stop("EntryMain prologue mismatch");
+    if (memcmp(image + (ENTRY_MAIN - ORIGINAL_BASE), entry_main_bytes, prey_edition()->entry_prologue_bytes)) stop("EntryMain prologue mismatch");
+    extern void prey_ui_init(void);
+    prey_ui_init();
+    extern void prey_ui_glyph_init(void);
+    prey_ui_glyph_init();
+    extern void prey_android_enable_force_feedback(const char *);
+    prey_profile_resolution(host->profile_path, width, height);
+    prey_android_enable_force_feedback(host->profile_path);
     patch_imports(&pe, image);
     if (!mapped_nx(image, pe.image_size)) stop("image NX verification failed");
     if (!win64_math_init(image, pe.image_size)) fprintf(stderr, "PREY_MATH_INIT frostpunk_opcode_absent=1\n");
@@ -2566,6 +2623,7 @@ int prey_android_main(const FrostpunkAndroidHost *host) {
     cmdline = win64_alloc(256, 1);
     if (!cmdline) stop("command line");
     win64_region_add(cmdline, 256, 1);
+    if (!prey_edition_is_base()) strcpy((char *)(uintptr_t)cmdline, "-loadFrom=Whiplash -dlc=865670 -skipArkIntro");
     dispatch_budget = 0;
     trace_calls = getenv("PREY_TRACE") && !strcmp(getenv("PREY_TRACE"), "1");
     {
@@ -2597,6 +2655,7 @@ int prey_android_main(const FrostpunkAndroidHost *host) {
     win64_utility_integer_self_test();
     win64_utility_fp_self_test();
     prey_switch_tail_self_test();
+    if (prey_edition_is_base()) {
     prey_jmp_thunk_self_test();
     prey_this_thunk_self_test();
     prey_this_zero_self_test();
@@ -2606,6 +2665,7 @@ int prey_android_main(const FrostpunkAndroidHost *host) {
     prey_half_tick_self_test();
     prey_vt_jmp_self_test();
     prey_r8_slot_self_test();
+    }
     win64_shader_self_test();
     prey_fence_self_test();
     prey_sqrtpd_self_test();

@@ -102,6 +102,16 @@ final class StoredArchive {
         }
     }
 
+    static boolean matches(Zip zip, File index) throws IOException {
+        try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.FileInputStream(index))) {
+            if (in.readInt() != 0x5a4d4931) return false;
+            in.readInt();
+            if (Long.reverseBytes(in.readLong()) != zip.length()) return false;
+            byte[] fingerprint = new byte[32]; in.readFully(fingerprint);
+            return java.util.Arrays.equals(fingerprint, fingerprint(zip));
+        }
+    }
+
     static void writeIndex(Plan plan, long archiveSize, byte[] fingerprint, File out) throws IOException {
         File part = new File(out.getPath() + ".part");
         try (FileOutputStream file = new FileOutputStream(part);

@@ -12,6 +12,7 @@ int guard_init();
 int guard_level();
 /* STOP of the library: counts as a crash of the native renderer. */
 void guard_fatal();
+void guard_clean_exit();
 /* Once per present: a long stable session resets the crash counter. */
 void guard_present(uint64_t frames);
 /* One mutex around the driver calls that run its shader compiler (PowerVR is not thread safe). */

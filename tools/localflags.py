@@ -13,6 +13,9 @@ each lifted function a local copy of the flags:
               indirect jump, switch default) the locals are stored back into `c`
   * ret:      `c->rsp += N; return;` stores nothing: flags are not an output of a Win64 function
 
+Select Whiplash with `--edition whiplash` before the subcommand. Its header and
+units stay under build/whiplash-localflags-r/src; base native substitutions are disabled.
+
 Exactness: the only difference to the original is that flags are not stored at a `ret` or across a
 call into the callee.  Win64 code never passes flags into a call or out of a return (MSVC, the CRT
 and every hand-written routine of this DLL define flags before reading them); everything else is the
@@ -37,6 +40,7 @@ import concurrent.futures
 import hashlib
 import os
 import re
+import json
 import sys
 from pathlib import Path
 
@@ -134,6 +138,39 @@ def helper_sources():
         if re.search(r'\bc->(cf|zf|sf|of|pf|af)\b', src[m.end():i - 1]):
             raise SystemExit('localflags: unlisted cpu64.h helper touches flags: ' + name)
     return found
+
+
+EDITION = "base"
+SHAPES = json.loads((ROOT / 'config/prey_native_shapes.json').read_text())[EDITION]
+BASE_NATIVE_CALLS = dict(NATIVE_CALLS)
+BASE_NATIVE_REGIONS = dict(NATIVE_REGIONS)
+BASE_NO_RESTRICT_MARKERS = NO_RESTRICT_MARKERS
+
+
+def configure(edition="base"):
+    global GENERATED, OUT, OUT_RESTRICT, HEADER, EDITION, NATIVE_CALLS, NATIVE_REGIONS, NO_RESTRICT_MARKERS, SHAPES
+    from prey_editions import edition as get_edition
+    selected = get_edition(edition)
+    EDITION = edition
+    SHAPES = json.loads((ROOT / 'config/prey_native_shapes.json').read_text())[edition]
+    GENERATED = selected["generated"]
+    OUT_RESTRICT = selected["restricted"]
+    OUT = ROOT / 'build' / ('whiplash-localflags' if edition == 'whiplash' else 'localflags') / 'src'
+    NATIVE_CALLS = dict(BASE_NATIVE_CALLS)
+    NATIVE_REGIONS = dict(BASE_NATIVE_REGIONS)
+    NO_RESTRICT_MARKERS = BASE_NO_RESTRICT_MARKERS
+    HEADER = RUNTIME / 'localflags64.h'
+    if edition == "whiplash":
+        OUT_RESTRICT.mkdir(parents=True, exist_ok=True)
+        HEADER = OUT_RESTRICT / 'localflags64.h'
+        # Complete masked ranges and dependencies checked by
+        # tools/whiplash_feature_audit.py; host self-tests use this edition.
+        NATIVE_CALLS = dict(zip(
+            ('L_0001810A5E00', 'L_000180AB1DE0', 'L_00018025B8DD',
+             'L_00018025BBF5', 'L_000181C0033C', 'L_0001802564D8'),
+            BASE_NATIVE_CALLS.values()))
+        NATIVE_REGIONS = {'L_00018025A870': ('00018025A8B0', 'L_00018025A970', 'prey_native_region_1802413A0')}
+        NO_RESTRICT_MARKERS = ('prey_cpu',) + tuple('L_'+pc+':' for pc in SHAPES['guard_loops'])
 
 
 def make_header():
@@ -325,9 +362,9 @@ def primitive_fit_kernel(body):
 def voxel_kernel(body):
     """Keep vector lanes local between the two span updates and the shared epilogue."""
     calls = [l for l in body if 'push64(' in l]
-    if (len(calls) != 2 or any('L_000180638F50(c); LF_RELOAD(c)' not in l for l in calls)
+    if (len(calls) != 2 or any(('L_' + SHAPES['voxel_callee'] + '(c); LF_RELOAD(c)') not in l for l in calls)
             or sum('return;' in l for l in body) != 1
-            or 'LF_SPILL(c); L_00018066283D(c); return;' not in body[-1]):
+            or ('LF_SPILL(c); L_' + SHAPES['voxel_epilogue'] + '(c); return;') not in body[-1]):
         raise ValueError('unexpected voxelizer control flow')
     out = ['#ifdef __ANDROID__', 'int prey_native_voxel_enabled(void);',
            'static void prey_arm_voxel(CPU *restrict c)', '{',
@@ -384,7 +421,7 @@ def transform_unit(text, stats):
                 raise ValueError('unterminated function ' + line)
             body = lines[i + 2:j]
             new = transform_body(body, stats)
-            if line.startswith(('void L_000180C4FEE0(', 'void L_000180661C2E(')):
+            if line.startswith(tuple('void L_' + SHAPES[k] + '(' for k in ('fit', 'voxel'))):
                 if new is None:
                     raise ValueError('missing transformed primitive fit')
                 out.extend(['#ifdef __ANDROID__', 'int prey_native_fit_enabled(void);',
@@ -397,7 +434,7 @@ def transform_unit(text, stats):
                             '    float r = a * b;',
                             '    return __builtin_expect(__builtin_isnan(r), 0) ? guest_sse_result(a,b,r) : r;',
                             '}', '#endif'])
-                if '180661C2E' in line:
+                if SHAPES['voxel'] in line:
                     out.extend(voxel_kernel(new))
                     gate = 'if (prey_native_voxel_enabled()) { prey_arm_voxel(c); return; }'
                 else:
@@ -421,10 +458,10 @@ def transform_unit(text, stats):
     if restrict and '#include "recomp_funcs_ne.h"' not in out:
         raise ValueError('restrict unit without #include "recomp_funcs.h"')
     text = '\n'.join(out)
-    if 'void L_000180F373B0(' in text:
+    if ('void L_' + SHAPES['depth'] + '(') in text:
         # Execute the bulk once before each back-edge target. The last group
         # stays lifted to reproduce the exact live-out flags and scratch regs.
-        for label, mode in [('L_000180F374F7:', 1), ('L_000180F37640:', 0)]:
+        for label, mode in zip(('L_' + va + ':' for va in SHAPES['depth_loops']), (1, 0)):
             if text.count('\n' + label) != 1:
                 raise ValueError('missing render depth loop ' + label)
             text = text.replace('\n' + label, '\n#ifdef __ANDROID__\n'
@@ -469,14 +506,14 @@ def noescape_header():
     return count
 
 
-def units(jobs, restrict=False):
+def units(jobs, restrict=False, edition="base"):
     out_dir = OUT_RESTRICT if restrict else OUT
     out_dir.mkdir(parents=True, exist_ok=True)
     if restrict:
         print('LOCALFLAGS_NOESCAPE declarations=%d' % noescape_header())
     sources = sorted(GENERATED.glob('recomp_funcs_*.c'))
     total = {}
-    with concurrent.futures.ProcessPoolExecutor(max_workers=jobs) as pool:
+    with concurrent.futures.ProcessPoolExecutor(max_workers=jobs, initializer=configure, initargs=(edition,)) as pool:
         for name, stats in pool.map(one, sources, [restrict] * len(sources), chunksize=4):
             for k, v in stats.items():
                 total[k] = total.get(k, 0) + v
@@ -485,6 +522,7 @@ def units(jobs, restrict=False):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--edition', choices=('base', 'whiplash'), default='base')
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('header')
     p = sub.add_parser('units')
@@ -494,10 +532,11 @@ def main():
     p.add_argument('unit')
     p.add_argument('--restrict', action='store_true')
     a = ap.parse_args()
+    configure(a.edition)
     if a.cmd == 'header':
         make_header()
     elif a.cmd == 'units':
-        units(a.jobs, a.restrict)
+        units(a.jobs, a.restrict, a.edition)
     else:
         (OUT_RESTRICT if a.restrict else OUT).mkdir(parents=True, exist_ok=True)
         if a.restrict:

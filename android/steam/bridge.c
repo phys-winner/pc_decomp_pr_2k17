@@ -1,3 +1,4 @@
+#include "prey_edition.h"
 #include "bridge.h"
 #include "prey_dlc.h"
 #include "win64.h"
@@ -5,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "prey_screenshot.h"
+#include "offline_interfaces.inc"
 /* Offline Steam. CSystem::Init treats SteamAPI_Init failure as fatal
  * ("[STEAM] SteamApi_Init failed") and never creates the window, so Init
  * reports success. CreateInterface stays NULL. ContextInit still returns the
@@ -28,8 +31,8 @@
 /* 0xE5EA0000 belongs to D3D11 shader reflection, which dispatches first. */
 #define STEAM_APPS_BASE UINT64_C(0xE5E90200)
 #define STEAM_APPS_SLOTS 32u
-#define CONTEXT_RECORD UINT64_C(0x18224D050)
-#define CONTEXT_CALLBACK UINT64_C(0x180096500)
+#define CONTEXT_RECORD (prey_edition()->addresses.steam_context)
+#define CONTEXT_CALLBACK (prey_edition()->addresses.steam_context_filler)
 /* SteamApps008: slot 4 language, slot 6 BIsSubscribedApp, slot 7 BIsDlcInstalled, slot 19 BIsAppInstalled. */
 #define STEAM_APPS_LANGUAGE 4u
 #define STEAM_APPS_SUBSCRIBED_APP 6u
@@ -47,6 +50,7 @@ void prey_steam_set_language(const char *language) {
 }
 static pthread_once_t stub_once = PTHREAD_ONCE_INIT;
 static int dlc_owned(uint32_t app) {
+    if (app == 865670u) return !prey_edition_is_base();
     int preorder = app == 550030u || app == 601820u;
     int owned = preorder && prey_dlc_preorder_owned();
     if (preorder && !prey_dlc_preorder_forced()) {
@@ -62,6 +66,7 @@ static int dlc_owned(uint32_t app) {
     return owned;
 }
 static void stub_init(void) {
+    offline_init();
     for (unsigned i = 0; i < STEAM_CTRL_SLOTS; ++i) stub_vtable[i] = STEAM_CTRL_BASE + (uint64_t)i * 8;
     stub_object = (uintptr_t)stub_vtable;
     win64_region_add((uintptr_t)stub_vtable, sizeof stub_vtable, 0);
@@ -87,6 +92,7 @@ static int record_in_image(uint64_t record) {
 }
 int win64_steam_configure(void *native_dso) { (void)native_dso; return 1; }
 int win64_steam_dispatch(CPU *cpu, uint64_t target) {
+    if (offline_dispatch(cpu, target)) return 1;
     if (target >= STEAM_APPS_BASE && target - STEAM_APPS_BASE < (uint64_t)STEAM_APPS_SLOTS * 8) {
         if (target & 7) steam_stop("unaligned apps slot");
         unsigned slot = (unsigned)((target - STEAM_APPS_BASE) / 8);
@@ -138,6 +144,7 @@ int win64_steam_import(CPU *cpu, const char *dll, const char *name) {
         }
     }
     if (!strcmp(name, "SteamAPI_Init")) { cpu->rax = 1; return 1; }
+    if (offline_import(cpu, name)) return 1;
     if (!strcmp(name, "SteamAPI_RunCallbacks") || !strcmp(name, "SteamAPI_RegisterCallback") ||
         !strcmp(name, "SteamAPI_UnregisterCallback") || !strcmp(name, "SteamAPI_Shutdown")) {
         cpu->rax = 0; return 1;
@@ -170,6 +177,8 @@ int win64_steam_import(CPU *cpu, const char *dll, const char *name) {
         /* Only the mapped game image gets the controller stub. A host
          * self-test buffer stays untouched, including bytes 16 and 24. */
         if (record_in_image(record)) {
+            if (pthread_once(&stub_once, stub_init)) steam_stop("stub init");
+            offline_context(record + 16);
             uint64_t slot_addr = record + 16 + 0x68, existing = 0;
             memcpy(&existing, win64_pointer(slot_addr, 8, 0), 8);
             if (!existing) {
@@ -245,7 +254,7 @@ void win64_steam_self_test(void) {
     prey_dlc_force_preorder(-1);
     memset(&cpu, 0, sizeof cpu);
     cpu.rdx = 865670;
-    if (!win64_steam_dispatch(&cpu, dlc_slot) || cpu.rax) steam_stop("mooncrash temporarily unowned");
+    if (!win64_steam_dispatch(&cpu, dlc_slot) || cpu.rax != (uint64_t)!prey_edition_is_base()) steam_stop("mooncrash edition ownership");
     memset(&cpu, 0, sizeof cpu);
     cpu.rdx = 480490;
     if (!win64_steam_dispatch(&cpu, dlc_slot) || cpu.rax) steam_stop("base game is not dlc");
@@ -255,7 +264,7 @@ void win64_steam_self_test(void) {
     memset(&cpu, 0, sizeof cpu);
     if (!win64_steam_dispatch(&cpu, lang_slot) || cpu.rax != (uintptr_t)apps_language) steam_stop("language");
     win64_region_remove(record);
-    fprintf(stderr, "STEAM_CONTEXT_SELF_TEST result=1 untouched=1 null=1 interface=0 init=1 dlc=550030,601820 mooncrash=0 passed\n");
+    fprintf(stderr, "STEAM_CONTEXT_SELF_TEST result=1 untouched=1 null=1 interface=0 init=1 dlc=550030,601820 mooncrash=%d passed\n", !prey_edition_is_base());
     if (!record_in_image(CONTEXT_RECORD)) return;
     uint64_t callback = 0, before = 0, apps_before = 0, stub = steam_controller_stub();
     memcpy(&callback, win64_pointer(CONTEXT_RECORD, 8, 0), 8);

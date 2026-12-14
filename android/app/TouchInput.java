@@ -136,7 +136,8 @@ final class TouchInput {
         return accelerationGain(speed[slot]);
     }
 
-    /** Camera counts from another source (the gyroscope), already in counts. */
+    /** Camera counts from the gyroscope, already in counts. The sink transmits motion only;
+     *  actual touchscreen DOWN events establish ownership independently of these samples. */
     void relativeLook(float dx, float dy) {
         if (!valid(dx, dy)) return;
         float multiplier = (held() & ALT) != 0 ? altGain : 1;

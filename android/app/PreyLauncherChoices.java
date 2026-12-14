@@ -10,6 +10,7 @@ public final class PreyLauncherChoices {
 
     public static void recordExit(Context context, int code) {
         State.put(context, State.launch("prey"), "exit", Integer.toString(code));
+        Launch.cleanEditionExit(context, code);
     }
 
     private static String stateKey(String key) {

@@ -199,7 +199,8 @@ int import_entry(CPU* c, const char* dll, const char* name) {
     stop("unimplemented export %s!%s (return 0x%llx)", dll, name, (unsigned long long)rd64(c->rsp));
 }
 
-const rdvk_library library = {RDVK_ABI, sizeof(rdvk_library), init, com_dispatch, import_entry};
+void clean_exit() { pipeline_cache_save(); guard_clean_exit(); }
+const rdvk_library library = {RDVK_ABI, sizeof(rdvk_library), init, com_dispatch, import_entry, clean_exit, screenshot_retire};
 }  // namespace
 
 int import_call(CPU* c, const char* dll, const char* name) { return import_entry(c, dll, name); }

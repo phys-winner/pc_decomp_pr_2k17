@@ -1,10 +1,11 @@
-"""Compile the Prey host, link libprey_app.so, and pack a NativeActivity APK.
+"""Compile the Prey host and edition libraries, and pack a NativeActivity APK.
 
 Game paks stay on device storage. This script never talks to adb.
 """
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ GPU_RUNTIME = Path(os.environ.get("PREY_GPU_RUNTIME", str(ROOT / "build/gpu-runt
 OUT = ROOT / "build" / "android"
 # The lifted objects of tools/compile_lifted.py (default: the localflags --restrict shape).
 OBJECTS = Path(os.environ.get("PREY_LIFTED_OBJECTS", str(ROOT / "build" / "arm64" / "objects-lfr")))
+WHIPLASH_OBJECTS = Path(os.environ.get("PREY_WHIPLASH_OBJECTS", str(ROOT / "build/arm64/objects-whiplash")))
 LOCAL = Path(os.environ["LOCALAPPDATA"])
 SDK = Path(os.environ.get("ANDROID_SDK", LOCAL / "Android" / "Sdk"))
 PINNED_NDK = SDK / "ndk" / "27.2.12479018"
@@ -41,6 +43,34 @@ def run(cmd, cwd=None):
         tail = ((result.stdout or "") + (result.stderr or ""))[-6000:]
         raise SystemExit(f"FAIL {' '.join(map(str, cmd[:6]))}\n{tail}")
     return result
+
+
+def prepare_qa_manifest(manifest):
+    if os.environ.get("PREY_QA_GWP_ASAN", "0") == "1":
+        manifest = Path(manifest)
+        text = manifest.read_text(encoding="utf-8")
+        if 'android:gwpAsanMode=' in text:
+            import re
+            text = re.sub(r'android:gwpAsanMode="[^"]*"', 'android:gwpAsanMode="always"', text)
+        else:
+            text = text.replace("<application", '<application android:gwpAsanMode="always"', 1)
+        manifest.write_text(text, encoding="utf-8")
+        print("PREY_QA_GWP_ASAN always (host heap only; guest arena uninstrumented)", flush=True)
+
+
+def project_dlsym_names():
+    names = set()
+    for path in (ROOT / "android").rglob("*"):
+        if path.suffix in {".c", ".cpp", ".h", ".inc"}:
+            names.update(re.findall(r'\bdlsym\s*\(\s*[^,]+,\s*"([^"]+)"',
+                                    path.read_text(encoding="utf-8")))
+    return names
+
+
+def require_exports(library, defined, exported, references):
+    missing = (defined & references) - exported
+    if missing:
+        raise SystemExit(f"Hidden project ABI in {library}: " + ", ".join(sorted(missing)))
 
 
 def prepare_apk_library(source: Path, stage: Path, strip: bool) -> Path:
@@ -78,11 +108,30 @@ def compile_one(clang: Path, clangxx: Path, flags, src: Path, obj: Path):
     sha = hashlib.sha256(source + "\0".join(flags).encode("utf-8"))
     for dep in sorted(list(src.parent.glob("*.inc")) + list(src.parent.glob("*.h"))):
         sha.update(dep.name.encode("utf-8") + b"\0" + dep.read_bytes())
+    if src.parent == ROOT / "android/editions" and src.name in ("base.c", "whiplash.c"):
+        generated = ROOT / "generated" / ("preydll" if src.stem == "base" else "whiplash")
+        for name in ("recomp_hosted.h", "recomp_dispatch.h"):
+            sha.update(name.encode("utf-8") + b"\0" + (generated / name).read_bytes())
+    if src.name == "win64.c":
+        sha.update((ROOT / "android/editions/base_addresses.inc").read_bytes())
+        sha.update((ROOT / "android/editions/base_offsets.inc").read_bytes())
+    if src.name == "base_native.c":
+        sha.update((ROOT / "android/host/prey_native.c").read_bytes())
+        sha.update((ROOT / "android/host/prey_edition.h").read_bytes())
+        for dep in sorted((ROOT / "android/host").glob("*.inc")):
+            sha.update(dep.name.encode() + dep.read_bytes())
+    if b'"prey_edition.h"' in source and src.parent != ROOT / "android/host":
+        sha.update((ROOT / "android/host/prey_edition.h").read_bytes())
     if b'"../vulkan/rdvk_memory.h"' in source:
         sha.update((ROOT / "android/vulkan/rdvk_memory.h").read_bytes())
+    if b'"../vulkan/ui_scale.h"' in source or src.name == "prey_ui_glyph.c":
+        sha.update((ROOT / "android/vulkan/ui_scale.h").read_bytes())
     # The runtime headers too: gate108 linked a prey_switch_blocks.o built against an older cpu64.h.
     for dep in sorted((ROOT / "native" / "runtime64").glob("*.h")):
         sha.update(b"runtime64/" + dep.name.encode("utf-8") + b"\0" + dep.read_bytes())
+    for name in ('cpu64_instructions.h','cpu64_avx.h','cpu64_sse_arith.h','cpu64_control.h'):
+        if ('instructions/'+name).encode() in source or (name=='cpu64_instructions.h' and b'instructions/cpu64_sse_arith.h' in source):
+            sha.update(name.encode()+b'\0'+(ROOT/'native/runtime64/instructions'/name).read_bytes())
     digest = sha.hexdigest()
     if stamp_ok(obj, digest):
         return src.name, "reused", ""
@@ -108,6 +157,15 @@ def compile_all(clang, clangxx, jobs, items):
     if failed:
         raise SystemExit(f"COMPILE_FAIL count={failed}")
     print(f"COMPILE_OK units={len(items)}", flush=True)
+
+
+def hook_environment(name, objects):
+    from prey_editions import edition
+    selected = edition(name)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PREY_LIFTED_")}
+    env.update(PREY_EDITION=name, PREY_LIFTED_SOURCES=str(selected["restricted"]),
+               PREY_LIFTED_OBJECTS=str(objects), PREY_LIFTED_EXTRA_FLAGS="")
+    return env
 
 
 def find_java() -> Path:
@@ -200,18 +258,50 @@ def main():
         "-I" + str(ROOT / "android" / "host"),
         "-I" + str(ROOT / "native" / "runtime64"),
     ]
+    edition_sources = {
+        "base_native.c", "prey_extra_lifted.c", "prey_key_cases.c", "prey_switch_blocks.c",
+        "prey_char_case.c", "prey_menu_jump.c", "prey_aea_table.c", "prey_bb0f.c",
+        "prey_c88cb.c", "prey_de257.c", "prey_de748.c",
+        "prey_kind_tails.c", "prey_variant_tails.c", "prey_render_tails.c", "prey_search_tails.c",
+    }
+    # Reviewed generated android/editions/whiplash*.c/.inc are packaging inputs.
+    # Regeneration is a separate, explicit tools/whiplash_descriptor.py operation.
+    expected_whiplash = len(list((ROOT / "generated/whiplash").glob("recomp_funcs_*.c")))
+    found_whiplash = len(list(WHIPLASH_OBJECTS.glob("recomp_funcs_*.o")))
+    if found_whiplash != expected_whiplash:
+        raise SystemExit(
+            "Whiplash objects incomplete: %d objects, %d units; compile PREY_EDITION=whiplash first"
+            % (found_whiplash, expected_whiplash))
     items = []
     items.append((host_flags, launcher / "native" / "zipmount.c", OUT / "host" / "zipmount.o"))
+    # Orphan callbacks lifted from the player's base PreyDll.dll. Not a published source.
+    sys.path.insert(0, str(ROOT / "tools"))
+    from lift_extras import ensure as ensure_extra_lifted
+    extra_lifted = ensure_extra_lifted()
+    items.append((host_flags + ["-fvisibility=hidden"], extra_lifted, OUT / "host" / "prey_extra_lifted.o"))
     for src in sorted((ROOT / "android" / "host").glob("*.c")):
         # prey_switch_blocks.c hosts the occlusion paint repairs (0x18023B510/0x18023C080) and their
         # self-test: it reads the grid through the far-Z guard, like lifted unit 0041.
         flags = host_flags + ["-DPREY_ZBUF_GUARD=1"] if src.name == "prey_switch_blocks.c" else host_flags
+        if src.name in edition_sources:
+            flags = flags + ["-fvisibility=hidden"]
         items.append((flags, src, OUT / "host" / (src.stem + ".o")))
     for src in sorted((ROOT / "android" / "steam").glob("*.c")):
         items.append((host_flags, src, OUT / "steam" / (src.stem + ".o")))
     # Runtime side of the native Vulkan renderer (the library itself: tools/build_rdvk.py).
     for src in sorted((ROOT / "android" / "vulkan").glob("*.c")):
         items.append((host_flags + ["-I" + str(ROOT / "android" / "vulkan")], src, OUT / "vulkan" / (src.stem + ".o")))
+    items.append((host_flags, ROOT / "native/runtime64/eh64.c", OUT / "runtime/eh64.o"))
+    items.append((host_flags, ROOT / "native/runtime64/instructions/cpu64_avx.c", OUT / "runtime/cpu64_avx.o"))
+    items.append((host_flags + ["-fvisibility=hidden"], ROOT / "android/editions/base.c", OUT / "editions/base.o"))
+    items.append((host_flags + ["-fvisibility=hidden"], ROOT / "android/editions/base_native.c", OUT / "editions/base_native.o"))
+    whiplash_flags = [f for f in host_flags if f != "-I" + str(ROOT / "generated/preydll")]
+    whiplash_flags += ["-I" + str(ROOT / "generated/whiplash"), "-fvisibility=hidden"]
+    whiplash_item = (whiplash_flags, ROOT / "android/editions/whiplash.c", OUT / "editions/whiplash.o")
+    items.append(whiplash_item)
+    # The PGO writer belongs to each library with lifted counters (inert without instrumentation).
+    profile_item = (host_flags + ["-fvisibility=hidden"], ROOT / "android/editions/profile.c", OUT / "editions/profile.o")
+    items.append(profile_item)
     msvcp = ROOT / "generated" / "dependencies" / "msvcp140" / "recomp"
     for src in sorted(msvcp.glob("*.c")):
         items.append((msvcp_flags, src, OUT / "msvcp" / (src.stem + ".o")))
@@ -234,34 +324,113 @@ def main():
     compile_all(clang, clangxx, jobs, items)
 
     # The texture cache's mip limit lives in one lifted unit (tools/texcache_hook.py): link <objects>-tex.
-    import texcache_hook
-    lifted = sorted(texcache_hook.ensure(OBJECTS).glob("*.o"))
-    host_objs = [obj for _, _, obj in items]
-    rsp = OUT / "link.rsp"
-    rsp.write_text("\n".join(f'"{p.as_posix()}"' for p in lifted + host_objs) + "\n", encoding="utf-8")
-    so = OUT / "libprey_app.so"
+    # This hook belongs to the base edition even if the caller just compiled
+    # Whiplash in the same shell and still has PREY_EDITION=whiplash set.
+    subprocess.run([sys.executable, "-X", "utf8", "-B", str(ROOT / "tools/texcache_hook.py"),
+                    "--base", str(OBJECTS)], env=hook_environment("base", OBJECTS), check=True)
+    lifted = sorted((OBJECTS.parent / (OBJECTS.name if OBJECTS.name.endswith("-tex") else OBJECTS.name + "-tex")).glob("*.o"))
+    # eh64 is common runtime support, not an edition-specific generated object.
+    game_objs = [p for p in lifted if p.name != "eh64.o"]
+    hook_env = hook_environment("whiplash", WHIPLASH_OBJECTS)
+    subprocess.run([sys.executable, "-X", "utf8", "-B", str(ROOT / "tools/texcache_hook.py"),
+                    "--base", str(WHIPLASH_OBJECTS)], env=hook_env, check=True)
+    whiplash_hooked = WHIPLASH_OBJECTS.parent / (WHIPLASH_OBJECTS.name + "-tex")
+    whiplash_objs = [p for p in sorted(whiplash_hooked.glob("*.o")) if p.name != "eh64.o"]
+    common_objs = []
+    for _, src, obj in items:
+        if src == profile_item[1]:
+            game_objs.append(obj)
+            whiplash_objs.append(obj)
+        elif src == whiplash_item[1]:
+            whiplash_objs.append(obj)
+        elif src.name in edition_sources or src == ROOT / "android/editions/base.c":
+            game_objs.append(obj)
+        else:
+            common_objs.append(obj)
+    so = OUT / "libprey_common.so"
+    game_so = OUT / "libprey_game_base.so"
     relr_flags = ["-Wl,--pack-dyn-relocs=android+relr"] if os.environ.get("PREY_RELR", "1") != "0" else []
-    link = [
+    link_flags = [
         str(clangxx), "--target=aarch64-linux-android30", "-shared", "-fPIC", "-static-libstdc++",
-        "-Wl,-z,max-page-size=16384", "-Wl,-z,global", "-Wl,--gc-sections",
-        "-Wl,--build-id=sha1", "-Wl,-O2", *relr_flags,
-        # Calls from the lifted units into dispatch/dispatch_site/the host bind inside the library
-        # instead of through the PLT (in-world profile 2026-11-21: @plt ~1% of the main thread).
-        "-Wl,-Bsymbolic-functions", "-Wl,--wrap=L_000180E68A40", "-Wl,--wrap=L_0001819E2FC0",
-        "-Wl,-u,ANativeActivity_onCreate",
-        "-Wl,--no-undefined",
-        "@" + str(rsp),
-        "-landroid", "-llog", "-lnativewindow", "-laaudio", "-ldl", "-lm", "-lz",
-        "-o", str(so),
-    ] + os.environ.get("PREY_LINK_EXTRA_FLAGS", "").split()   # PGO: -fprofile-instr-generate
-    print("LINK_START", flush=True)
-    result = subprocess.run(link, capture_output=True, text=True)
-    if result.returncode:
-        (OUT / "link-fail.log").write_text((result.stderr or "") + (result.stdout or ""), encoding="utf-8")
-        tail = ((result.stderr or "") + (result.stdout or ""))[-5000:]
-        print(f"LINK_FAIL\n{tail}", flush=True)
-        raise SystemExit(1)
-    print(f"LINK_OK bytes={so.stat().st_size}", flush=True)
+        "-Wl,-z,max-page-size=16384", "-Wl,--gc-sections", "-Wl,--build-id=sha1",
+        "-Wl,-O2", "-Wl,-Bsymbolic-functions", "-Wl,--no-undefined", *relr_flags,
+    ] + os.environ.get("PREY_LINK_EXTRA_FLAGS", "").split()
+    system_libs = ["-landroid", "-llog", "-lnativewindow", "-laaudio", "-ldl", "-lm", "-lz"]
+
+    def symbol_names(objects, option):
+        # Response files avoid the Windows command-line length limit.
+        args = OUT / ("nm-" + option.strip("-") + ".rsp")
+        args.write_text("\n".join('"%s"' % p.as_posix() for p in objects), encoding="utf-8")
+        output = run([str(llvm / "llvm-nm.exe"), "--extern-only", option, "--format=posix", "@" + str(args)]).stdout
+        return {parts[0] for line in output.splitlines()
+                if len(parts := line.split()) >= 2 and len(parts[1]) == 1}
+
+    # Export the actual lifted->host ABI plus Android/JNI and renderer dlsym hooks.
+    # All other common definitions are local, while -Bsymbolic binds internal calls.
+    common_defined = symbol_names(common_objs, "--defined-only")
+    peer_libraries = [OUT / "rdvk/libprey_rdvk.so", OUT / "texconv/libprey_texconv.so"]
+    game_undefined = symbol_names(game_objs + whiplash_objs + peer_libraries, "--undefined-only")
+    dlsym_names = project_dlsym_names()
+    common_exports = common_defined & game_undefined
+    common_exports |= {s for s in common_defined if s.startswith("Java_")}
+    common_exports |= {"ANativeActivity_onCreate", "prey_shader_asset_manager",
+                       "frostpunk_dxvk_upscaler", "fp_data_stat", "prey_android_screenshot",
+                       "prey_sched_native_worker", "prey_sched_frame_target"}
+    common_exports |= common_defined & dlsym_names
+    if missing := common_exports - common_defined:
+        raise SystemExit("Missing common ABI definitions: " + ", ".join(sorted(missing)))
+    common_map = OUT / "common.exports"
+    common_map.write_text("{ global:\n" + "".join("  " + s + ";\n" for s in sorted(common_exports)) +
+                          "local: *; };\n", encoding="utf-8")
+    game_map = OUT / "game-base.exports"
+    game_map.write_text("{ global: prey_edition_get; local: *; };\n", encoding="utf-8")
+
+    def link_library(objects, output, extra):
+        rsp = OUT / (output.stem + ".rsp")
+        rsp.write_text("\n".join(f'"{p.as_posix()}"' for p in objects) + "\n", encoding="utf-8")
+        cmd = link_flags + ["-Wl,-soname," + output.name, "@" + str(rsp)] + extra + system_libs + ["-o", str(output)]
+        print("LINK_START " + output.name, flush=True)
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode:
+            diagnostic = (result.stderr or "") + (result.stdout or "")
+            (OUT / (output.stem + "-link-fail.log")).write_text(diagnostic, encoding="utf-8")
+            raise SystemExit("LINK_FAIL " + output.name + "\n" + diagnostic[-6000:])
+        print(f"LINK_OK {output.name} bytes={output.stat().st_size}", flush=True)
+
+    link_library(common_objs, so, ["-Wl,-z,global", "-Wl,-u,ANativeActivity_onCreate",
+                                  "-Wl,--version-script=" + str(common_map)])
+    # The wrappers live in the edition; the common fallback gets the unwrapped body
+    # from the descriptor. Existing PGO lifted objects are preserved byte-for-byte.
+    # android/editions/native_hot_addresses.inc: (slot, base address, whiplash address).
+    hot_entries = re.findall(r"^PREY_HOT_ENTRY\(\d+, ([0-9A-F]{12}), ([0-9A-F]{12})\)",
+                             (ROOT / "android/editions/native_hot_addresses.inc").read_text(), re.M)
+    if not hot_entries:
+        raise SystemExit("native_hot_addresses.inc has no PREY_HOT_ENTRY rows")
+    base_hot, whiplash_hot = (["-Wl,--wrap=L_" + row[i] for row in hot_entries] for i in (0, 1))
+    link_library(game_objs, game_so, base_hot + ["-Wl,--wrap=L_0001818F95E0", "-Wl,--wrap=L_0001818482E0", "-Wl,--wrap=L_000181848140", "-Wl,--wrap=L_000180DBD830", "-Wl,--wrap=L_000180E8C770", "-Wl,--wrap=L_0001818AB710", "-Wl,--wrap=L_000180E68A40", "-Wl,--wrap=L_0001819E2FC0",
+                                     "-Wl,--version-script=" + str(game_map), str(so)])
+    whiplash_so = OUT / "libprey_game_whiplash.so"
+    link_library(whiplash_objs, whiplash_so, whiplash_hot + ["-Wl,--wrap=L_000181A28B80", "-Wl,--wrap=L_0001819775A0", "-Wl,--wrap=L_000181977400", "-Wl,--wrap=L_000180DDC550", "-Wl,--wrap=L_000180EAA7F0", "-Wl,--wrap=L_0001819DAD10", "-Wl,--wrap=L_0001810A5E00", "-Wl,--wrap=L_000181B81520",
+                                             "-Wl,--wrap=L_000181B12030", "-Wl,--wrap=L_000181B51FF0", "-Wl,--wrap=L_000180E86800", "-Wl,--version-script=" + str(game_map), str(so)])
+    for library in (so, game_so, whiplash_so):
+        dyn = run([str(llvm / "llvm-nm.exe"), "--dynamic", "--defined-only", "--format=posix", str(library)]).stdout
+        count = sum(len(line.split()) >= 2 for line in dyn.splitlines())
+        print(f"LIB_EXPORTS {library.name} count={count}", flush=True)
+        names = {line.split()[0] for line in dyn.splitlines() if len(line.split()) >= 2}
+        if library == so:
+            require_exports(library.name, common_defined, names, game_undefined | dlsym_names | common_exports)
+        if library in (game_so, whiplash_so) and names != {"prey_edition_get"}:
+            raise SystemExit("unexpected edition library exports")
+        dynamic = run([str(llvm / "llvm-readelf.exe"), "-d", str(library)]).stdout
+        if library in (game_so, whiplash_so) and "[libprey_common.so]" not in dynamic:
+            raise SystemExit("edition library must depend on libprey_common.so")
+        if library == so and "libprey_game_" in dynamic:
+            raise SystemExit("common library must not depend on an edition")
+    # Inspect the full symbol table, not just exports: hidden lifted bodies must
+    # never accidentally become part of the shared common library.
+    if any(s.startswith(("L_00018", "R_00018")) for s in symbol_names([so], "--defined-only")):
+        raise SystemExit("PreyDll lifted body found in common library")
+    print("EDITION_LINK_OK common_has_no_game_bodies=1 game_needs_common=1", flush=True)
 
     build_tools = newest(SDK / "build-tools")
     platform = newest(SDK / "platforms") / "android.jar"
@@ -331,6 +500,7 @@ def main():
             raise SystemExit(f"license text missing: {source}")
         shutil.copyfile(source, notice_dir / name)
     print(f"LICENSES_OK n={len(notices)}", flush=True)
+    prepare_qa_manifest(prepared["manifest"])
     app_dir = ROOT / "android" / "app"
     dex = pack_dex(java, platform, build_tools,
                    sorted(app_dir.glob("*.java")) + [Path(p) for p in prepared["sources"]])
@@ -345,7 +515,9 @@ def main():
     probe = port_launcher.build_probe(stage / "probe", prepared["package"], ndk=clang_bin().parents[4]) \
         if prepared["probe"] else None
     prey_libs = {
-        "libprey_app.so": so,
+        "libprey_common.so": so,
+        "libprey_game_base.so": game_so,
+        "libprey_game_whiplash.so": whiplash_so,
         "libprey_rdvk.so": OUT / "rdvk" / "libprey_rdvk.so",
         "libprey_texconv.so": OUT / "texconv" / "libprey_texconv.so",
     }
@@ -363,6 +535,19 @@ def main():
     for name, path in libs.items():
         if not path.is_file():
             raise SystemExit(f"missing library {name}: {path}")
+    # Validate providers across all our libraries before packaging. Source dlsym
+    # strings catch optional callbacks; ELF undefineds catch direct library calls.
+    project_libraries = list(prey_libs.values()) + ([Path(probe)] if probe else [])
+    project_defined = symbol_names(project_libraries, "--defined-only")
+    project_referenced = symbol_names(project_libraries, "--undefined-only") | dlsym_names
+    project_exported = set()
+    for path in project_libraries:
+        dyn = run([str(llvm / "llvm-nm.exe"), "--dynamic", "--defined-only", "--format=posix", str(path)]).stdout
+        project_exported.update(line.split()[0] for line in dyn.splitlines() if len(line.split()) >= 2)
+    require_exports("project libraries", project_defined, project_exported, project_referenced)
+    own_lookups = {s for s in dlsym_names if s.startswith(("prey_", "rdvk_", "frostpunk_", "fp_data_"))}
+    if missing := own_lookups - project_exported:
+        raise SystemExit("Unresolved project dlsym ABI: " + ", ".join(sorted(missing)))
     strip = os.environ.get("PREY_STRIP", "1") != "0"
     for name, path in prey_libs.items():
         libs[name] = prepare_apk_library(path, stage, strip)

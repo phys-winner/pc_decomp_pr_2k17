@@ -1,3 +1,4 @@
+#include "native_worker.h"
 #include "formats.h"
 #include "../rdvk_gpu_policy.h"
 #include "a8xx_rdvk.h"
@@ -159,6 +160,18 @@ Allocation Allocator::allocate(const VkMemoryRequirements& req, VkMemoryProperty
     }
     stop("allocator: no space for %llu bytes", (unsigned long long)req.size);
 }
+Allocation Allocator::try_allocate(const VkMemoryRequirements& req) {
+    int type = choose(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type < 0) return {};
+    VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    info.allocationSize = req.size; info.memoryTypeIndex = uint32_t(type);
+    Allocation out;
+    if (allocate_backing(info,&out.memory) != VK_SUCCESS) return {};
+    out.type = uint32_t(type); out.size = req.size;
+    memory_add(out.type,req.size); ++dedicated_count_;
+    allocated_ += req.size; used_ += req.size;
+    return out;
+}
 VkResult Allocator::allocate_backing(const VkMemoryAllocateInfo& info, VkDeviceMemory* out) {
     VkResult r = vk.vkAllocateMemory(gpu.device, &info, nullptr, out);
     if (!running_ || (r != VK_ERROR_OUT_OF_DEVICE_MEMORY && r != VK_ERROR_OUT_OF_HOST_MEMORY &&
@@ -177,6 +190,7 @@ void Allocator::free_dedicated(const Allocation& a) {
 }
 void Allocator::reap() {
     pthread_setname_np(pthread_self(), "RDVKMemFree");
+    native_worker("rdvk-memory");
     std::unique_lock lock(retire_mutex_);
     for (;;) {
         retire_wake_.wait(lock, [this] { return stopping_ || retire_count_; });
@@ -1273,6 +1287,7 @@ void Gpu::submit_now(Submission& job) {
 
 void Gpu::submit_loop() {
     pthread_setname_np(pthread_self(), "rdvk-queue");
+    native_worker("rdvk-queue", true);
     std::unique_lock lock(submissions_mutex_);
     for (;;) {
         submissions_ready_.wait(lock, [&] { return submission_stop_ || !submissions_.empty(); });
@@ -1286,6 +1301,20 @@ void Gpu::submit_loop() {
         submitting_ = false;
         submissions_ready_.notify_all();
     }
+}
+
+void Gpu::retire_completed() {
+    std::unique_lock submissions_lock(submissions_mutex_);
+    if(!submissions_.empty() || submitting_ || !device)return;
+    std::vector<std::function<void()>> retired;
+    { std::lock_guard lock(garbage_mutex_);
+      for(auto &f:frames_) if(f.serial && f.serial < serial_ && vk.vkGetFenceStatus(device,f.fence)==VK_SUCCESS) {
+        for(auto &callback:f.garbage)retired.push_back(std::move(callback));
+        f.garbage.clear();
+      }
+    }
+    submissions_lock.unlock();
+    for(auto &callback:retired)callback();
 }
 
 void Gpu::wait_idle() {

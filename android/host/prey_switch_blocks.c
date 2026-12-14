@@ -3,6 +3,7 @@
  * `jmp rcx` at 0x181B6F524 could not enter them. Each entry is the original
  * block; edges that leave the block dispatch to an existing lifted function. */
 #include "win64.h"
+#include "prey_edition.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -497,11 +498,7 @@ static void block_180D39414(CPU *c) { link_child(c, 0x180D39414ull, 0x68); }
  *   BA 10 00 00 00     mov edx, 0x10
  *   E9 16 77 0A 00     jmp 0x180E29DD0
  * edx nonzero tells that free to subtract the header dword at [ptr-4]. */
-static void block_180D826B0(CPU *c) {
-    c->rip = 0x180D826B0ull;
-    SET32(c->rdx, 0x10u);
-    dispatch(c, 0x180E29DD0ull);
-}
+void prey_sized_free(CPU *c);
 
 /* Deleter stored at object+0x38. The lift folded it into L_000180E6CA80,
  * whose entry is the imul thunk ten bytes earlier, so `call [rbx+0x38]`
@@ -2059,85 +2056,10 @@ static void block_181455AB2(CPU *c) {
 void L_00018023B510(CPU *c);
 void L_00018023C080(CPU *c);
 
-static const uint32_t occl_dim[4] = {
-    0x43800000u, 0x43000000u, 0x43800000u, 0x43000000u
-};
-static const uint64_t occl_grid_va = 0x18245AF00ull;
-static const uint64_t occl_obj_va = 0x18243AE00ull;
-static unsigned occl_logs;
-static int occl_grid_filled;
-static int occl_quiet;
-volatile int prey_occl_depth;
-static unsigned occl_oob_logs;
-
-/* A span whose end is the setup's "invalid vertex" marker (the cvttps2dq result OR-ed with an
- * all-ones w <= 0 mask: 0xFFFF in 16 bits) never ends: X steps by 4 up to 0xFFFC and wraps, so the
- * row walks off the grid until it reaches unmapped memory (c1-162 at 0x1864B0000, c1-164 at the
- * widened guard end 0x19245AF00).  At the first access past the grid the guard ends the span: the
- * bounds this loop compares with are set to 0, so the inner loop (X < end) and the row loop
- * (Y < end) both stop after the current iteration, whose read was far-Z and whose write was
- * skipped.  BF20/C9F0 compare ax with r9w and r8w with bx (reloaded per triangle from its record);
- * CD90 compares eax with r11d and r10d (loaded once per box, dead after the loops).  The coverage
- * buffer only misses that invalid primitive. */
-static unsigned occl_stops;
-void prey_occl_note(uint64_t addr) {
-    unsigned n;
-    CPU *c = prey_cpu;
-    if (c) {
-        if (c->rip == 0x18023CD90ull) {
-            c->r11 &= ~UINT64_C(0xFFFFFFFF);
-            c->r10 &= ~UINT64_C(0xFFFFFFFF);
-        } else {
-            c->r9 &= ~UINT64_C(0xFFFF);
-            c->rbx &= ~UINT64_C(0xFFFF);
-        }
-        n = __atomic_add_fetch(&occl_stops, 1u, __ATOMIC_RELAXED);
-        if (!occl_quiet && (n <= 4 || (n & (n - 1)) == 0))
-            fprintf(stderr, "PREY_OCCL_STOP n=%u addr=0x%" PRIx64 " rip=0x%" PRIx64 "\n", n, addr, c->rip);
-    }
-    if (occl_quiet) return;
-    n = occl_oob_logs;
-    if (n >= 4) return;
-    occl_oob_logs = n + 1;
-    fprintf(stderr, "PREY_OCCL_OOB addr=0x%" PRIx64 " rip=0x%" PRIx64 "\n",
-            addr, prey_cpu ? prey_cpu->rip : 0);
-}
-
-static void occl_prepare(CPU *c) {
-    uint64_t obj = c->rcx;
-    uint32_t hdr[4];
-    uint64_t grid;
-    int differ;
-    int filled = 0;
-    if (!obj) return;
-    memcpy(hdr, (const void *)(uintptr_t)obj, sizeof hdr);
-    differ = memcmp(hdr, occl_dim, sizeof hdr) != 0;
-    grid = rd64(obj + 0x68ull);
-    if (!grid) {
-        grid = occl_grid_va;
-        wr64(obj + 0x68ull, grid);
-    }
-    if (!occl_grid_filled && grid == occl_grid_va) {
-        if (rd32(grid) == 0) {
-            uint32_t i;
-            for (i = 0; i < 0x8000u; ++i)
-                wr32(grid + (uint64_t)i * 4u, 0x501502F9u);
-            filled = 1;
-        }
-        occl_grid_filled = 1;
-    }
-    if (differ)
-        memcpy((void *)(uintptr_t)obj, occl_dim, sizeof occl_dim);
-    if (!occl_quiet && obj == occl_obj_va && occl_logs < 4) {
-        ++occl_logs;
-        fprintf(stderr,
-                "PREY_OCCL obj=0x%" PRIx64
-                " hdr=%08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
-                " grid=0x%" PRIx64 " differ=%d fill=%d\n",
-                obj, hdr[0], hdr[1], hdr[2], hdr[3], grid, differ, filled);
-    }
-}
-
+extern int occl_quiet;
+extern const uint32_t occl_dim[4];
+#define occl_grid_va (prey_edition()->addresses.occlusion_grid)
+void occl_prepare(CPU *);
 static void block_18023B510(CPU *c) {
     occl_prepare(c);
     __atomic_add_fetch(&prey_occl_depth, 1, __ATOMIC_RELAXED);
@@ -2492,7 +2414,7 @@ void (*prey_switch_block(uint64_t target))(CPU *)
     case 0x180D393FDull: return block_180D393FD;
     case 0x180D39407ull: return block_180D39407;
     case 0x180D39414ull: return block_180D39414;
-    case 0x180D826B0ull: return block_180D826B0;
+    case 0x180D826B0ull: return prey_sized_free;
     case 0x180E6CA90ull: return block_180E6CA90;
     case 0x1802F8C12ull: return block_1802F8C12;
     case 0x180EBE33Cull: return block_180EBE33C;

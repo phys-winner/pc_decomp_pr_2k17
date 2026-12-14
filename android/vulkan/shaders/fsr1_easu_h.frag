@@ -11,6 +11,7 @@
 
 layout(constant_id = 3) const uint s_output_width = 1;
 layout(constant_id = 4) const uint s_output_height = 1;
+layout(constant_id = 5) const bool s_preserve_alpha = false;
 layout(set = 0, binding = 0) uniform sampler2D s_image;
 layout(location = 0) out vec4 o_color;
 layout(push_constant) uniform present_info_t { ivec2 src_offset; uvec2 src_extent; };
@@ -27,5 +28,5 @@ void main() {
     AF1(src_extent.x), AF1(src_extent.y), AF1(s_output_width), AF1(s_output_height));
   AH3 color;
   FsrEasuH(color, AU2(gl_FragCoord.xy), c0, c1, c2, c3);
-  o_color = vec4(AF3(color), 1.0);
+  o_color = vec4(AF3(color), s_preserve_alpha ? textureLod(s_image, gl_FragCoord.xy / vec2(s_output_width, s_output_height), 0.0).a : 1.0);
 }

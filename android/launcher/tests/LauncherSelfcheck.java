@@ -33,6 +33,9 @@ public final class LauncherSelfcheck {
         Texts.reset();
         globs();
         paths();
+        mooncrash(new File(fixtures, "mooncrash"));
+        manifestEditionReadiness(fixtures);
+        steamDiscovery(fixtures);
         texts();
         hyperOs();
         sizes();
@@ -60,6 +63,220 @@ public final class LauncherSelfcheck {
         turnip(new File(fixtures, "turnip"));
         System.out.println(checks + " checks, " + failures + " failed");
         System.exit(failures == 0 ? 0 : 1);
+    }
+
+    private static void steamDiscovery(File fixtures) throws Exception {
+        File manifest = new File(fixtures, "base-required.txt");
+        if (!manifest.isFile()) return;
+        Spec.Part p = new Spec.Part(); p.id = "game";
+        p.required.addAll(Files.readAllLines(manifest.toPath())); p.marker = p.required.get(0);
+        p.requiredByEdition.put("base", new ArrayList<>(p.required));
+        p.requiredByEdition.put("whiplash", Files.readAllLines(new File(fixtures, "edition-required.txt").toPath()));
+        Spec.Distribution d = new Spec.Distribution(); d.id = "prey"; d.parts.add(p);
+        for (String only : new String[]{"both", "base", "whiplash"}) {
+            File parent = new File(fixtures, "steam-" + only), common = new File(parent, "steamapps/common");
+            File root = new File(common, only.equals("both") ? "Prey" : "Copied installation");
+            for (String edition : p.requiredByEdition.keySet()) if (only.equals("both") || only.equals(edition))
+                for (String path : p.requiredByEdition.get(edition)) {
+                    File entry = new File(root, path);
+                    if (path.endsWith("/")) entry.mkdirs(); else write(entry, 1);
+                }
+            List<File> picks = new ArrayList<>(Arrays.asList(parent, common, root));
+            for (String deep : new String[]{"Whiplash", "Binaries/Danielle/x64/Release", "Whiplash/GameSDK/Levels/Campaign/Whiplash/Crater"})
+                if (new File(root,deep).isDirectory()) picks.add(new File(root,deep));
+            for (File picked : picks) {
+                List<Install.Found> found = Install.discover(d, picked);
+                check(found.size() == 1 && found.get(0).folder.equals(root), "Steam/copy selection resolves one root: " + only + "/" + picked.getName());
+                for (String edition : p.requiredByEdition.keySet())
+                    check(Install.editionPresent(p, found.get(0).folder, edition) == (only.equals("both") || only.equals(edition)),
+                        "one selection discovers exactly installed editions: " + only + "/" + edition);
+            }
+        }
+        check(Texts.editionPlay(null, "whiplash").equals("☾  Play Mooncrash"), "Mooncrash Play has its own icon and title");
+        check(Texts.editionPlay(null, "base").equals("▶  Play Prey"), "base Play has its own icon and title");
+    }
+
+    private static void mooncrash(File folder) throws Exception {
+        Spec.Part p = new Spec.Part(); p.id="game"; p.folder=folder.getPath(); p.title="Prey";
+        p.required.add("GameSDK/Textures.pak"); p.marker="GameSDK/Textures.pak";
+        p.requiredByEdition.put("base", new ArrayList<>(p.required));
+        p.requiredByEdition.put("whiplash", Arrays.asList("Whiplash/Binaries/Danielle/x64/Release/PreyDll.dll",
+            "Whiplash/Engine/Engine.pak", "Whiplash/GameSDK/GameData.pak"));
+        p.requiredByEdition.put("whiplash", new ArrayList<>(p.requiredByEdition.get("whiplash")));
+        p.requiredByEdition.get("whiplash").add("Whiplash/GameSDK/Precache/Campaign.pak");
+        p.needed.add(new Glob("GameSDK/")); p.needed.add(new Glob("Whiplash/"));
+        check(!Install.present(p, folder), "empty install unavailable");
+        for (String path : p.requiredByEdition.get("whiplash")) write(new File(folder, path), 1);
+        check(Install.present(p,folder) && Install.editionPresent(p,folder,"whiplash"), "Mooncrash root needs no Textures.pak");
+        check(!Install.editionPresent(p,folder,"base"), "Mooncrash cannot satisfy base files");
+        write(new File(folder,"GameSDK/Textures.pak"),1);
+        check(Install.editionPresent(p,folder,"base"), "both editions available");
+        Spec.Distribution d=new Spec.Distribution();d.id="prey";d.parts.add(p);
+        for (String prefix : new String[]{"", "Whiplash/", "Prey/Whiplash/"}) {
+            File archive=new File(folder,"mc-"+prefix.length()+".zip");
+            try (java.util.zip.ZipOutputStream out=new java.util.zip.ZipOutputStream(new FileOutputStream(archive))) {
+                for (String path : new String[]{"Binaries/Danielle/x64/Release/PreyDll.dll", "Engine/Engine.pak",
+                        "GameSDK/GameData.pak", "GameSDK/Precache/Campaign.pak", "GameSDK/Levels/Campaign/Whiplash/Crater/levelData_textures.pak"}) {
+                    out.putNextEntry(new java.util.zip.ZipEntry(prefix+path));out.write(1);out.closeEntry();
+                }
+            }
+            try (Zip zip=new Zip(new FileInputStream(archive).getChannel())) {
+                List<Install.ArchivePart> plans=Install.plan(zip,Collections.singletonList(d));
+                check(plans.size()==1 && plans.get(0).part.importSubfolder.equals("Whiplash"), "standalone MC archive target "+prefix);
+                check(plans.size()==1 && plans.get(0).size==5 && plans.get(0).paths.size()==5, "MC archive size includes level paks "+prefix);
+                File target = new File(folder,"standalone-"+prefix.length());
+                write(new File(target,"GameSDK/Textures.pak"),3);
+                Install.UnpackJob job=new Install.UnpackJob(null,zip,plans,Collections.singletonList(new File(target,"Whiplash")));
+                job.run();
+                check(job.failure==null && new File(target,"GameSDK/Textures.pak").length()==3 &&
+                    new File(target,"Whiplash/GameSDK/Levels/Campaign/Whiplash/Crater/levelData_textures.pak").length()==1,
+                    "standalone import preserves base and level pak "+prefix);
+            }
+        }
+        File fullArchive = new File(folder,"full.zip");
+        try (java.util.zip.ZipOutputStream out=new java.util.zip.ZipOutputStream(new FileOutputStream(fullArchive))) {
+            for (String path : new String[]{"Prey/GameSDK/Textures.pak", "Prey/Whiplash/GameSDK/Precache/Campaign_textures-part0.pak"}) {
+                out.putNextEntry(new java.util.zip.ZipEntry(path));out.write(1);out.closeEntry();
+            }
+        }
+        try (Zip zip=new Zip(new FileInputStream(fullArchive).getChannel())) {
+            List<Install.ArchivePart> plans=Install.plan(zip,Collections.singletonList(d));
+            check(plans.size()==1 && plans.get(0).part.importSubfolder.isEmpty() && plans.get(0).paths.size()==2,
+                "full Prey archive retains Whiplash subtree");
+            File target=new File(folder,"unpacked");
+            Install.UnpackJob job=new Install.UnpackJob(null,zip,plans,Collections.singletonList(target));job.run();
+            check(job.failure==null && new File(target,"Whiplash/GameSDK/Precache/Campaign_textures-part0.pak").length()==1,
+                "full import writes MC below root");
+        }
+        editionRegressions(folder, p, d);
+        File dll=new File(folder,"Whiplash/Binaries/Danielle/x64/Release/PreyDll.dll");
+        write(dll,0);
+        check(!Install.editionPresent(p,folder,"whiplash"), "zero-byte Mooncrash DLL disabled");
+    }
+
+    private static void manifestEditionReadiness(File fixtures) throws Exception {
+        File manifest = new File(fixtures,"edition-required.txt");
+        if (!manifest.isFile()) return;
+        Spec.Part p = new Spec.Part();p.id="game";p.title="Game";p.required.add("base.dat");p.marker="base.dat";
+        List<String> required = Files.readAllLines(manifest.toPath(), java.nio.charset.StandardCharsets.UTF_8);
+        p.requiredByEdition.put("whiplash",required);
+        File root=new File(fixtures,"edition-readiness");
+        for (String path : required) if (!path.contains("/Levels/")) write(new File(root,path),1);
+        check(!Install.editionPresent(p,root,"whiplash"), "9: missing playable levels cannot be Ready");
+        for (String path : required) write(new File(root,path),1);
+        check(Install.editionPresent(p,root,"whiplash")&&!Install.editionPresent(p,root,"base"),
+            "9: complete standalone edition is ready without base game");
+        for (String path : new String[]{"Whiplash/GameSDK/Precache/Campaign.pak","Whiplash/Engine/Shaders.pak",
+                "Whiplash/GameSDK/Levels/Campaign/Whiplash/Crater/level.pak"}) {
+            check(required.contains(path), "9: runtime dependency is in manifest "+path);
+            new File(root,path).delete();
+            check(!Install.editionPresent(p,root,"whiplash"), "9: missing required runtime asset disables Play "+path);
+            write(new File(root,path),1);
+        }
+        File zipFile=new File(fixtures,"zero-campaign.zip");
+        try (java.util.zip.ZipOutputStream out=new java.util.zip.ZipOutputStream(new FileOutputStream(zipFile))) {
+            for(String path : required) {
+                out.putNextEntry(new java.util.zip.ZipEntry(path));
+                if (!path.endsWith("/Precache/Campaign.pak")) out.write(1);
+                out.closeEntry();
+            }
+        }
+        Spec.Distribution d=new Spec.Distribution();d.id="game";d.parts.add(p);
+        File destination=new File(fixtures,"staged-validated/Whiplash");write(new File(destination,"owner.dat"),7);
+        try (Zip zip=new Zip(new FileInputStream(zipFile).getChannel())) {
+            List<Install.ArchivePart> plans=Install.plan(zip,Collections.singletonList(d));
+            check(plans.size()==1, "9: archive candidate can be inspected before nonempty staged validation");
+            Install.UnpackJob job=new Install.UnpackJob(null,zip,plans,Collections.singletonList(destination));job.run();
+            check(job.failure!=null && new File(destination,"owner.dat").length()==7,
+                "9: incomplete staged import fails before replacing installed data");
+        }
+    }
+
+    private static void editionRegressions(File folder, Spec.Part p, Spec.Distribution d) throws Exception {
+        Spec.Part standalone = Install.editionPart(p, "whiplash", true);
+        File custom = new File(folder, "custom-parent");
+        File lower = new File(custom, "whiplash");
+        for (String required : standalone.required) write(new File(lower, required), 2);
+        check(Install.standaloneTarget(custom, standalone).getCanonicalFile().equals(lower.getCanonicalFile()), "13: import reuses existing child spelling");
+        File unknown = new File(folder, "unknown-parent");
+        write(new File(unknown, "Whiplash/owner-save"), 7);
+        File safe = Install.standaloneTarget(unknown, standalone);
+        check(!safe.exists() && !safe.getParentFile().equals(unknown)
+            && safe.getName().equals("Whiplash"), "1: unknown child gets fresh parent and canonical child");
+        check(new File(unknown,"Whiplash/owner-save").length()==7, "1: unknown data survives planning");
+        long preserved = Install.preservedBytes(custom, Collections.singletonList("GameSDK/Textures.pak"), p);
+        check(preserved == 2 * standalone.required.size(), "12: base replacement budgets complete preserved DLC");
+        check(Install.preservedBytes(custom, Collections.singletonList("WHIPLASH/new.pak"), p) == preserved,
+            "partial DLC always budgets complete existing edition");
+        File baseZip = new File(folder,"replace-base.zip");
+        try (java.util.zip.ZipOutputStream out=new java.util.zip.ZipOutputStream(new FileOutputStream(baseZip))) {
+            out.putNextEntry(new java.util.zip.ZipEntry("GameSDK/Textures.pak"));out.write(1);out.closeEntry();
+        }
+        try (Zip zip=new Zip(new FileInputStream(baseZip).getChannel())) {
+            List<Install.ArchivePart> plans=Install.plan(zip,Collections.singletonList(d));
+            Install.UnpackJob job=new Install.UnpackJob(null,zip,plans,Collections.singletonList(custom));job.run();
+            check(job.failure==null && Install.editionPresent(p,custom,"whiplash")
+                && Install.child(custom,"Whiplash/GameSDK/Precache/Campaign.pak").length()==2,
+                "12: base replacement carries the fully budgeted existing edition");
+        }
+        for (int partialSize : new int[]{0, 1}) {
+            File partialZip = new File(folder,"partial-dlc-" + partialSize + ".zip");
+            try (java.util.zip.ZipOutputStream out=new java.util.zip.ZipOutputStream(new FileOutputStream(partialZip))) {
+                out.putNextEntry(new java.util.zip.ZipEntry("GameSDK/Textures.pak"));out.write(1);out.closeEntry();
+                out.putNextEntry(new java.util.zip.ZipEntry("Whiplash/Binaries/Danielle/x64/Release/PreyDll.dll"));
+                out.write(new byte[partialSize]);out.closeEntry();
+            }
+            try (Zip zip=new Zip(new FileInputStream(partialZip).getChannel())) {
+                List<Install.ArchivePart> plans=Install.plan(zip,Collections.singletonList(d));
+                Install.UnpackJob job=new Install.UnpackJob(null,zip,plans,Collections.singletonList(custom));job.run();
+                check(job.failure==null && Install.editionPresent(p,custom,"whiplash"), "partial incoming DLC cannot remove complete installed DLC");
+                for (String path : p.requiredByEdition.get("whiplash"))
+                    check(Install.child(custom,path).length()==2, "preserved complete DLC byte sizes " + partialSize + "/" + path);
+            }
+        }
+        File nested = new File(folder,"outer-incomplete.zip");
+        try (java.util.zip.ZipOutputStream out=new java.util.zip.ZipOutputStream(new FileOutputStream(nested))) {
+            for (String path : standalone.required) {
+                // Outer root shares the common files but lacks the campaign and base texture marker.
+                if (!path.equals("GameSDK/Precache/Campaign.pak")) {
+                    out.putNextEntry(new java.util.zip.ZipEntry("Prey/"+path));out.write(1);out.closeEntry();
+                }
+                out.putNextEntry(new java.util.zip.ZipEntry("Prey/Whiplash/"+path));out.write(1);out.closeEntry();
+            }
+        }
+        try (Zip zip=new Zip(new FileInputStream(nested).getChannel())) {
+            List<Install.ArchivePart> plans=Install.plan(zip, Collections.singletonList(d));
+            check(plans.size()==1 && plans.get(0).root.equals("prey/whiplash/"),
+                "6: incomplete outer candidate cannot hide complete standalone child");
+        }
+        File mounted = new File(folder,"mounted.zip"), index = new File(folder,"mounted.zmi"), sidecar = new File(folder,"sidecar");
+        Spec.Part mountedPart=new Spec.Part();mountedPart.required.add("bin/game.dll");
+        for (int size : new int[]{0,3}) {
+            try (java.util.zip.ZipOutputStream out=new java.util.zip.ZipOutputStream(new FileOutputStream(mounted))) {
+                out.putNextEntry(new java.util.zip.ZipEntry("bin/game.dll"));out.write(new byte[size]);out.closeEntry();
+            }
+            try (Zip zip=new Zip(new FileInputStream(mounted).getChannel())) {
+                StoredArchive.Plan plan=StoredArchive.plan(zip,"",Collections.emptyList());
+                index.delete();
+                StoredArchive.writeIndex(plan,zip.length(),StoredArchive.fingerprint(zip),index);
+            }
+            check(!Install.mountedPresent(mountedPart,sidecar,index), "10: zero or missing sidecar DLL disables readiness "+size);
+        }
+        write(new File(sidecar,"bin/game.dll"),3);
+        check(Install.mountedPresent(mountedPart,sidecar,index), "10: complete extracted DLL enables mounted readiness");
+        write(new File(sidecar,"bin/game.dll"),2);
+        check(!Install.mountedPresent(mountedPart,sidecar,index), "10: truncated extracted DLL disables readiness");
+        // A stored zero-byte entry must also fail, independently of the sidecar flag.
+        try (java.util.zip.ZipOutputStream out=new java.util.zip.ZipOutputStream(new FileOutputStream(mounted))) {
+            java.util.zip.ZipEntry entry=new java.util.zip.ZipEntry("bin/game.dll");
+            entry.setMethod(java.util.zip.ZipEntry.STORED);entry.setSize(0);entry.setCompressedSize(0);entry.setCrc(0);
+            out.putNextEntry(entry);out.closeEntry();
+        }
+        try (Zip zip=new Zip(new FileInputStream(mounted).getChannel())) {
+            index.delete();
+            StoredArchive.writeIndex(StoredArchive.plan(zip,"",Collections.emptyList()),zip.length(),StoredArchive.fingerprint(zip),index);
+        }
+        check(!Install.mountedPresent(mountedPart,sidecar,index), "10: zero-byte stored DLL disables readiness");
     }
 
     private static void cacheFormats() {
@@ -217,10 +434,56 @@ public final class LauncherSelfcheck {
         Files.write(bare.toPath(), program);
         check(refused(bare, drivers, "AArch64 shared"), "an executable is refused");
         Files.write(bare.toPath(), "these words are not a driver library at all".getBytes("UTF-8"));
-        check(refused(bare, drivers, "64-bit"), "a file that is no ELF is refused");
+        check(refused(bare, drivers, "too short"), "a file that is no ELF is refused");
         File missing = zip(new File(dir, "missing.zip"), "meta.json", "{\"libraryName\": \"vulkan.ad07xx.so\"}".getBytes("UTF-8"),
             "other.so", library);
         check(refused(missing, drivers, "lacks"), "a package without its library is refused");
+        byte[] stub = new byte[32];
+        stub[0] = 0x7F; stub[1] = 'E'; stub[2] = 'L'; stub[3] = 'F';
+        File wrong = zip(new File(dir, "wrong.zip"), "helper.so", stub, "meta.json",
+            "{\"name\": \"real\", \"libraryName\": \"vulkan.purple.so\"}".getBytes("UTF-8"), "vulkan.purple.so", library);
+        String[] picked = VulkanDriver.TURNIP.unpack(wrong, "wrong.zip", drivers);
+        check(driver[0].equals(picked[0]) && "real".equals(picked[1]), "meta.json's library wins over an earlier stub .so");
+        File unnamed = zip(new File(dir, "unnamed.zip"), "helper.so", stub, "libvulkan_freedreno.so", library);
+        check(driver[0].equals(VulkanDriver.TURNIP.unpack(unnamed, "unnamed.zip", drivers)[0]),
+            "without meta.json the only non-stub .so is the driver");
+        byte[] truncated = java.util.Arrays.copyOf(library, 1136);
+        /* Claim a load and a section table past the 1136-byte prefix, as a cut-off real ELF does. */
+        truncated[32] = 64; truncated[54] = 56; truncated[56] = 1;
+        truncated[40] = (byte) 0x00; truncated[41] = (byte) 0x10; truncated[58] = 64; truncated[60] = 1;
+        File cut = new File(dir, "cut.so");
+        Files.write(cut.toPath(), truncated);
+        check(refused(cut, drivers, "damaged"), "a 1136-byte ELF whose headers sit past the end is refused");
+        /* install() copies the picker file to picked-*.part inside the drivers dir, then unpacks that path.
+           unpack must not deleteParts(dir) first, or the copy is gone and every import dies with ENOENT. */
+        File pickedOk = File.createTempFile("picked-", ".part", drivers);
+        Files.write(pickedOk.toPath(), library);
+        String[] fromPart = VulkanDriver.TURNIP.unpack(pickedOk, "picked-driver.so", drivers);
+        File storedPart = new File(drivers, fromPart[0]);
+        check(fromPart[0].matches("libturnip-[0-9a-f]{64}[.]so") && storedPart.isFile()
+            && Arrays.equals(library, Files.readAllBytes(storedPart.toPath())),
+            "a picked-*.part inside the drivers dir unpacks and the stored library stays: " + Arrays.toString(fromPart));
+        pickedOk.delete();
+        File pickedCut = File.createTempFile("picked-", ".part", drivers);
+        Files.write(pickedCut.toPath(), truncated);
+        java.util.Set<String> turnips = new java.util.TreeSet<String>();
+        File[] have = drivers.listFiles((d, name) -> name.startsWith("libturnip-") && name.endsWith(".so"));
+        if (have != null) for (File one : have) turnips.add(one.getName());
+        IOException damage = null;
+        try {
+            VulkanDriver.TURNIP.unpack(pickedCut, "qa-truncated-driver.so", drivers);
+        } catch (IOException e) {
+            damage = e;
+        }
+        pickedCut.delete();
+        check(damage != null && VulkanDriver.damaged(damage),
+            "a truncated ELF prefix in picked-*.part is damaged, not a missing file: " + damage);
+        File[] still = drivers.listFiles((d, name) -> name.startsWith("libturnip-") && name.endsWith(".so"));
+        java.util.Set<String> afterCut = new java.util.TreeSet<String>();
+        if (still != null) for (File one : still) afterCut.add(one.getName());
+        check(turnips.equals(afterCut), "a damaged picked-*.part leaves no libturnip-*.so: " + afterCut);
+        check(driver[0].equals("libturnip-" + VulkanDriver.sha(new File(drivers, driver[0])) + ".so"),
+            "the stored name is the SHA-256 of the bytes that were kept");
         check("evil.so".equals(VulkanDriver.TURNIP.safe("../../evil.so")) && "libvulkan_turnip.so".equals(VulkanDriver.TURNIP.safe("..")),
             "names lose their folders and leading dots");
         File[] left = drivers.listFiles((d, name) -> name.endsWith(".part"));
@@ -236,12 +499,18 @@ public final class LauncherSelfcheck {
         }
     }
 
-    /** An ELF header: class (1 = 32, 2 = 64 bit), little-endian, type and machine; padded to 64 bytes. */
+    /** A tiny ELF64 image: header, one PT_LOAD that covers the file, and a section table inside it. */
     private static byte[] elf(int elfClass, int type, int machine) {
-        byte[] data = new byte[64];
+        byte[] data = new byte[64 + 56 + 64];
         data[0] = 0x7F; data[1] = 'E'; data[2] = 'L'; data[3] = 'F';
         data[4] = (byte) elfClass; data[5] = 1; data[6] = 1;
         data[16] = (byte) type; data[18] = (byte) machine; data[19] = (byte) (machine >> 8);
+        data[32] = 64; data[40] = (byte) (64 + 56);
+        data[52] = 64; data[54] = 56; data[56] = 1; data[58] = 64; data[60] = 1;
+        data[64] = 1; /* PT_LOAD */
+        int filesz = data.length;
+        data[64 + 32] = (byte) filesz; data[64 + 33] = (byte) (filesz >> 8);
+        data[64 + 40] = (byte) filesz; data[64 + 41] = (byte) (filesz >> 8);
         return data;
     }
 
@@ -304,6 +573,11 @@ public final class LauncherSelfcheck {
         Field f = Texts.class.getDeclaredField("TEXTS");
         f.setAccessible(true);
         String[][] table = (String[][]) f.get(null);
+        for (int id : new int[]{Texts.EDITION, Texts.EDITION_FILES_MISSING, Texts.EDITION_RUNNING, Texts.EDITIONS_FOUND, Texts.PLAY_EDITION, Texts.SWITCH_EDITION, Texts.SWITCH_CONFIRM, Texts.SWITCH_MISSING, Texts.SWITCH_WAIT})
+            for (int language = 1; language < Texts.LANGUAGES.length; language++)
+                check(!table[id][language].equals(table[id][0]) || id == Texts.EDITION && language == 2,
+                    "edition text " + id + " is translated into " + Texts.LANGUAGES[language]);
+        check(table[Texts.EDITION_RUNNING][1].contains("Выйдите из игры"), "Russian edition guard explains how to exit");
         check(table.length == Texts.LAST + 1, "one row per text id (" + table.length + " rows, last id " + Texts.LAST + ")");
         check(Texts.t(null, Texts.PICKER_DISABLED_BUILTIN).endsWith("The built-in browser is used instead."),
             "the disabled-picker note is a whole sentence");
@@ -368,8 +642,13 @@ public final class LauncherSelfcheck {
         check("Game language files are missing: INT".equals(Launch.refusal(record, "10:1")), "Launch.failed records the reason: " + record);
         check(Renderers.failed(record, "10:1") == null, "a refused start does not blame the renderer");
         check("1".equals(record.getProperty("started")) && "gles".equals(record.getProperty("renderer")), "the start record stays");
+        State.update(dir, State.launch("ut3"), values -> values.setProperty("edition", "whiplash"));
+        RendererFailure.write(RendererFailure.file(dir,"ut3"), 298, "lost", "gles", System.currentTimeMillis(), 0, "old Mooncrash error");
         Launch.recordStart(dir, "ut3", "10:1", "dxvk");
         record = State.read(dir, State.launch("ut3"));
+        check("whiplash".equals(State.read(dir, State.launch("ut3-whiplash")).getProperty("edition")), "outgoing launch record is archived under its actual edition");
+        check(Launch.fatalSignal(dir, "ut3-whiplash", 298, 1) == 11, "outgoing native crash diagnostics survive the next start");
+        check(RendererFailure.read(RendererFailure.file(dir,"ut3-whiplash")).reason.equals("old Mooncrash error"), "outgoing renderer diagnostics survive under their edition");
         check(Launch.refusal(record, "10:1") == null && "dxvk".equals(Renderers.failed(record, "10:1")), "a new start clears the reason");
         State.update(dir, State.launch("ut3"), values -> values.setProperty("reached", "1"));
         check(Renderers.failed(State.read(dir, State.launch("ut3")), "10:1") == null, "a start that reached its first frame did not fail");
@@ -618,6 +897,30 @@ public final class LauncherSelfcheck {
             }
         }
         StoredArchive.writeIndex(plan, zip.length(), StoredArchive.fingerprint(zip), index);
+        check(StoredArchive.matches(zip,index), "archive fingerprint and size match");
+        File changedZip=new File(file+".changed");
+        byte[] replacement=java.nio.file.Files.readAllBytes(file.toPath());
+        for(int i=0;i<replacement.length-20;i++)if(replacement[i]==0x50&&replacement[i+1]==0x4b&&replacement[i+2]==1&&replacement[i+3]==2){replacement[i+16]^=1;break;}
+        java.nio.file.Files.write(changedZip.toPath(),replacement);
+        try(Zip replaced=new Zip(new FileInputStream(changedZip).getChannel())) {
+            check(!StoredArchive.matches(replaced,index), "same URI and length with changed ZIP rejects old offsets");
+        }
+        java.nio.file.Files.write(changedZip.toPath(),Arrays.copyOf(replacement,replacement.length-1));
+        boolean rejected=false;
+        try(Zip truncated=new Zip(new FileInputStream(changedZip).getChannel())) {rejected=!StoredArchive.matches(truncated,index);}
+        catch(IOException expected){rejected=true;}
+        check(rejected,"shorter ZIP at same URI rejects old offsets");
+        File changedIndex=new File(index+".changed");
+        java.nio.file.Files.copy(index.toPath(),changedIndex.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        try(java.io.RandomAccessFile r=new java.io.RandomAccessFile(changedIndex,"rw")) {
+            r.seek(8);r.writeLong(0);
+        }
+        check(!StoredArchive.matches(zip,changedIndex), "changed length cannot reuse index");
+        java.nio.file.Files.copy(index.toPath(),changedIndex.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        try(java.io.RandomAccessFile r=new java.io.RandomAccessFile(changedIndex,"rw")) {
+            r.seek(16);r.write(new byte[32]);
+        }
+        check(!StoredArchive.matches(zip,changedIndex), "same length changed central directory cannot reuse index");
         check(index.isFile() && index.length() > 48, "the index is written");
         byte[] head = new byte[4];
         try (FileInputStream in = new FileInputStream(index)) { check(in.read(head) == 4 && "ZMI1".equals(new String(head, "US-ASCII")), "index magic"); }

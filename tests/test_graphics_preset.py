@@ -19,6 +19,18 @@ import java.util.Arrays;
 public class GraphicsPresetCheck {
     public static void main(String[] args) throws Exception {
         Path cfg = Paths.get(args[0]).resolve("profile/game.cfg");
+        // Old Auto/missing/zero choices and every explicit selection survive both toggle directions.
+        String[] scales = {null, "", "auto", "0", "invalid", "20", "25", "35", "50", "75", "100"};
+        for (String scale : scales) for (int override : new int[]{0, 20, 50, 100}) {
+            int expected = override != 0 ? override : (scale != null && scale.matches("20|25|35|50|75|100"))
+                ? Integer.parseInt(scale) : 50;
+            for (boolean potato : new boolean[]{false, true, false, true}) {
+                if (potato) GraphicsPreset.forceLowest(cfg);
+                else GraphicsPreset.prepare(cfg, 1, false);
+                assert GraphicsPreset.renderScale(scale, override) == expected : scale + "/" + override;
+            }
+        }
+        Files.delete(cfg);
         assert GraphicsPreset.forceLowest(cfg).equals("potato-low");
         assert new String(Files.readAllBytes(cfg), StandardCharsets.ISO_8859_1)
             .contains("sys_spec = 1");
@@ -53,4 +65,8 @@ public class GraphicsPresetCheck {
 
 
 if __name__ == "__main__":
+    main()
+
+
+def test_graphics_preset_and_saved_resolution():
     main()

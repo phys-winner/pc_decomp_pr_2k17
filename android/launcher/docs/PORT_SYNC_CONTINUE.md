@@ -6,7 +6,7 @@
 > `prey_2017/prompts/offline-shader-library.md`, `the_void/prompts/vulkan-offline-shaders-common-library.md`,
 > `crashday/prompts/s3tc-no-d3dx9-astc-base.md`. This file is kept as history.
 
-Copy the text below into a new session whose working folder is `E:\static_recompilation\launcher`.
+Copy the text below into a new session whose working folder is `../launcher`.
 
 ---
 
@@ -16,17 +16,17 @@ per-port work is done by one agent per port, **at most two agents at a time, no 
 
 ## Read first
 
-1. `E:\static_recompilation\launcher\build\port-sync-session\BRIEF.md` — the owner's request (verbatim), the
+1. `../launcher\build\port-sync-session\BRIEF.md` — the owner's request (verbatim), the
    uniform 11-item target, the device table and lock protocol, the rules, the report format, and sections 7–8
    (pitfalls; the owner's decisions of the evening). Every agent gets this file as its brief.
-2. `E:\static_recompilation\launcher\build\port-sync-session\reports\*.md` — condensed reports of the finished
+2. `../launcher\build\port-sync-session\reports\*.md` — condensed reports of the finished
    ports with their open questions: `bioshock`, `crashday`, `homm5`, `stronghold_crusader`, `the_void`, `ut3`,
    `frostpunk`, `early-trio`.
-3. `E:\static_recompilation\launcher\build\port-sync-session\BASE_CHANGES.md`, `docs/PORT_AUDIT.md`,
+3. `../launcher\build\port-sync-session\BASE_CHANGES.md`, `docs/PORT_AUDIT.md`,
    `docs/PORT_SYNC_PROMPT.md`, `docs/INTEGRATION.md`.
 
-First actions: `adb devices` (never touch the serial starting `5hgunf`; the owner's reference device starting
-`61151JEA` was absent, the Pixel 10 was behind a keyguard); remove stale folders in
+First actions: `adb devices` (never touch the serial starting `<excluded-device-prefix>`; the owner's reference device starting
+`<reference-device-prefix>` was absent, the Pixel 10 was behind a keyguard); remove stale folders in
 `build/port-sync-session/locks/`; run `python tests/run_tests.py` in the launcher (it passed after the last base
 change — aliases); check `git status` / `git log` in each project you touch, because other sessions of the owner
 commit in the same trees (Heroes V 0.8.3-dev, The Sims 2 0.3-dev, Frostpunk 0.3.2.1-dev, Stronghold edits —
@@ -37,7 +37,7 @@ all intermediate, accepted as valid; build on them, never revert).
 - Common renderer mode ids: `gles`, `vulkan`, `vulkan-turnip`, `vulkan-panvk`; old ids go into the mode's
   `"aliases"` (the base supports them). DXVK is dropped everywhere. Slow modes on weak devices stay offered.
 - PanVK: one maximally stable reference build for all ports, in the shared folder
-  `E:\static_recompilation\launcher\drivers\panvk\` with a manifest (the Frostpunk agent was building the superset
+  `../launcher\drivers\panvk\` with a manifest (the Frostpunk agent was building the superset
   of BioShock's pinned `6e85bc6f…` and Frostpunk's 20 November build `04bde80d…`); until it exists, BioShock's
   binary is the reference. The owner will test stability later.
 - Frostpunk: FSR 3 upscaling / frame generation gone with DXVK is accepted; the Qualcomm system driver is no
@@ -49,10 +49,10 @@ all intermediate, accepted as valid; build on them, never revert).
 - Stronghold: the parallel session's edits are valid; the APK stands as built.
 - The Void: OpenGL ES is what players get now; the Vulkan fix, offline fixed-function shaders, removal of
   bytecode and the common library of both editions are a later project —
-  `E:\static_recompilation\the_void\prompts\vulkan-offline-shaders-common-library.md`.
+  `../the_void\prompts\vulkan-offline-shaders-common-library.md`.
 - Crashday: direct S3TC in GLES, a port without d3dx9 (its image is not to be edited) and mixed lists in
   `astcFormats` of the base are a later project —
-  `E:\static_recompilation\crashday\prompts\s3tc-no-d3dx9-astc-base.md`.
+  `../crashday\prompts\s3tc-no-d3dx9-astc-base.md`.
 - Honor LLD-L31 and Huawei POT-LX1 were wiped of all other games at the owner's request (18 and 16 GB free);
   the UT3 agent pushed UT3 data there.
 
@@ -69,7 +69,7 @@ all intermediate, accepted as valid; build on them, never revert).
 | Frostpunk | Main report done; APK `5108c641…` (same version name/code as the published 0.3.2.1-dev — needs a new version before publishing) | **Interrupted follow-up**: shared PanVK reference folder + manifest, Qualcomm system row unblocked, 26 strings × 11 languages, rebuild, device check, addendum |
 | The Sims 2 | Agent started and was stopped early; nothing reported | Whole task (see its brief below); the tree has the owner's 0.3-dev work |
 | Painkiller | Agent stopped twice early; it was writing the texture cache format header | Whole task: build on the base, Turnip/PanVK/user drivers, converter + cache reader in both backends, the rest |
-| Prey (2017) | Not started (`D:\ai_test\static_recompilation\prey_2017`) | Whole task: common ids (`native_vulkan`→`vulkan`, `native_turnip`→`vulkan-turnip`), PanVK, real DXGI formats from the GameSDK PAK reader, offline shader library instead of the on-device DXBC compiler in `android/vulkan/lib/shaders.cpp`, ETC2/ASTC cache, minimums, crash journal, HUD; keep the fixed driver policy of `PreyLauncherHooks` unless the owner says otherwise |
+| Prey (2017) | Not started (`<project-root>`) | Whole task: common ids (`native_vulkan`→`vulkan`, `native_turnip`→`vulkan-turnip`), PanVK, real DXGI formats from the GameSDK PAK reader, offline shader library instead of the on-device DXBC compiler in `android/vulkan/lib/shaders.cpp`, ETC2/ASTC cache, minimums, crash journal, HUD; keep the fixed driver policy of `PreyLauncherHooks` unless the owner says otherwise |
 | Split/Second, Cryostasis, Heroes IV | Source-level sync done, no devices by instruction | Nothing verified; see `reports/early-trio.md` |
 
 Agents cannot be resumed from this new session: start a fresh agent per unfinished port and give it — besides

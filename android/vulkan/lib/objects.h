@@ -57,10 +57,13 @@ template <class T> T* as(uint64_t guest) { return guest ? static_cast<T*>(object
 inline uint64_t guest_of(const Object* o) { return reinterpret_cast<uint64_t>(o); }
 
 /* ------------------------------------------------------------------ resources */
+struct SwapChainObject;
 struct Resource : Object {
     using Object::Object;
     uint64_t last_use = 0;           /* serial of the last command buffer that referenced it */
     uint64_t last_write = 0;
+    std::atomic<SwapChainObject*> ui_owner{nullptr};
+    SwapChainObject* ui_depth_owner = nullptr; /* immediate/render thread only */
 };
 
 struct Buffer : Resource {
@@ -95,10 +98,11 @@ struct Texture : Resource {
     explicit Texture(Kind k) : Resource(k) {}
     uint32_t dimension = 2, width = 1, height = 1, depth = 1, mips = 1, layers = 1, samples = 1;
     uint32_t dxgi = 0, usage = 0, bind = 0, cpu = 0, misc = 0;
-    bool cube = false;
+    bool cube = false, ui_attachment = false;
     VkFormat vk_format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkImage image = VK_NULL_HANDLE;
+    uint64_t ui_transfer_serial = UINT64_MAX; /* UI blit writes needing same-layout upload ordering */
     Allocation memory;
     std::vector<VkImageLayout> layouts; /* per subresource: layer * mips + mip */
     /* STAGING and DYNAMIC: linear host copy of every subresource */

@@ -16,6 +16,10 @@
 #include <stdio.h>
 #include <strings.h>
 
+static uint64_t game_skip_va = 0x182B1C4ECull, game_min_va = 0x182B1C4F0ull;
+void prey_texture_edition_configure(uint64_t skip, uint64_t minimum) {
+    game_skip_va = skip; game_min_va = minimum;
+}
 static _Atomic uint32_t limit_classes, limit_skip;
 static _Atomic uint32_t limited, seen;
 
@@ -24,7 +28,7 @@ void prey_texture_cache_limits(uint32_t classes, uint32_t skip_mips) {
     atomic_store(&limit_classes, classes);
     atomic_store(&limit_skip, skip_mips);
     fprintf(stderr, "PREY_TEXTURE_LIMITS classes=0x%x skip_mips=%u min_usable=%u game_skip=%u\n", classes, skip_mips,
-            rd32(GVA(0x182B1C4F0)), rd32(GVA(0x182B1C4EC)));
+            rd32(GVA(game_min_va)), rd32(GVA(game_skip_va)));
 }
 
 /* At 0x18101C534 of CImageDDSFile::LoadFromFile: r13 = the image (ETEX_Format byte at +0xA0, mips at
@@ -40,7 +44,7 @@ uint32_t prey_texture_skip_mips(CPU *c) {
      * through the same BC route used by the empty atlas array. */
     const char *name = (const char *)(uintptr_t)rd64(c->r13 + 0x98);
     if (name && !strncasecmp(name, "textures/lights/", 16)) return 0;
-    const uint32_t game = rd32(GVA(0x182B1C4EC));
+    const uint32_t game = rd32(GVA(game_skip_va));
     uint32_t skip = atomic_load_explicit(&limit_skip, memory_order_relaxed);
     if (!skip && !prey_budget.constrained) return game;
     const uint8_t format = *(const uint8_t *)(uintptr_t)(c->r13 + 0xA0);

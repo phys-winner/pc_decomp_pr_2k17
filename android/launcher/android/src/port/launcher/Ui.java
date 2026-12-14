@@ -50,7 +50,7 @@ final class Ui {
 
     Ui(Activity activity) {
         this.activity = activity;
-        JSONObject t = Spec.get(activity).theme;
+        JSONObject t = Spec.get(activity).editionTheme(activity);
         JSONArray gradient = t.optJSONArray("background");
         int[] colours = {0xFF141A22, 0xFF0B0F14, 0xFF030405};
         if (gradient != null && gradient.length() > 0) {
@@ -102,6 +102,36 @@ final class Ui {
     Drawable backdrop() {
         return background.length == 1 ? new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[] {background[0], background[0]})
             : new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, background);
+    }
+
+    /** Original procedural artwork: no assets from the retail game are packaged. */
+    View editionArt(boolean moon) {
+        return new View(activity) {
+            final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override protected void onDraw(Canvas canvas) {
+                float w = getWidth(), h = getHeight();
+                ink.setColor(moon ? 0xFF080F19 : 0xFF07131F);
+                canvas.drawRect(0, 0, w, h, ink);
+                for (int i = 0; i < 47; i++) {
+                    ink.setColor(i % 3 == 0 ? accent : 0xFF788B9E);
+                    canvas.drawCircle(w * ((i * 37 % 101) / 101f), h * ((i * 59 % 97) / 97f), dp(1), ink);
+                }
+                if (moon) {
+                    ink.setColor(0xFF92C8CB);
+                    canvas.drawCircle(w * .77f, h * .50f, h * .39f, ink);
+                    ink.setColor(0xFF477278);
+                    for (int i = 0; i < 9; i++) canvas.drawCircle(w * .77f + h * ((i * 13 % 37) - 18) / 80,
+                        h * .50f + h * ((i * 19 % 41) - 20) / 80, h * (.025f + i % 3 * .012f), ink);
+                    ink.setColor(accent);
+                    canvas.drawRect(w * .08f, h * .76f, w * .94f, h * .80f, ink);
+                } else {
+                    ink.setColor(accentDark);
+                    canvas.drawRect(w * .72f, h * .10f, w * .76f, h * .91f, ink);
+                    canvas.drawRect(w * .58f, h * .36f, w * .90f, h * .42f, ink);
+                    canvas.drawRect(w * .62f, h * .62f, w * .86f, h * .68f, ink);
+                }
+            }
+        };
     }
 
     /** Draws behind the system bars and pads the content by them and the display cutout. */
@@ -605,6 +635,7 @@ final class Ui {
 
     /** Shows a dialog with its buttons in the port's accent colour instead of the platform's teal. */
     AlertDialog show(AlertDialog.Builder builder) {
+        if (activity instanceof FrontendLaunch) ((FrontendLaunch)activity).reveal();
         AlertDialog shown = builder.show();
         for (int which : new int[] {AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL}) {
             android.widget.Button button = shown.getButton(which);

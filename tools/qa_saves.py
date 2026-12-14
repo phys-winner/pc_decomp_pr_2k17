@@ -25,6 +25,11 @@ PROFILE = 'files/profile-qa/Saved Games/Arkane Studios/Prey'
 
 
 def adb(*args, data=None):
+    if data is not None and args and args[0] == 'shell' and (b'\x1a' in data or b'\r' in data):
+        # Windows adb reads `adb shell` stdin in text mode: it stops at the first 0x1A and turns
+        # CRLF into LF. A raw tar piped this way truncated a 19 MB driver to 1136 bytes (2026-12-13).
+        raise ValueError('binary stdin through adb shell is corrupted on Windows; base64-encode it '
+                         '(see _write_runas) or adb push a file')
     p = subprocess.run(['adb', '-s', device, *args], input=data, capture_output=True, timeout=30)
     if p.returncode:
         raise RuntimeError(p.stderr.decode(errors='replace').strip() or str(args))
@@ -213,7 +218,7 @@ def attempt(source, slot, timeout, initial_wait, post_load_seconds, death_refere
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--device', default='192.168.1.103:5555')
+    parser.add_argument('--device', help='adb serial; needed unless --list')
     parser.add_argument('--archive', type=Path, default=Path('build/prey-pc-saves-import.tar'))
     parser.add_argument('--out', type=Path, default=Path('build/save-qa'))
     parser.add_argument('--list', action='store_true')
@@ -227,6 +232,8 @@ if __name__ == '__main__':
     parser.add_argument('--game-cfg', type=Path, help="copy this game.cfg (CryEngine settings) into the QA profile")
     parser.add_argument('slots', nargs='*', help='e.g. Campaign0/autosave1; empty = all base-game saves')
     args = parser.parse_args()
+    if not args.list and not args.device:
+        parser.error('--device is required')
     device, output, game_cfg = args.device, args.out, args.game_cfg
     with tarfile.open(args.archive) as source:
         matrix = {}

@@ -75,8 +75,35 @@ final class Install {
         return result;
     }
 
+    static Spec.Part editionPart(Spec.Part original, String edition, boolean standalone) {
+        List<String> paths = original.requiredByEdition.get(edition);
+        if (paths == null) return original;
+        Spec.Part part = new Spec.Part();
+        part.id = original.id; part.title = original.title;
+        part.folder = original.folder; part.fallbackFolder = original.fallbackFolder;
+        part.mount = original.mount; part.needed = original.needed;
+        String subfolder = editionSubfolder(original, edition);
+        for (String path : paths) part.required.add(standalone ? path.substring(subfolder.length() + 1) : path);
+        part.marker = part.required.get(0);
+        if (standalone) {
+            part.importSubfolder = subfolder;
+            part.importEdition = edition;
+            part.mount = false;
+            part.needed = new ArrayList<>();
+            for (String path : new String[]{"Binaries/", "Engine/", "GameSDK/", "Localization/", "system.cfg"}) part.needed.add(new Glob(path));
+        }
+        return part;
+    }
+
+    static boolean editionPresent(Spec.Part part, File folder, String edition) {
+        return missing(editionPart(part, edition, false), folder).isEmpty();
+    }
+
     static boolean present(Spec.Part part, File folder) {
-        return folder != null && folder.isDirectory() && missing(part, folder).isEmpty();
+        if (folder == null || !folder.isDirectory()) return false;
+        if (missing(part, folder).isEmpty()) return true;
+        for (String edition : part.requiredByEdition.keySet()) if (editionPresent(part, folder, edition)) return true;
+        return false;
     }
 
     /** Only empty, missing content directories; existing content is never replaced. */
@@ -134,48 +161,198 @@ final class Install {
             && legacyFolders(context, spec, p).size() > 1;
     }
 
-    /** The part's folder: the fixed one, else the player's choice, else the template's default. */
+    /** The selected edition's resolved parent root, shared by inspection, import and launch. */
     static File folder(Context context, Spec spec, Spec.Distribution d, Spec.Part p) {
+        String bound = GameAccess.boundRoot(context, p.id);
+        if (bound != null) return new File(bound);
+        return resolve(context, spec, d, p, selectedEdition(context)).root;
+    }
+
+    static String selectedEdition(Context context) {
+        String bound = GameAccess.boundEdition(context);
+        return bound != null ? bound : State.get(context, State.CHOICES, "option.edition", "base");
+    }
+
+    static String editionKey(Spec.Distribution d, Spec.Part p, String edition) {
+        return key(d, p) + ".edition." + edition;
+    }
+
+    static final class Resolution {
+        final File root;
+        final String source; final File index;
+        Resolution(File root, String source) { this(root, source, null); }
+        Resolution(File root, String source, File index) { this.root = root; this.source = source; this.index = index; }
+    }
+
+    private static final java.util.Map<String, Resolution> resolutions = new java.util.concurrent.ConcurrentHashMap<>();
+
+    static String resolutionKey(Context context, Spec.Distribution d, Spec.Part p, String edition) {
+        return context.getFilesDir().getAbsolutePath() + "\n" + key(d, p) + "\n" + edition + "\n"
+            + State.get(context, State.CHOICES, key(d, p), "") + "\n" + rawMount(context, d, p) + "\n"
+            + State.get(context, State.CHOICES, editionKey(d, p, edition), "") + "\n"
+            + State.get(context, State.CHOICES, editionKey(d, p, edition) + ".mount", "") + "\n"
+            + State.get(context, State.CHOICES, editionKey(d, p, edition) + ".index", "") + "\n" + Storage.allFiles(context);
+    }
+
+    /** One concrete root and source for an edition; never borrow readiness from another root. */
+    static Resolution resolve(Context context, Spec spec, Spec.Distribution d, Spec.Part p, String edition) {
+        String cacheKey = resolutionKey(context, d, p, edition);
+        Resolution cached = resolutions.get(cacheKey);
+        if (cached != null) return cached;
+        java.util.Properties snapshot = State.read(State.privateFolder(context), "resolved-" + d.id + "-" + p.id + "-" + edition);
+        if (cacheKey.equals(snapshot.getProperty("key"))) {
+            Resolution resolved = new Resolution(new File(snapshot.getProperty("root")), snapshot.getProperty("source", ""),
+                snapshot.getProperty("index", "").isEmpty() ? null : new File(snapshot.getProperty("index")));
+            resolutions.put(cacheKey, resolved);
+            return resolved;
+        }
+        // Before the background inspection, show only configured paths. Never open a provider here.
+        String chosen = State.get(context, State.CHOICES, editionKey(d, p, edition), "");
+        String editionSource = State.get(context, State.CHOICES, editionKey(d, p, edition) + ".mount", "");
+        if (!chosen.isEmpty() && !editionSource.isEmpty()) return new Resolution(new File(chosen), editionSource, registrationIndex(context,d,p,edition));
+        if (!chosen.isEmpty() && editionPresent(p, new File(chosen), edition)) return new Resolution(new File(chosen), "");
+        chosen = p.fixed ? "" : State.get(context, State.CHOICES, key(d, p), "");
+        if (!chosen.isEmpty()) return new Resolution(new File(chosen), rawMount(context, d, p));
+        List<File> legacy = legacyFolders(context, spec, p);
+        if (legacy.size() == 1) return new Resolution(legacy.get(0), "");
+        return new Resolution(spec.resolve(context, !p.fallbackFolder.isEmpty() && !Storage.allFiles(context)
+            ? p.fallbackFolder : p.folder), "");
+    }
+
+    static void rememberResolution(Context context, Spec.Distribution d, Spec.Part p, String edition, Resolution resolved) {
+        String cacheKey = resolutionKey(context, d, p, edition);
+        resolutions.put(cacheKey, resolved);
+        // The game runs in a separate process: it consumes the same root selected by the worker.
+        State.update(State.privateFolder(context), "resolved-" + d.id + "-" + p.id + "-" + edition, values -> {
+            values.setProperty("key", cacheKey);
+            values.setProperty("root", resolved.root.getAbsolutePath());
+            values.setProperty("source", resolved.source);
+            values.setProperty("index", resolved.index == null ? "" : resolved.index.getAbsolutePath());
+        });
+    }
+
+    static Resolution snapshotResolution(Context c, Spec s, Spec.Distribution d, Spec.Part p, String edition) {
+        return resolveUncached(c,s,d,p,edition);
+    }
+
+    private static Resolution resolveUncached(Context context, Spec spec, Spec.Distribution d, Spec.Part p, String edition) {
+        String chosen = State.get(context, State.CHOICES, editionKey(d, p, edition), "");
+        String editionSource = State.get(context, State.CHOICES, editionKey(d, p, edition) + ".mount", "");
+        if (!chosen.isEmpty() && !editionSource.isEmpty()) return new Resolution(new File(chosen), editionSource, registrationIndex(context,d,p,edition));
+        if (!chosen.isEmpty() && editionPresent(p, new File(chosen), edition)) return new Resolution(new File(chosen), "");
+        String saved = p.fixed ? "" : State.get(context, State.CHOICES, key(d, p), "");
+        String source = rawMount(context, d, p);
+        if (!saved.isEmpty() && (p.requiredByEdition.isEmpty() || p.required.equals(p.requiredByEdition.get(edition))))
+            return new Resolution(new File(saved), source);
+        if (!saved.isEmpty() && !source.isEmpty() && archiveAvailable(context, source, legacyArchiveIndex(context,d,p))
+                && mountedPresent(editionPart(p, edition, false), new File(saved), legacyArchiveIndex(context,d,p)))
+            return new Resolution(new File(saved), source);
+        List<File> candidates = new ArrayList<>();
+        if (!saved.isEmpty() && source.isEmpty()) candidates.add(new File(saved));
+        List<File> legacy = legacyFolders(context, spec, p);
+        if (saved.isEmpty() && legacy.size() == 1) candidates.add(legacy.get(0));
+        File primary = spec.resolve(context, p.folder);
         File fallback = p.fallbackFolder.isEmpty() ? null : spec.resolve(context, p.fallbackFolder);
-        if (!p.fixed) {
-            String chosen = State.get(context, State.CHOICES, key(d, p), "");
-            if (!chosen.isEmpty()) {
-                File saved = new File(chosen);
-                if (fallback == null || !mount(context, d, p).isEmpty()) return saved;
-                File primary = spec.resolve(context, p.folder);
-                if (!saved.equals(fallback) && !saved.equals(primary)) {
-                    // A stored picker path may use /sdcard for /storage/emulated/0.
-                    try {
-                        File actual = saved.getCanonicalFile();
-                        if (!actual.equals(fallback.getCanonicalFile()) && !actual.equals(primary.getCanonicalFile())) return saved;
-                    } catch (IOException e) { return saved; }
+        if (fallback == null || Storage.allFiles(context)) candidates.add(primary);
+        if (fallback != null) candidates.add(fallback);
+        for (File candidate : candidates)
+            if (editionPresent(p, candidate, edition)) return new Resolution(candidate, "");
+        if (!saved.isEmpty()) return new Resolution(new File(saved), source);
+        return new Resolution(!candidates.isEmpty() ? candidates.get(0) : primary, "");
+    }
+
+    /** Validate indexed sizes and the actual extracted files required by this edition. */
+    static boolean mountedPresent(Spec.Part part, File sidecar, File index) {
+        try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(new FileInputStream(index)))) {
+            if (in.readInt() != 0x5a4d4931) return false;
+            long count = Integer.toUnsignedLong(Integer.reverseBytes(in.readInt()));
+            if (count > (index.length() - 48) / 34) return false;
+            long archiveSize = Long.reverseBytes(in.readLong()); byte[] fingerprint = new byte[32]; in.readFully(fingerprint);
+            HashSet<String> found = new HashSet<>();
+            for (long i = 0; i < count; ++i) {
+                long offset = Long.reverseBytes(in.readLong());
+                long size = Long.reverseBytes(in.readLong());
+                in.readInt(); int flags = Integer.reverseBytes(in.readInt()); in.readLong();
+                int length = in.readUnsignedByte() | (in.readUnsignedByte() << 8);
+                byte[] bytes = new byte[length]; in.readFully(bytes);
+                String path = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if (relative(path) == null || size <= 0 || offset < 0 || (flags & ~StoredArchive.SIDECAR) != 0) continue;
+                if ((flags & StoredArchive.SIDECAR) == 0 && (size > archiveSize || offset > archiveSize - size)) continue;
+                if ((flags & StoredArchive.SIDECAR) != 0) {
+                    File file = child(sidecar, path);
+                    if (file == null || !file.isFile() || !file.canRead() || file.length() != size) continue;
+                }
+                for (String required : part.required) {
+                    String want = required.toLowerCase(Locale.ROOT), name = path.toLowerCase(Locale.ROOT);
+                    if (required.endsWith("/") ? name.startsWith(want) : name.equals(want)) found.add(required);
                 }
             }
-            List<File> old = legacyFolders(context, spec, p);
-            if (old.size() == 1) return old.get(0);
-        }
-        File primary = spec.resolve(context, p.folder);
-        if (fallback != null && (!Storage.allFiles(context) || !present(p, primary))) return fallback;
-        return primary;
+            return found.containsAll(part.required);
+        } catch (IOException | RuntimeException e) { return false; }
     }
 
     static File defaultImportTarget(Context context, Spec spec, Spec.Part part) {
         boolean dualLayout = !part.fallbackFolder.isEmpty();
         File target = spec.resolve(context, dualLayout && !Storage.allFiles(context) ? part.fallbackFolder : part.folder);
-        if (part.fixed || !target.exists() || present(part, target)) return target;
+        if (part.fixed || !target.exists() || missing(part, target).isEmpty()) return target;
         String[] contents = dualLayout ? target.list() : null;
-        if (contents != null && (contents.length == 0 ||
-                (contents.length == 1 && contents[0].equals("userdata") && managedUserdata(target)))) return target;
+        // The port's own settings and an extracted edition (commit keeps both) do not make the folder foreign.
+        boolean ours = contents != null;
+        if (contents != null) for (String name : contents) {
+            if (NO_MEDIA.equalsIgnoreCase(name)) continue;  // backfillNoMedia marks complete installs
+            boolean edition = false;
+            for (String sub : editionSubfolders(part)) edition |= sub.equalsIgnoreCase(name);
+            if (!edition && !(name.equals("userdata") && managedUserdata(target))) ours = false;
+        }
+        if (ours) return target;
         return target(target.getParentFile(), target.getName());
     }
 
     /** The archive a mounted part is played from (its content URI), "" when it is a folder. */
-    static String mount(Context context, Spec.Distribution d, Spec.Part p) {
+    static String rawMount(Context context, Spec.Distribution d, Spec.Part p) {
         return State.get(context, State.CHOICES, key(d, p) + ".mount", "");
     }
 
-    static File archiveIndex(Context context, Spec.Distribution d, Spec.Part p) {
+    static String mount(Context context, Spec.Distribution d, Spec.Part p) {
+        return resolve(context, Spec.get(context), d, p, selectedEdition(context)).source;
+    }
+
+    static File legacyArchiveIndex(Context context, Spec.Distribution d, Spec.Part p) {
         return new File(State.privateFolder(context), "mount-" + d.id + "-" + p.id + ".zmi");
+    }
+    static File registrationIndex(Context context, Spec.Distribution d, Spec.Part p, String edition) {
+        String path = State.get(context, State.CHOICES, editionKey(d,p,edition) + ".index", "");
+        return path.isEmpty() ? legacyArchiveIndex(context,d,p) : new File(path);
+    }
+    static File archiveIndex(Context context, Spec.Distribution d, Spec.Part p) {
+        String bound = GameAccess.snapshot(context).getProperty("part."+p.id+".index");
+        return bound != null && !bound.isEmpty() ? new File(bound) : registrationIndex(context,d,p,selectedEdition(context));
+    }
+    static void freezeLegacyMount(Context c, Spec.Distribution d, Spec.Part p) {
+        String source=rawMount(c,d,p),root=State.get(c,State.CHOICES,key(d,p),"");
+        if(source.isEmpty()||root.isEmpty())return;
+        File index=legacyArchiveIndex(c,d,p);
+        State.update(c,State.CHOICES,values->{
+            for(String edition:p.requiredByEdition.keySet()) {
+                String ek=editionKey(d,p,edition);
+                if(values.containsKey(ek)||!mountedPresent(editionPart(p,edition,false),new File(root),index))continue;
+                values.setProperty(ek,root);values.setProperty(ek+".mount",source);values.setProperty(ek+".index",index.getAbsolutePath());
+            }
+        });
+    }
+    static void registerMount(Context c, Spec.Distribution d, Spec.Part p, File sidecar, File index, String source) throws IOException {
+        if(!archiveAvailable(c,source,index))throw new IOException("Archive changed before registration");
+        freezeLegacyMount(c,d,p);
+        String selected=selectedEdition(c); java.util.Set<String> accepted=new java.util.HashSet<>();
+        for(String edition:p.requiredByEdition.keySet())
+            if(mountedPresent(editionPart(p,edition,false),sidecar,index) &&
+               (edition.equals(selected)||!editionAvailable(c,Spec.get(c),d,p,edition)))accepted.add(edition);
+        if(!p.requiredByEdition.isEmpty()&&!accepted.contains(selected))throw new IOException("Selected edition is incomplete in archive");
+        if(!State.update(c,State.CHOICES,values->{
+            if(p.requiredByEdition.isEmpty()){values.setProperty(key(d,p),sidecar.getAbsolutePath());values.setProperty(key(d,p)+".mount",source);}
+            for(String edition:accepted){String ek=editionKey(d,p,edition);values.setProperty(ek,sidecar.getAbsolutePath());
+                values.setProperty(ek+".mount",source);values.setProperty(ek+".index",index.getAbsolutePath());values.setProperty(ek+".origin","explicit");}
+        }))throw new IOException("Cannot save archive registration");
     }
 
     static android.os.ParcelFileDescriptor openArchive(Context context, String source) throws IOException {
@@ -187,13 +364,21 @@ final class Install {
     }
 
     static boolean archiveAvailable(Context context, Spec.Distribution d, Spec.Part p, String source) {
-        if (!archiveIndex(context, d, p).isFile()) return false;
-        try (android.os.ParcelFileDescriptor fd = openArchive(context, source)) {
-            return Storage.seekable(fd);
-        } catch (IOException | SecurityException e) {
-            android.util.Log.w("Launcher", "archive " + source + ": " + e);
-            return false;
+        return archiveAvailable(context, source, archiveIndex(context,d,p));
+    }
+    static boolean archiveAvailable(Context context, String source, File index) {
+        if (!index.isFile()) return false;
+        try (android.os.ParcelFileDescriptor.AutoCloseInputStream in = new android.os.ParcelFileDescriptor.AutoCloseInputStream(openArchive(context,source));
+             Zip zip = new Zip(in.getChannel())) {
+            return StoredArchive.matches(zip,index);
+        } catch (IOException | RuntimeException e) {
+            android.util.Log.w("Launcher", "archive " + source + ": " + e); return false;
         }
+    }
+
+    static boolean archiveMatches(android.os.ParcelFileDescriptor fd, File index) throws IOException {
+        try (android.os.ParcelFileDescriptor.AutoCloseInputStream in = new android.os.ParcelFileDescriptor.AutoCloseInputStream(android.os.ParcelFileDescriptor.dup(fd.getFileDescriptor()));
+             Zip zip = new Zip(in.getChannel())) { return StoredArchive.matches(zip,index); }
     }
 
     static List<File> downloadArchives(File downloads, String prefix) {
@@ -208,6 +393,44 @@ final class Install {
         return java.util.Arrays.asList(found);
     }
 
+    static File editionRoot(Context context, Spec.Part part, File game) {
+        String subfolder = editionSubfolder(part, selectedEdition(context));
+        return subfolder.isEmpty() ? game : existingChild(game, subfolder);
+    }
+
+    /** Edition paths in the manifest define the standalone subtree. */
+    static String editionSubfolder(Spec.Part part, String edition) {
+        List<String> paths = part.requiredByEdition.get(edition);
+        if (paths == null || paths.isEmpty() || paths.equals(part.required)) return "";
+        int slash = paths.get(0).indexOf('/');
+        if (slash < 0) return "";
+        String prefix = paths.get(0).substring(0, slash);
+        for (String path : paths) if (!path.startsWith(prefix + "/")) return "";
+        return prefix;
+    }
+
+    static File existingChild(File parent, String name) {
+        File existing = child(parent, name);
+        return existing != null ? existing : new File(parent, name);
+    }
+
+    /** Unknown existing children are kept: import next to them, never over them. */
+    static File standaloneTarget(File parent, Spec.Part standalone) {
+        File target = existingChild(parent, standalone.importSubfolder);
+        if (!target.exists() || missing(standalone, target).isEmpty()) return target;
+        return new File(target(parent, "installed-edition"), standalone.importSubfolder);
+    }
+
+    static File standaloneParent(Context context, Spec spec, Spec.Distribution d, Spec.Part original, Spec.Part standalone) {
+        String edition = standalone.importEdition;
+        Resolution resolved = resolve(context, spec, d, original, edition);
+        if (resolved.source.isEmpty()) return resolved.root;
+        // A mounted base (its sidecar is disposable) must not decide where an extracted edition goes:
+        // it lands in the part's own folder, the shared storage when the app may use it.
+        return spec.resolve(context, !original.fallbackFolder.isEmpty() && !Storage.allFiles(context)
+            ? original.fallbackFolder : original.folder);
+    }
+
     static File textureCacheRoot(Context context, Spec spec, Spec.Distribution d, File game) {
         if (!spec.separateTextureCache) return game;
         File source = game;
@@ -216,28 +439,59 @@ final class Install {
         try { removable = android.os.Environment.isExternalStorageRemovable(source); }
         catch (IllegalArgumentException ignored) { }
         // A single cache can exceed FAT32's file limit, and media folders can restrict writes.
-        if (!removable && game.canWrite()) return game;
+        if (mount(context, d, d.parts.get(0)).isEmpty() && !removable && game.canWrite()) return game;
         String identity = d.id + "\n" + source.getAbsolutePath() + "\n" + mount(context, d, d.parts.get(0));
         String key = java.util.UUID.nameUUIDFromBytes(identity.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
         return new File(context.getFilesDir(), "texture-caches/" + key);
     }
 
     static void choose(Context context, Spec.Distribution d, Spec.Part p, File folder) {
+        final File selectedFolder = p.importSubfolder.isEmpty() ? folder : folder.getParentFile();
+        freezeLegacyMount(context,d,p);
+        final String selecting = selectedEdition(context);
+        final java.util.Set<String> keep = new java.util.HashSet<>();
+        for (String edition : p.requiredByEdition.keySet())
+            if (!edition.equals(selecting) && editionAvailable(context, Spec.get(context), d, p, edition)) keep.add(edition);
         State.update(context, State.CHOICES, values -> {
-            values.setProperty(key(d, p), folder.getAbsolutePath());
-            values.remove(key(d, p) + ".mount");
+            if (!p.importEdition.isEmpty()) {
+                values.setProperty(editionKey(d, p, p.importEdition), selectedFolder.getAbsolutePath());
+                values.setProperty(editionKey(d, p, p.importEdition) + ".origin", "explicit");
+                values.remove(editionKey(d,p,p.importEdition)+".mount");values.remove(editionKey(d,p,p.importEdition)+".index");
+                return;
+            }
+            boolean primary = p.requiredByEdition.isEmpty() || missing(p, selectedFolder).isEmpty();
+            // A DLC-only pick must not move or unmount the base installation.
+            boolean keepPrimary = false;
+            for (String edition : keep) if (p.required.equals(p.requiredByEdition.get(edition))) keepPrimary = true;
+            if (primary && !keepPrimary) {
+                values.setProperty(key(d, p), selectedFolder.getAbsolutePath());
+                values.remove(key(d, p) + ".mount");
+            }
+            for (String edition : p.requiredByEdition.keySet()) {
+                if (keep.contains(edition) || !editionPresent(p, selectedFolder, edition)) continue;
+                String ek = editionKey(d, p, edition), old = values.getProperty(ek, "");
+                boolean valid = !old.isEmpty() && editionPresent(p, new File(old), edition);
+                if (valid && !edition.equals(selecting)) continue;
+                if (primary && !keepPrimary && p.required.equals(p.requiredByEdition.get(edition))) values.remove(ek);
+                else values.setProperty(ek, selectedFolder.getAbsolutePath());
+                values.remove(ek+".mount");values.remove(ek+".index");
+                values.setProperty(ek + ".origin", edition.equals(selecting) ? "explicit" : "detected");
+            }
         });
+    }
+
+    static boolean editionAvailable(Context context, Spec spec, Spec.Distribution d, Spec.Part p, String edition) {
+        Resolution resolved = resolveUncached(context, spec, d, p, edition);
+        rememberResolution(context, d, p, edition, resolved);
+        if (resolved.source.isEmpty()) return editionPresent(p, resolved.root, edition);
+        File index=resolved.index!=null?resolved.index:registrationIndex(context,d,p,edition);
+        return archiveAvailable(context, resolved.source, index)
+            && mountedPresent(editionPart(p, edition, false), resolved.root, index);
     }
 
     static boolean ready(Context context, Spec spec, Spec.Distribution d) {
         for (Spec.Part p : d.parts) {
-            if (ambiguous(context, spec, d, p)) return false;
-            String source = mount(context, d, p);
-            if (!source.isEmpty()) {
-                if (!archiveAvailable(context, d, p, source)) return false;
-                continue;
-            }
-            if (!present(p, folder(context, spec, d, p))) return false;
+            if (ambiguous(context, spec, d, p) || !editionAvailable(context, spec, d, p, selectedEdition(context))) return false;
         }
         return true;
     }
@@ -314,7 +568,10 @@ final class Install {
         List<Found> result = new ArrayList<>();
         HashSet<String> done = new HashSet<>();
         File up = source;
-        for (int i = 0; i <= 3 && up != null; ++i, up = up.getParentFile()) collect(distributions, up, result, done);
+        while (up != null) {
+            collect(distributions, up, result, done);
+            up = up.getParentFile();
+        }
         if (source == null || !source.isDirectory()) return result;
         String boundary;
         try { boundary = source.getCanonicalPath(); } catch (IOException unreadable) { return result; }
@@ -345,7 +602,19 @@ final class Install {
         for (Spec.Distribution d : distributions)
             for (Spec.Part p : d.parts) {
                 String id = d.id + "/" + p.id;
-                if (!done.contains(id) && present(p, folder)) { done.add(id); result.add(new Found(d, p, folder)); }
+                if (present(p, folder)) {
+                    Found previous = null;
+                    for (Found found : result) if (found.distribution == d && found.part == p) previous = found;
+                    int score = 0, priorScore = 0;
+                    for (String edition : p.requiredByEdition.keySet()) {
+                        if (editionPresent(p, folder, edition)) score++;
+                        if (previous != null && editionPresent(p, previous.folder, edition)) priorScore++;
+                    }
+                    if (!done.contains(id) || score > priorScore) {
+                        if (previous != null) result.remove(previous);
+                        done.add(id); result.add(new Found(d, p, folder));
+                    }
+                }
             }
     }
 
@@ -391,14 +660,21 @@ final class Install {
         List<ArchivePart> result = new ArrayList<>();
         for (Spec.Distribution d : distributions)
             for (Spec.Part p : d.parts) {
+                Spec.Part selectedPart = p;
                 String root = root(names, p);
+                if (root == null) for (String edition : p.requiredByEdition.keySet()) {
+                    if (editionSubfolder(p, edition).isEmpty()) continue;
+                    selectedPart = editionPart(p, edition, true);
+                    root = root(names, selectedPart);
+                    if (root != null) break;
+                }
                 if (root == null) continue;
-                ArchivePart plan = new ArchivePart(d, p, root);
+                ArchivePart plan = new ArchivePart(d, selectedPart, root);
                 for (int i = 0; i < zip.entries.size(); ++i) {
                     Zip.Entry e = zip.entries.get(i);
                     if (e.directory() || !names.get(i).startsWith(root)) continue;
                     String path = strip(relative(e.name), root.split("/", -1).length - 1);
-                    if (path.isEmpty() || !wanted(path, p.needed)) continue;
+                    if (path.isEmpty() || !wanted(path, selectedPart.needed)) continue;
                     if (e.encrypted()) throw new Failure(Failure.ENCRYPTED, e.name);
                     if (!Zip.supported(e.method)) throw new Failure(Failure.METHOD, Zip.methodName(e.method));
                     plan.entries.add(e);
@@ -533,31 +809,76 @@ final class Install {
         }
     }
 
+    /** Include preserved installations and settings before writing any incoming bytes. */
+    static long treeBytes(File file) throws IOException {
+        if (!file.exists()) return 0;
+        if (isLink(file)) throw new IOException("Unexpected link: " + file);
+        if (file.isFile()) return file.length();
+        File[] children = file.listFiles();
+        if (children == null) throw new IOException("Cannot list " + file);
+        long size = 0;
+        for (File child : children) size = Math.addExact(size, treeBytes(child));
+        return size;
+    }
+
+    static java.util.Set<String> editionSubfolders(Spec.Part part) {
+        java.util.Set<String> names = new java.util.LinkedHashSet<>();
+        if (part != null) for (String edition : part.requiredByEdition.keySet()) {
+            String name = editionSubfolder(part, edition);
+            if (!name.isEmpty()) names.add(name);
+        }
+        return names;
+    }
+
+    static long preservedBytes(File target, List<String> incoming, Spec.Part part) throws IOException {
+        long size = managedUserdata(target) ? treeBytes(new File(target, "userdata")) : 0;
+        for (String name : editionSubfolders(part)) {
+            File other = child(target, name);
+            boolean replaces = false;
+            for (String path : incoming) if (path.regionMatches(true, 0, name + "/", 0, name.length() + 1)) replaces = true;
+            if (other != null) size = Math.addExact(size, treeBytes(other)); // Budget preservation even for partial incoming DLC.
+        }
+        return size;
+    }
+
     /** Swaps a finished "<target>.part" in: the old target moves aside first and goes last. */
-    static void commit(File staged, File target) throws IOException {
-        File old = new File(target.getPath() + OLD);
-        if (managedUserdata(target)) stageUserdata(new File(target, "userdata"), new File(staged, "userdata"));
-        if (old.exists()) delete(old);
+    static void commit(File staged, File target, Spec.Part part) throws IOException {
+        ImportJournal journal = ImportJournal.begin(target, null);
+        File old = journal.backup();
+        for (String name : editionSubfolders(part)) {
+            File other = child(target, name);
+            boolean completeIncoming = true;
+            for (String edition : part.requiredByEdition.keySet())
+                if (name.equals(editionSubfolder(part, edition)) && !editionPresent(part, staged, edition)) completeIncoming = false;
+            if (other != null && !completeIncoming) {
+                File partial = child(staged, name);
+                if (partial != null) delete(partial); // Only disposable extracted staging content.
+                stageUserdata(other, new File(staged, other.getName()));
+            }
+        }
+        if (managedUserdata(target)) {
+            journal.protectIncomingUserdata(staged);
+            stageUserdata(new File(target, "userdata"), new File(staged, "userdata"));
+        }
+        journal.phase("swap");
         boolean had = target.exists();
         if (had && !target.renameTo(old)) throw new Failure(Failure.READ_ONLY, target.getPath());
+        journal.phase("promote");
         if (!staged.renameTo(target)) {
             if (had) old.renameTo(target);
             throw new Failure(Failure.READ_ONLY, target.getPath());
         }
-        if (had) delete(old);
+        journal.phase("committed");
+        ImportJournal.current.remove();
+        if (had) { ImportJournal.retained=old.getAbsolutePath(); Work.warn("Previous installation retained at " + old, null); }
     }
 
     /** What an import interrupted with the process left: the staged copy goes; a target moved aside
      *  but not replaced comes back. true if anything was found. */
     static boolean recover(File target) {
-        boolean found = false;
-        File staged = new File(target.getPath() + PART), old = new File(target.getPath() + OLD);
-        if (staged.exists()) { delete(staged); found = true; }
-        if (old.exists()) {
-            if (!target.exists()) old.renameTo(target);
-            else delete(old);
-            found = true;
-        }
+        boolean found = new File(target.getPath() + PART).exists() || new File(target.getPath() + OLD).exists();
+        try { ImportJournal.recoverTarget(target); }
+        catch (IOException error) { throw new IllegalStateException("Recovery kept the data at " + target, error); }
         return found;
     }
 
@@ -597,8 +918,9 @@ final class Install {
     }
 
     static File staging(File target) throws IOException {
+        ImportJournal.begin(target, null);
         File staged = new File(target.getPath() + PART);
-        if (staged.exists()) delete(staged);
+        if (staged.exists()) throw new IOException("Unrecovered staging retained at " + staged);
         if (!staged.mkdirs()) throw new Failure(Failure.READ_ONLY, staged.getParent());
         return staged;
     }
@@ -621,7 +943,11 @@ final class Install {
 
         @Override void work() throws IOException {
             try {
-                for (int i = 0; i < plans.size(); ++i) unpack(plans.get(i), targets.get(i));
+                for (int i = 0; i < plans.size(); ++i) {
+                    unpack(plans.get(i), targets.get(i));
+                    if (context != null) for (ArchivePart served : plans.get(i).served())
+                        if (!served.part.fixed) choose(context, served.distribution, served.part, targets.get(i));
+                }
             } finally {
                 try { zip.close(); } catch (IOException ignored) { /* only read */ }
             }
@@ -630,7 +956,8 @@ final class Install {
         private void unpack(ArchivePart plan, File target) throws IOException {
             String problem = context != null ? PortHooks.of(context).installationProblem(context, plan.distribution.id, plan.part.id, target) : null;
             if (problem != null) throw new IOException(problem);
-            long free = Storage.free(target.getParentFile()), required = plan.size + (64L << 20);
+            long free = Storage.free(target.getParentFile()), required = Math.addExact(plan.size,
+                Math.addExact(preservedBytes(target, plan.paths, plan.part), 64L << 20));
             if (free < required) throw new Failure(Failure.FULL, null, required, free);
             File staged = staging(target);
             try {
@@ -667,9 +994,13 @@ final class Install {
                 String stagedProblem = context != null ? PortHooks.of(context).installationProblem(context,
                     plan.distribution.id, plan.part.id, staged) : null;
                 if (stagedProblem != null) throw new IOException(stagedProblem);
-                commit(staged, target);
+                List<String> absent = missing(plan.part, staged);
+                if (!absent.isEmpty()) throw new IOException("Incomplete import: " + absent);
+                commit(staged, target, plan.part);
             } catch (IOException | RuntimeException failure) {
-                delete(staged);
+                ImportJournal journal = ImportJournal.current.get();
+                if (journal != null) journal.recover();
+                ImportJournal.current.remove();
                 throw failure;
             }
         }
@@ -679,9 +1010,12 @@ final class Install {
     static final class CopyJob extends Work.Job {
         final List<File> sources, targets;
         final List<List<Glob>> needed;
+        final Context context;
+        List<Found> installs = java.util.Collections.emptyList();
 
         CopyJob(Context context, List<File> sources, List<File> targets, List<List<Glob>> needed) {
             super(Texts.t(context, Texts.JOB_COPY), targets.get(0));
+            this.context = context != null ? context.getApplicationContext() : null;
             this.sources = sources;
             this.targets = targets;
             this.needed = needed;
@@ -694,16 +1028,23 @@ final class Install {
                 list(sources.get(i), "", files, needed.get(i));
                 long bytes = 0;
                 for (String path : files) bytes += new File(sources.get(i), path).length();
-                long free = Storage.free(targets.get(i).getParentFile()), required = bytes + (64L << 20);
+                long free = Storage.free(targets.get(i).getParentFile()), required = Math.addExact(bytes,
+                    Math.addExact(preservedBytes(targets.get(i), files, i < installs.size() ? installs.get(i).part : null), 64L << 20));
                 if (free < required) throw new Failure(Failure.FULL, null, required, free);
                 total += bytes;
                 itemsTotal += files.size();
                 lists.add(files);
             }
-            for (int i = 0; i < sources.size(); ++i) copy(sources.get(i), targets.get(i), lists.get(i));
+            for (int i = 0; i < sources.size(); ++i) {
+                copy(sources.get(i), targets.get(i), lists.get(i), i);
+                if (context != null && i < installs.size()) {
+                    Found f = installs.get(i);
+                    if (!f.part.fixed) choose(context, f.distribution, f.part, targets.get(i));
+                }
+            }
         }
 
-        private void copy(File source, File target, List<String> files) throws IOException {
+        private void copy(File source, File target, List<String> files, int index) throws IOException {
             File staged = staging(target);
             try {
                 protectStaging(staged);
@@ -724,9 +1065,13 @@ final class Install {
                     ++itemsDone;
                 }
                 check();
-                commit(staged, target);
+                if (index < installs.size() && !missing(installs.get(index).part, staged).isEmpty())
+                    throw new IOException("Incomplete folder import: " + staged);
+                commit(staged, target, index < installs.size() ? installs.get(index).part : null);
             } catch (IOException | RuntimeException failure) {
-                delete(staged);
+                ImportJournal journal = ImportJournal.current.get();
+                if (journal != null) journal.recover();
+                ImportJournal.current.remove();
                 throw failure;
             }
         }
@@ -748,9 +1093,12 @@ final class Install {
     /** Moves parts' folders into place: renames, when source and target share a volume. */
     static final class MoveJob extends Work.Job {
         final List<File> sources, targets;
+        final Context context;
+        List<Found> installs = java.util.Collections.emptyList();
 
         MoveJob(Context context, List<File> sources, List<File> targets) {
             super(Texts.t(context, Texts.JOB_MOVE), targets.get(0));
+            this.context = context != null ? context.getApplicationContext() : null;
             this.sources = sources;
             this.targets = targets;
         }
@@ -760,13 +1108,26 @@ final class Install {
                 File source = sources.get(i), target = targets.get(i);
                 File parent = target.getParentFile();
                 if (!parent.isDirectory() && !parent.mkdirs()) throw new Failure(Failure.READ_ONLY, parent.getPath());
+                List<String> incoming = new ArrayList<>();
+                CopyJob.list(source, "", incoming, java.util.Collections.emptyList());
+                long required = Math.addExact(preservedBytes(target, incoming, i < installs.size() ? installs.get(i).part : null), 64L << 20);
+                long free = Storage.free(parent);
+                if (free < required) throw new Failure(Failure.FULL, null, required, free);
+                ImportJournal journal = ImportJournal.begin(target, source);
+                journal.phase("move");
                 File staged = new File(target.getPath() + PART);
-                if (staged.exists()) delete(staged);
+                if (staged.exists()) throw new IOException("Unrecovered move retained at " + staged);
                 if (!source.renameTo(staged)) throw new Failure(Failure.READ_ONLY, source.getPath());
                 try {
-                    commit(staged, target);
+                    if (i < installs.size() && !missing(installs.get(i).part, staged).isEmpty())
+                        throw new IOException("Incomplete folder import: " + staged);
+                    commit(staged, target, i < installs.size() ? installs.get(i).part : null);
+                    if (context != null && i < installs.size()) {
+                        Found f = installs.get(i);
+                        if (!f.part.fixed) choose(context, f.distribution, f.part, target);
+                    }
                 } catch (IOException failure) {
-                    staged.renameTo(source);
+                    journal.recover(); ImportJournal.current.remove();
                     throw failure;
                 }
             }

@@ -34,6 +34,7 @@ final class Work {
         volatile String file = "";
         volatile boolean cancelled, finished;
         volatile Failure failure;
+        Context owner;
 
         Job(String title, File target) {
             this(Texts.GAME_FILES, title, target);
@@ -56,7 +57,7 @@ final class Work {
         void cancel() { cancelled = true; }
 
         @Override public final void run() {
-            try {
+            try (GameAccess.Guard guard = owner != null && section == Texts.GAME_FILES ? GameAccess.replacing(owner) : null) {
                 work();
             } catch (Throwable e) {
                 failure = Failure.of(e);
@@ -77,6 +78,7 @@ final class Work {
     static boolean start(Context context, Job job) {
         synchronized (Work.class) {
             if (current != null && !current.finished) return false;
+            job.owner = context.getApplicationContext();
             current = job;
         }
         new Thread(job, "launcher-work").start();

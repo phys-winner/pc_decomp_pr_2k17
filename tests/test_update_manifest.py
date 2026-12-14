@@ -15,7 +15,7 @@ SPEC.loader.exec_module(updater)
 @pytest.mark.parametrize("returncode", [0, 1])
 def test_apk_signer_formats(monkeypatch, prefix, returncode):
     digest = "ab" * 32
-    badging = ("package: name='com.prey.staticrecomp' versionCode='4' versionName='0.1.3-dev'\n"
+    badging = ("package: name='com.prey.staticrecomp' versionCode='5' versionName='0.2-dev'\n"
                "minSdkVersion:'30'\nnative-code: 'arm64-v8a'\n")
     monkeypatch.setattr(updater, "tool", lambda tools, name: name)
     def run(*args):
@@ -25,5 +25,6 @@ def test_apk_signer_formats(monkeypatch, prefix, returncode):
     monkeypatch.setattr(updater, "run", run)
     facts = updater.apk_facts(Path("prey.apk"), Path("build-tools"))
     assert facts["signer"] == (digest if returncode == 0 else None)
-    assert facts["versionCode"] == 4
+    assert facts["versionCode"] == 5
+    assert facts["versionName"] == "0.2-dev"
     assert facts["package"] == "com.prey.staticrecomp"

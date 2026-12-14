@@ -60,6 +60,8 @@ int main(void) {
         registry.write_text(r'''
 #include "prey_choice.h"
 #include <assert.h>
+#include <stdatomic.h>
+static atomic_int qte_touch=1;
 static int choice_mu;
 static void pthread_mutex_lock(int *p) {(void)p;}
 static void pthread_mutex_unlock(int *p) {(void)p;}
@@ -78,6 +80,13 @@ int main(void) {
  assert(prey_choice_tagged(1048576+12*4+2)==4);
  assert(prey_choice_tagged(1048576+12*4+2)==2);
  assert(!prey_choice_command());
+ assert(prey_choice_enqueue(&choice_slots[1],12,4,101));
+ atomic_store(&qte_touch,0);choice_input_changed(0);
+ assert(choice_slots[1].used==1);
+ assert(prey_choice_tagged(1048576+12*4+2)==4);
+ atomic_store(&qte_touch,1);choice_input_changed(1);
+ assert(prey_choice_enqueue(&choice_slots[1],12,2,101));
+ assert(prey_choice_tagged(1048576+12*4+2)==2);
  assert(prey_choice_tagged(20586)==13);
  return 0;
 }
@@ -92,7 +101,7 @@ const assert=require('node:assert/strict');
 let now=100, tick, command=0, reports=[];
 const getTimer=()=>now;
 const Key={getAscii:(a,b,selector)=>selector==20586?31:(selector==1048701?command:0)};
-const fscommand=(cmd,arg)=>reports.push([cmd,arg]);
+const fscommand=(cmd,arg)=>{if(cmd=="portChoice")reports.push([cmd,arg]);};
 // Poison globals: the runtime must use the class's static clips and labels.
 const leftTXT={text:'WRONG'},rightTXT={text:'WRONG'};
 const Loc={_visible:false,_alpha:0};
@@ -114,8 +123,8 @@ parent._alpha=100;now=700;tick.onEnterFrame();assert.equal(reports.length,2);
 const assert=require('node:assert/strict');
 let now=100, command=0, reports=[], outputs=[];
 const getTimer=()=>now;
-const Key={getAscii:(a,b,s)=>{assert.equal(s,1048706);let c=command;command=0;return c;}};
-const fscommand=(cmd,arg)=>reports.push([cmd,arg]);
+const Key={getAscii:(a,b,s)=>{if(s==20586)return 33;assert.equal(s,1048576+owner.portId*4+2);let c=command;command=0;return c;}};
+const fscommand=(cmd,arg)=>{if(cmd=="portChoice")reports.push([cmd,arg]);};
 const master={_visible:true,_alpha:100};
 const owner={portShown:true,portId:32,portSource:2,portLabels:['A','B','C'],currentIndex:-1,
  m_baseMC:{_visible:true,_alpha:100,_parent:master},m_layoutHookMC:{_visible:false},
@@ -123,9 +132,12 @@ const owner={portShown:true,portId:32,portSource:2,portLabels:['A','B','C'],curr
 ''' + methods + r'''};
 owner.portChoiceTick();assert.equal(reports[0][1],'1|dialog|3|A|B|C|1|src=2|id=32');
 command=4;owner.portChoiceTick();command=2;owner.portChoiceTick();assert.deepEqual(outputs,['0']);assert.equal(owner.currentIndex,1);
-master._visible=false;now=300;owner.portChoiceTick();assert.equal(reports.length,1);
-master._visible=true;master._alpha=0;owner.portChoiceTick();assert.equal(reports.length,1);
-master._alpha=100;owner.portChoiceTick();assert.equal(reports.length,2);
+master._visible=false;now=300;owner.portChoiceTick();assert.equal(reports.at(-1)[1],'0|id=32');
+master._visible=true;master._alpha=0;owner.portChoiceTick();assert.equal(reports.length,2);
+master._alpha=100;owner.portChoiceTick();assert.equal(reports.length,3);
+assert.equal(owner.portId,33);
+owner.m_layoutHookMC._visible=true;owner.portChoiceTick();assert.equal(reports.at(-1)[1],'0|id=33');
+owner.m_layoutHookMC._visible=false;owner.portLabels=['@ui_confirm'];owner.portChoiceTick();assert.equal(reports.length,4);
 ''')
         print('REVIEW_AS_OK static labels with poisoned globals, scoped selectors, ancestor visibility')
 
@@ -139,14 +151,15 @@ master._alpha=100;owner.portChoiceTick();assert.equal(reports.length,2);
 ''' + methods + r'''
  public static void main(String[] args) {
   ChoiceReview c=new ChoiceReview();
-  String a="1|dialog|2|A|B|0|src=1|id=11";
+  String a="1|dialog|2|A|B|1|src=1|id=11";
   assert c.setChoiceState(a,true);c.choiceTap(1);assert c.selectedChoice==1;
   assert GameActivity.packed==11*32+1 && !GameActivity.confirm;
   c.choiceTap(1);assert GameActivity.confirm;
   assert c.setChoiceState(a.replace("id=11","id=12"),true);assert c.selectedChoice==0;
-  assert !c.setChoiceState("1|dialog|2|A|B|1|src=1|id=13",false);
+  assert c.setChoiceState("1|dialog|2|A|B|1|src=1|id=13",false);
+  assert !c.setChoiceState("1|dialog|2|A|B|0|src=1|id=13",true);
   for(int n=1;n<=8;n++) {
-   String s="1|dialog|"+n;for(int i=0;i<n;i++)s+="|A";s+="|0|src=1|id="+(20+n);
+   String s="1|dialog|"+n;for(int i=0;i<n;i++)s+="|A";s+="|1|src=1|id="+(20+n);
    assert c.setChoiceState(s,true);
    for(int i=1;i<=n+1;i++){float[] r=c.choiceRect(i);assert r[0]<r[2] && r[1]<r[3] && r[1]>=0 && r[3]<=1;}
   }
@@ -161,21 +174,25 @@ master._alpha=100;owner.portChoiceTick();assert.equal(reports.length,2);
         print('REVIEW_JAVA_OK tagged actions, identical-label rebuild resets selection, pointer mode, bounds 1..8, pointer-up')
 
         from tools.gfx_mods import JAVA, FFDEC, WORK
-        for movie,cls in [('danielle_dialog.GFX','Component/Dialog'),('danielle_dialog_ingame.gfx','Component/Dialog_InGame'),('danielle_endgame.gfx','Menus/EndGameChoice')]:
-            target=work/Path(movie).stem
-            run([JAVA,'-jar',str(FFDEC),'-export','script',str(target),str(WORK/movie)])
-            text=(target/'scripts/__Packages/code'/f'{cls}.as').read_text(encoding='utf-8')
-            assert '20586' in text and '1048576' in text and '|id=' in text
-            assert 'ancestor._parent' in text
-            if 'dialog' in movie:
-                callback=text.split('function onButtonPress(id)',1)[1].split('function animateOn()',1)[0]
-                assert 'portShown = false' not in callback
-                assert 'this.onButtonPress(String(index))' in text
-                assert 'this.m_layoutHookMC._visible = false' not in text
-            else:
-                assert 'owner.portLeftTXT.text' in text and 'owner.portRightTXT.text' in text
-                assert 'var location = owner.portLoc' in text
-            print('REVIEW_DECOMPILE_OK',movie)
+        for edition,movies in [('base',WORK),('whiplash',ROOT/'build/whiplash-features/gfx-build/mods')]:
+            for movie,cls in [('danielle_dialog.GFX','Component/Dialog'),('danielle_dialog_ingame.gfx','Component/Dialog_InGame'),('danielle_endgame.gfx','Menus/EndGameChoice')]:
+                target=work/edition/Path(movie).stem
+                run([JAVA,'-jar',str(FFDEC),'-export','script',str(target),str(movies/movie)])
+                text=(target/'scripts/__Packages/code'/f'{cls}.as').read_text(encoding='utf-8')
+                assert '20586' in text and '1048576' in text and '|id=' in text
+                assert 'ancestor._parent' in text
+                if 'dialog' in movie:
+                    callback=text.split('function onButtonPress(id)',1)[1].split('function animateOn()',1)[0]
+                    assert 'portShown = false' not in callback
+                    assert 'this.onButtonPress(String(index))' in text
+                    assert 'this.portLabels.push(_loc4_.m_label.text_txt.text)' in text
+                    assert 'this.m_layoutHookMC._visible == false' in text
+                    assert 'portPauseMenu' in text
+                    assert 'this.m_layoutHookMC._visible = false' not in text
+                else:
+                    assert 'owner.portLeftTXT.text' in text and 'owner.portRightTXT.text' in text
+                    assert 'var location = owner.portLoc' in text
+                print('REVIEW_DECOMPILE_OK',edition,movie)
 
 
 if __name__=='__main__':

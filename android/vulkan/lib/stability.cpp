@@ -8,8 +8,8 @@
  * debug.fp.rdvk_guard=0 disables the counter. LMK and swipe-away kills are not counted.
  *
  * Crash report (T10 c): a handler for fatal signals, chained in front of the app's crash marker,
- * writes the signal, the fault address and a backtrace as library+offset (symbol) to native.log
- * (the app's handler resets to the default action, so no tombstone is written for the game).
+ * writes one fixed raw record to a preopened rdvk-fault.raw. Native PC/LR and
+ * library base are symbolized offline; no unwinding or loader/stdio locks in a handler.
  *
  * Driver serialization (T05 e, doom-port DM_GFX_PIPE_SERIAL): one mutex around the driver calls
  * that run its compiler.  The PowerVR DXT-48 driver crashed in PSCCompileToHw under vkCmdCopyImage
@@ -30,7 +30,6 @@
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
-#include <unwind.h>
 #include "device.h"
 #include "rdvk.h"
 
@@ -38,7 +37,8 @@ namespace rdvk {
 namespace {
 const char BUILD[] = __DATE__ " " __TIME__;
 const int FATAL[] = {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP};
-int guard_fd = -1;
+int guard_fd = -1, fault_fd = -1;
+uintptr_t fault_base;
 int level = 0;
 bool stable = false;
 uint64_t start_ns = 0;
@@ -73,74 +73,45 @@ void write_crash_marker() {
     write_guard(crash_text[slot], crash_len[slot]);
 }
 
-void out(const char* text) {
-    size_t n = strlen(text);
-    while (n) {
-        ssize_t w = write(STDERR_FILENO, text, n);
-        if (w <= 0) break;
-        text += w;
-        n -= size_t(w);
-    }
-}
-
-void describe(const char* prefix, uintptr_t pc) {
-    char line[384];
-    Dl_info info{};
-    if (pc && dladdr(reinterpret_cast<void*>(pc), &info) && info.dli_fname) {
-        const char* name = strrchr(info.dli_fname, '/');
-        name = name ? name + 1 : info.dli_fname;
-        size_t offset = size_t(pc - reinterpret_cast<uintptr_t>(info.dli_fbase));
-        if (info.dli_sname)
-            snprintf(line, sizeof(line), "%s pc %016zx %s+0x%zx (%s+%zu)\n", prefix, size_t(pc), name, offset, info.dli_sname,
-                     size_t(pc - reinterpret_cast<uintptr_t>(info.dli_saddr)));
-        else
-            snprintf(line, sizeof(line), "%s pc %016zx %s+0x%zx\n", prefix, size_t(pc), name, offset);
-    } else {
-        snprintf(line, sizeof(line), "%s pc %016zx\n", prefix, size_t(pc));
-    }
-    out(line);
-}
-
-struct Trace { uintptr_t pc[40]; int count; };
-_Unwind_Reason_Code unwind_step(_Unwind_Context* context, void* data) {
-    auto* t = static_cast<Trace*>(data);
-    uintptr_t pc = _Unwind_GetIP(context);
-    if (pc) t->pc[t->count++] = pc;
-    return t->count < 40 ? _URC_NO_REASON : _URC_END_OF_STACK;
-}
-
+/* Fixed little-endian uint64_t record (88 bytes): RDVKFLT1, signal,
+ * si_code, address, native PC/LR/SP, library base, Linux TID, guard level,
+ * reserved. A single write bypasses stderr even if another thread owns it. */
 void on_fatal(int sig, siginfo_t* info, void* context) {
     if (!handling.exchange(true)) {
-        write_crash_marker();
-        char thread[17] = {};
-        prctl(PR_GET_NAME, thread, 0, 0, 0);
-        char line[320];
-        snprintf(line, sizeof(line), "RDVK_CRASH signal=%d code=%d addr=%p tid=%ld thread=%s guard_level=%d\n", sig, info ? info->si_code : 0,
-                 info ? info->si_addr : nullptr, long(syscall(SYS_gettid)), thread, level);
-        out(line);
+        uint64_t record[11] = {UINT64_C(0x31544c464b564452), uint64_t(sig)};
+        record[2] = info ? uint64_t(int64_t(info->si_code)) : 0;
+        record[3] = info ? uintptr_t(info->si_addr) : 0;
 #if defined(__aarch64__)
         if (const auto* uc = static_cast<const ucontext_t*>(context)) {
-            describe("RDVK_CRASH fault", uintptr_t(uc->uc_mcontext.pc));
-            describe("RDVK_CRASH lr   ", uintptr_t(uc->uc_mcontext.regs[30]));
+            record[4] = uc->uc_mcontext.pc;
+            record[5] = uc->uc_mcontext.regs[30];
+            record[6] = uc->uc_mcontext.sp;
         }
-#else
-        (void)context;
 #endif
-        Trace trace{{}, 0};
-        _Unwind_Backtrace(unwind_step, &trace);
-        for (int i = 0; i < trace.count; ++i) {
-            char prefix[32];
-            snprintf(prefix, sizeof(prefix), "RDVK_CRASH #%02d", i);
-            describe(prefix, trace.pc[i] - (i ? 1 : 0));
-        }
-        out("RDVK_CRASH end\n");
+        record[7] = fault_base;
+        record[8] = uint64_t(syscall(SYS_gettid));
+        record[9] = uint64_t(level);
+        if (fault_fd >= 0) (void)write(fault_fd, record, sizeof record);
+        write_crash_marker();
     }
-    /* The previous handler (the app's crash marker, then the default action) gets the signal. */
+    /* Preserve the original siginfo/ucontext for the guest raw record. Re-raising
+     * first would replace the fault PC/address with the chaining machinery. */
+    const auto& old = previous[sig];
+    if (old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN) {
+        if (old.sa_flags & SA_SIGINFO) old.sa_sigaction(sig, info, context);
+        else old.sa_handler(sig);
+        return;
+    }
     sigaction(sig, &previous[sig], nullptr);
     raise(sig);
 }
 
 void install_crash_report() {
+    std::string path = std::string(diagnostics_dir()) + "/rdvk-fault.raw";
+    fault_fd = open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0660);
+    if (fault_fd < 0) log("RDVK_CRASH raw_open_failed");
+    Dl_info native{};
+    if (dladdr(reinterpret_cast<void*>(on_fatal), &native)) fault_base = reinterpret_cast<uintptr_t>(native.dli_fbase);
     struct sigaction action{};
     action.sa_sigaction = on_fatal;
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
@@ -204,6 +175,13 @@ int guard_init() {
 int guard_level() { return level; }
 
 void guard_fatal() { write_crash_marker(); }
+void guard_clean_exit() {
+    if (guard_fd < 0) return;
+    char text[160];
+    int n = snprintf(text, sizeof text, "crashes=0 build=%s state=clean\n", BUILD);
+    if (n > 0) write_guard(text, size_t(n));
+    fsync(guard_fd);
+}
 
 void guard_present(uint64_t frames) {
     if (stable || guard_fd < 0 || frames % 600 || frames < 6000 || now_ns() - start_ns < 300ull * 1000000000ull) return;

@@ -13,7 +13,7 @@ final class TouchIcons {
     private TouchIcons() {}
     static final int FIRE = 1, ALT = 2, JUMP = 3, DUCK = 4, USE = 5, RELOAD = 6, SPRINT = 7, WEAPON = 8,
         MORE = 9, PAUSE = 10, TAB = 11, LEAN_LEFT = 12, LEAN_RIGHT = 13, FLASHLIGHT = 14, SCOPE = 15,
-        INVENTORY = 16, MAP = 17, SAVE = 18, LOAD = 19, SETTINGS = 20, LAYOUT = 21, CLOSE = 22, LAST = 22;
+        INVENTORY = 16, MAP = 17, SAVE = 18, LOAD = 19, SETTINGS = 20, LAYOUT = 21, CLOSE = 22, CAMERA = 23, LAST = 23;
     /** The controls' fill colour, also used to cut details out of filled icons. */
     static final int BUTTON_RGB = 0x12161C;
     // UI thread only; created on the first draw.
@@ -40,6 +40,8 @@ final class TouchIcons {
         paint.setStrokeWidth(2f); paint.setStrokeCap(Paint.Cap.ROUND); paint.setStrokeJoin(Paint.Join.ROUND);
         paint.setStyle(Paint.Style.STROKE);
         switch (icon) {
+        case CAMERA: canvas.drawRoundRect(2, 6, 22, 21, 2, 2, paint); canvas.drawCircle(12, 13.5f, 4, paint);
+            line(canvas,paint,7,6,9,3);line(canvas,paint,9,3,15,3);line(canvas,paint,15,3,17,6);break;
         case FIRE: bullet(canvas, paint); break;
         case ALT: crosshair(canvas, paint); break;
         case JUMP: arrowUp(canvas, paint, 12, 18, 4); line(canvas, paint, 5, 21.5f, 19, 21.5f); break;

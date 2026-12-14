@@ -21,6 +21,7 @@ class Spec { static class Distribution {} static class Part {} }
 class Texts { static final int PLAY=1,GAME_FILES=2;static String failure(Object c,Object e){return "failed";} }
 class Failure { static Object of(Object e){return e;} }
 class FileScanCheck {
+    void updateFrontendShortcuts(){}
     /* PRODUCTION */
     FileStatus installed=new FileStatus();
     Spec.Distribution selected=new Spec.Distribution();
@@ -31,7 +32,7 @@ class FileScanCheck {
     FileStatus disk=new FileStatus();
     void inspectFiles(FileStatus next){
         if(fail)throw new IllegalStateException("unreadable");
-        next.ready.addAll(disk.ready);next.missing.putAll(disk.missing);next.conflict=disk.conflict;
+        next.ready.addAll(disk.ready);next.editions.putAll(disk.editions);next.missing.putAll(disk.missing);next.conflict=disk.conflict;
         next.unavailableArchives.addAll(disk.unavailableArchives);next.downloads=disk.downloads;
     }
     <T>void background(Callable<T> work,Consumer<T> done,Consumer<Throwable> error){
@@ -63,6 +64,11 @@ class FileScanCheck {
         c.disk.downloads=Collections.singletonList(new File("game.zip"));c.rescanFiles();c.complete();
         assert c.refreshed==c.ALL_SECTIONS&&c.installed.downloads.equals(c.disk.downloads);
 
+        Spec.Part editionPart=new Spec.Part();
+        c.disk.editions.put(editionPart,new HashSet<>(Arrays.asList("base")));c.rescanFiles();c.complete();
+        assert c.refreshed==c.ALL_SECTIONS&&c.installed.editions.get(editionPart).contains("base");
+        c.disk.editions.put(editionPart,new HashSet<>(Arrays.asList("base","extra")));c.rescanFiles();c.complete();
+        assert c.refreshed==c.ALL_SECTIONS&&c.installed.editions.get(editionPart).contains("extra") : "8: edition-only change refreshes choices from snapshot";
         c.installed.ready.add(c.selected);c.autoLaunchPending=c.playRequestedPending=true;
         c.fail=true;c.rescanFiles();c.complete();
         assert !c.ready(c.selected)&&!c.autoLaunchPending&&!c.playRequestedPending&&c.errors==1;

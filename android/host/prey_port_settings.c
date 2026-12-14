@@ -1,3 +1,4 @@
+#include "prey_edition.h"
 /* Retail IConsole calls run at the EntryMain thread's Win32 message pump.
  * Android and Flash publish values here without ever entering guest code. */
 #include "prey_port_settings.h"
@@ -45,12 +46,19 @@ void prey_port_weapon_cycle(int direction) {
 static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_int capabilities = -1, wheel_open, hud_epoch, ui_percent = 100;
 static atomic_int tilt_xy, russian;
-enum { APPLY_SETTINGS = 1, PROBE_PLAYER = 2, RUN_CHEATS = 4, FINISH_FOCUS = 8, QA_CHEATS = 16, APPLY_SHADOWS = 32, SAMPLE_GRAPHICS = 64, APPLY_SSDO = 128 };
+enum { APPLY_SETTINGS = 1, PROBE_PLAYER = 2, RUN_CHEATS = 4, FINISH_FOCUS = 8, QA_CHEATS = 16, APPLY_SHADOWS = 32, SAMPLE_GRAPHICS = 64, APPLY_SSDO = 128, QA_TRAVEL = 256 };
 static atomic_int ready, world_frame, pending, cheat_choices;
 static int centered, shadow_mode, cheats_enabled;
 enum { FLIGHT, AMMO, MEDKIT, HYPO, NEUROMODS, SUIT_KIT, UNLIMITED_MODS, SLOW_MOTION,
-       MATERIALS, HEAL, CHEAT_COUNT };
+       MATERIALS, HEAL, TRAVEL_FIRST, CHEAT_COUNT = TRAVEL_FIRST + 16 };
 static unsigned fifo[16], head, count;
+static int travel_pending, qa_travel_world;
+static uint64_t qa_travel_next_poll;
+static char qa_travel_consumed[PROP_VALUE_MAX];
+static int qa_travel_profile(void) {
+    const char *selected = getenv("PREY_QA_PROFILE_SELECTED");
+    return selected && !strcmp(selected, "1");
+}
 static _Thread_local int game_thread, pumping;
 
 void prey_port_enter_game_thread(void) { game_thread = 1; }
@@ -59,6 +67,17 @@ void prey_port_world_frame(void) {
     atomic_store(&world_frame, 1);
     if (rdvk_gpu_is_adreno8xx) atomic_fetch_or(&pending, APPLY_SSDO);
     if (prey_qa_cheats_waiting()) atomic_fetch_or(&pending, QA_CHEATS);
+    if (prey_edition_is_base() && qa_travel_profile() &&
+        prey_ui_mode() == 1 && atomic_load(&capabilities) >= 0) {
+        pthread_mutex_lock(&state_lock);
+        if (!qa_travel_world) {
+            __system_property_get("debug.prey.qa_travel", qa_travel_consumed);
+            qa_travel_world = 1;
+            qa_travel_next_poll = 0;
+        }
+        pthread_mutex_unlock(&state_lock);
+        atomic_fetch_or(&pending, QA_TRAVEL);
+    }
 }
 
 JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeCapabilityMask(JNIEnv *env, jclass cls) {
@@ -156,6 +175,7 @@ int prey_port_movie_report(const char *command, const char *args) {
         prey_qa_cheats_on_load();
         publish_mask(-1, -1);
         wheels = count = 0;
+        travel_pending = qa_travel_world = 0;
         atomic_store(&focus_action, 0);
         atomic_store(&confirm_code, 0);
         atomic_store(&confirming_movie, 0);
@@ -262,7 +282,7 @@ JNIEXPORT void JNICALL Java_com_prey_staticrecomp_GameActivity_nativePortSetting
     centered = center;
     shadow_mode = shadows;
     cheats_enabled = cheats;
-    if (!cheats) count = 0;
+    if (!cheats) { if (count) travel_pending = 0; count = 0; }
     atomic_store(&ui_percent, ui);
     atomic_store(&russian, ru);
     atomic_fetch_or(&pending, APPLY_SETTINGS | APPLY_SHADOWS);
@@ -274,9 +294,10 @@ JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeCheatChoice
 JNIEXPORT jboolean JNICALL Java_com_prey_staticrecomp_GameActivity_nativeQueueCheat(JNIEnv *env, jclass cls, jint id) {
     pthread_mutex_lock(&state_lock);
     int ok = cheats_enabled && id >= 0 && id < CHEAT_COUNT && (atomic_load(&cheat_choices) & (1 << id))
-             && atomic_load(&capabilities) >= 0 && count < sizeof fifo / sizeof *fifo;
+             && atomic_load(&capabilities) >= 0 && count < sizeof fifo / sizeof *fifo && !travel_pending;
     if (ok) {
         fifo[(head + count++) % (sizeof fifo / sizeof *fifo)] = (unsigned)id;
+        if (id >= TRAVEL_FIRST) travel_pending = 1;
         atomic_fetch_or(&pending, RUN_CHEATS);
     }
     pthread_mutex_unlock(&state_lock);
@@ -435,31 +456,35 @@ static void enforce_motion_blur(CPU *cpu, uint64_t console) {
 /* Guard each step of ArkPlayer::GetInstance (0x18157C9C0) during menu
  * transitions. The grant command uses a second global inventory service. */
 static uint64_t local_player(CPU *cpu) {
-    uint64_t game = rd64(UINT64_C(0x18224DA28));
-    uint64_t framework = invoke(cpu, game, 0x70, 0, NULL);
+    uint64_t game = rd64((prey_edition()->addresses.game));
+    uint64_t framework = invoke(cpu, game, prey_edition()->offsets.game_framework, 0, NULL);
     uint64_t actors = invoke(cpu, framework, 0xc0, 0, NULL);
     return invoke(cpu, actors, 0x18, 0x7777, NULL);
 }
 
 void prey_android_submit_key(int keycode, int down) __attribute__((weak));
+int prey_android_key_pair(int keycode) __attribute__((weak));
 
 static void qa_load(CPU *cpu, enum QaLoadAction action) {
     if (action == QA_QUICKLOAD && prey_android_submit_key) {
+        if (prey_android_key_pair) prey_android_key_pair(AKEYCODE_F9);
+        else {
         prey_android_submit_key(AKEYCODE_F9, 1);
         prey_android_submit_key(AKEYCODE_F9, 0);
+        }
         fprintf(stderr, "PREY_QA_CHEAT quickload=F9\n");
     } else if (action == QA_RELOAD) {
         /* Retail UIGameEvents::ReloadLevel (0x181827F40) schedules a map
          * command through IGameFramework. Its level system is set at
          * 0x1818275A7. Defer the level change until the message pump returns. */
-        uint64_t framework = invoke(cpu, rd64(UINT64_C(0x18224DA28)), 0x70, 0, NULL);
+        uint64_t framework = invoke(cpu, rd64((prey_edition()->addresses.game)), prey_edition()->offsets.game_framework, 0, NULL);
         uint64_t levels = invoke(cpu, framework, 0xb8, 0, NULL);
         uint64_t level = invoke(cpu, levels, 0x80, 0, NULL);
         uint64_t info = invoke(cpu, level, 0x10, 0, NULL);
         const char *name = (const char *)(uintptr_t)invoke(cpu, info, 8, 0, NULL);
         char command[128];
         if (name && *name && snprintf(command, sizeof command, "map %s", name) < (int)sizeof command) {
-            method(cpu, framework, 0x3c0, command, NULL);
+            method(cpu, framework, prey_edition()->offsets.framework_map_command, command, NULL);
             fprintf(stderr, "PREY_QA_CHEAT reload=%s\n", command);
         } else fprintf(stderr, "PREY_QA_CHEAT reload=unavailable\n");
     }
@@ -477,7 +502,7 @@ static int select_cycle_weapon(CPU *cpu, uint64_t focus, uint64_t player, int cy
     if (abilities_end < abilities || !weapons || weapons_end <= weapons) return 0;
     uint64_t prefix = (abilities_end - abilities) / 8, count = (weapons_end - weapons) / 4;
     if (!count || prefix + count > INT32_MAX) return 0;
-    uint64_t equipment = player + 0x14b8;
+    uint64_t equipment = player + prey_edition()->offsets.player_equipment;
     unsigned equipped = rd32(equipment + 0x58);
     int step = cycle > 0 ? 1 : -1;
     int movie = abs(cycle) - 1, total = (int)count;
@@ -492,7 +517,7 @@ static int select_cycle_weapon(CPU *cpu, uint64_t focus, uint64_t player, int cy
     unsigned before = rd32(focus + 0x84);
     for (int i = 0; i < total; ++i) {
         unsigned id = rd32(weapons + 4ULL * index);
-        if (id && id != equipped && (call_guest(cpu, UINT64_C(0x181273F90), equipment, id, NULL) & 0xff)) {
+        if (id && id != equipped && (call_guest(cpu, (prey_edition()->addresses.equipment_can_select), equipment, id, NULL) & 0xff)) {
             unsigned slot = (unsigned)prefix + index;
             wr32(focus + 0x84, slot);
             fprintf(stderr, "PREY_TOUCH_CYCLE_EQUIP dir=%d movie=%d highlight=%u slot=%u equipped=%u target=%u\n",
@@ -507,8 +532,9 @@ static int select_cycle_weapon(CPU *cpu, uint64_t focus, uint64_t player, int cy
 }
 
 static void finish_focus(CPU *cpu, uint64_t player, unsigned code, int cycle, int slot) {
-    uint64_t focus = rd64(player + 0x678 + 0x118);
-    uint64_t actions = rd64(UINT64_C(0x182C16838));
+    if (!(prey_edition()->features & PREY_FEATURE_FOCUS)) return;
+    uint64_t focus = rd64(player + prey_edition()->offsets.player_components + prey_edition()->offsets.focus_controller);
+    uint64_t actions = rd64((prey_edition()->addresses.actions));
     if (!focus || !actions || !rd8(focus + 0x88)) return;
     if (code == SELECT_SPIRAL && slot >= 0) {
         uint64_t abilities = rd64(focus + 0x20), abilities_end = rd64(focus + 0x28);
@@ -523,7 +549,7 @@ static void finish_focus(CPU *cpu, uint64_t player, unsigned code, int cycle, in
     if (code == SELECT_SPIRAL && cycle && !select_cycle_weapon(cpu, focus, player, cycle)) code = CANCEL_SPIRAL;
     /* mouse_select_item / mouse_cancel_select_item accept a single focus-only
      * press. The handler owns and releases its by-value CryString argument. */
-    uint64_t action = rd64(actions + (code == SELECT_SPIRAL ? 0x8c8 : 0x8d8));
+    uint64_t action = rd64(actions + (code == SELECT_SPIRAL ? prey_edition()->offsets.focus_select_action : prey_edition()->offsets.focus_cancel_action));
     if (!action) return;
     CPU call = *cpu;
     uint64_t arg = (cpu->rsp - 32) & ~UINT64_C(15);
@@ -535,13 +561,14 @@ static void finish_focus(CPU *cpu, uint64_t player, unsigned code, int cycle, in
     call.rdx = arg;
     call.r8 = 1;
     call.xmm[3].f32[0] = 1.0f;
-    dispatch(&call, UINT64_C(0x1813831C0));
+    dispatch(&call, (prey_edition()->addresses.select_ability));
 }
 
 static void update_scope(uint64_t player) {
+    if (!(prey_edition()->features & PREY_FEATURE_SCOPE)) return;
     int epoch = atomic_load(&hud_epoch);
     if (atomic_load(&capabilities) < 0) return;
-    uint64_t psi = player ? rd64(player + 0x678) : 0;
+    uint64_t psi = player ? rd64(player + prey_edition()->offsets.player_components) : 0;
     if (!psi) return;
     /* 0x181568212 follows player+0x678 to component+0x290. Its serializer
      * 0x1815D8F30 names byte +0x10a ArkPsiScanningComponent/available. */
@@ -555,9 +582,17 @@ static void update_scope(uint64_t player) {
 }
 
 static int inventory_ready(void) {
-    uint64_t game = rd64(UINT64_C(0x182C16840));
-    uint64_t service = game ? rd64(game + 0x440) : 0;
-    return service && rd64(service + 0x148) && rd64(UINT64_C(0x18224DA38));
+    uint64_t game = rd64((prey_edition()->addresses.ark_game));
+    uint64_t service = game ? rd64(game + prey_edition()->offsets.ark_inventory_service) : 0;
+    return service && rd64(service + prey_edition()->offsets.inventory_service_ready) && rd64((prey_edition()->addresses.environment));
+}
+
+/* Base preserves the console's owner field. Whiplash's ISystem receiver is
+ * independently anchored by the retail g_godMode lookup. */
+static uint64_t settings_system(uint64_t console) {
+    return prey_edition()->offsets.console_system
+        ? rd64(console + prey_edition()->offsets.console_system)
+        : rd64(prey_edition()->addresses.settings_system);
 }
 
 /* Brush setup at 0x1801FB950 copies cast eligibility into render-node flags.
@@ -584,22 +619,26 @@ static int apply_shadows(CPU *cpu, uint64_t console, int mode) {
 /* VF_CHEAT commands consult CSystem::IsDevMode during execution. Limit
  * SetDevMode to the synchronous call and preserve an existing QA session. */
 static int begin_cheat(CPU *cpu, uint64_t system, unsigned id) {
-    if (id == AMMO || (uint8_t)invoke(cpu, system, 0x348, 0, NULL)) return 0;
-    call_guest(cpu, UINT64_C(0x180DF42D0), system, 1, NULL);
+    if (id == AMMO || (uint8_t)invoke(cpu, system, prey_edition()->offsets.system_is_dev, 0, NULL)) return 0;
+    call_guest(cpu, (prey_edition()->addresses.set_dev_mode), system, 1, NULL);
     return 1;
 }
 
+#include "prey_qa_travel.inc"
+
 static int update_player_cheat(CPU *cpu, uint64_t console, unsigned id, int restore) {
-    uint64_t system = rd64(console + 0x200);
-    if (id != AMMO && virtual_method(system, 0x348) != UINT64_C(0x180DF2BE0)) return 0;
+    if (id >= TRAVEL_FIRST)
+        return !restore && id < CHEAT_COUNT && qa_travel(cpu, console, qa_destinations[id - TRAVEL_FIRST].level);
+    uint64_t system = settings_system(console);
+    if (id != AMMO && virtual_method(system, prey_edition()->offsets.system_is_dev) != (prey_edition()->addresses.is_dev_mode)) return 0;
     PortCvar *setting = &cheats_catalog[id].cvar;
     uint64_t var = setting->name ? lookup_cvar(cpu, console, setting) : 0;
     if ((setting->name && !var) || (cheats_catalog[id].grants[0] && !inventory_ready())) return 0;
     char heal[48];
     if (id == HEAL) {
         /* pl_health at 0x1817177E0 queries this actor's max in engine units. */
-        uint64_t framework = invoke(cpu, rd64(UINT64_C(0x18224DA28)), 0x70, 0, NULL);
-        uint64_t actor = invoke(cpu, framework, 0x228, 0, NULL);
+        uint64_t framework = invoke(cpu, rd64((prey_edition()->addresses.game)), prey_edition()->offsets.game_framework, 0, NULL);
+        uint64_t actor = invoke(cpu, framework, prey_edition()->offsets.framework_local_actor, 0, NULL);
         float maximum = 0;
         invoke(cpu, actor, 0xf0, 0, &maximum);
         if (!(maximum > 0) || !isfinite(maximum)) return 0;
@@ -620,7 +659,7 @@ static int update_player_cheat(CPU *cpu, uint64_t console, unsigned id, int rest
         for (const char **line = cheats_catalog[id].grants; *line; ++line)
             method(cpu, console, 0x120, *line, NULL);
     }
-    if (temporary_dev) call_guest(cpu, UINT64_C(0x180DF42D0), system, 0, NULL);
+    if (temporary_dev) call_guest(cpu, (prey_edition()->addresses.set_dev_mode), system, 0, NULL);
     return applied;
 }
 
@@ -629,14 +668,15 @@ static int apply_settings(CPU *cpu, uint64_t console, int center, int cheats) {
     /* Retail registers g_reticleYPercentage at 0.5 (0x181C7EB24); the PC
      * position below centre is the shipped game.cfg value 0.575. Always
      * write one of the two so the toggle has a visible effect. */
-    if (!r || !rd64(UINT64_C(0x182C16830))) return 0;
+    if (!r || !rd64((prey_edition()->addresses.renderer))) return 0;
     apply_cvar(cpu, console, r, &reticle, 1, center ? 0.5f : 0.575f);
-    uint64_t system = rd64(console + 0x200);
-    int dev = virtual_method(system, 0x348) == UINT64_C(0x180DF2BE0);
+    uint64_t system = settings_system(console);
+    int dev = virtual_method(system, prey_edition()->offsets.system_is_dev) == (prey_edition()->addresses.is_dev_mode);
     int choices = 0, complete = 1, inventory = inventory_ready();
     for (unsigned id = 0; id < CHEAT_COUNT; ++id) {
         PortCvar *setting = &cheats_catalog[id].cvar;
-        int available = setting->name ? lookup_cvar(cpu, console, setting) != 0 : id == HEAL || inventory;
+        int available = id >= TRAVEL_FIRST ? prey_edition_is_base() :
+            setting->name ? lookup_cvar(cpu, console, setting) != 0 : id == HEAL || inventory;
         if ((id == AMMO || dev) && available)
             choices |= 1 << id;
         if (!cheats && setting->overridden && !update_player_cheat(cpu, console, id, 1)) complete = 0;
@@ -691,7 +731,58 @@ static int pump_shadows(CPU *cpu, uint64_t console) {
     return 0;
 }
 
+/* A confirmed edition switch uses the retail console's quit command on the game
+ * thread. It lets the engine flush profiles, saves and renderer caches normally.
+ * No timer or Android lifecycle callback is allowed to kill the process here. */
+static atomic_int edition_quit_pending, edition_quit_result, edition_main_menu, edition_menu_probe;
+static uint64_t edition_menu_sample;
+static int edition_has_no_level(CPU *cpu) {
+    if (!atomic_load(&ready) || prey_ui_mode() != 0 || !prey_edition()->addresses.game) return 0;
+    uint64_t game = rd64(prey_edition()->addresses.game);
+    uint64_t framework = invoke(cpu, game, prey_edition()->offsets.game_framework, 0, NULL);
+    uint64_t levels = invoke(cpu, framework, 0xb8, 0, NULL);
+    return virtual_method(levels, 0x80) && !invoke(cpu, levels, 0x80, 0, NULL);
+}
+JNIEXPORT jboolean JNICALL Java_com_prey_staticrecomp_GameActivity_nativeEditionMainMenu(JNIEnv *env, jclass cls) {
+    atomic_store(&edition_menu_probe, 1);
+    return atomic_load(&edition_main_menu) && prey_ui_mode() == 0;
+}
+JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeEditionQuitResult(JNIEnv *env, jclass cls) {
+    return atomic_load(&edition_quit_result);
+}
+JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeCancelEditionQuit(JNIEnv *env, jclass cls) {
+    atomic_store(&edition_quit_pending,0);
+    int queued=1;atomic_compare_exchange_strong(&edition_quit_result,&queued,-1);
+    return atomic_load(&edition_quit_result);
+}
+JNIEXPORT jboolean JNICALL Java_com_prey_staticrecomp_GameActivity_nativeQuitForEdition(JNIEnv *env, jclass cls) {
+    if (!atomic_load(&edition_main_menu) || prey_ui_mode() != 0) { atomic_store(&edition_quit_pending,0); atomic_store(&edition_quit_result,-1); return 0; }
+    atomic_store(&edition_quit_result,1); atomic_store(&edition_quit_pending,1); return 1;
+}
+static void pump_edition_switch(CPU *cpu) {
+    if (!game_thread || pumping || !atomic_load(&edition_quit_pending) || !prey_edition()->addresses.console) return;
+    if (!edition_has_no_level(cpu)) { atomic_store(&edition_quit_pending, 0); int queued=1;atomic_compare_exchange_strong(&edition_quit_result,&queued,-1); return; }
+    uint64_t console = rd64(prey_edition()->addresses.console);
+    if (!virtual_method(console, 0x120)) { atomic_store(&edition_quit_pending,0); int queued=1;atomic_compare_exchange_strong(&edition_quit_result,&queued,-1); return; }
+    int queued=1;
+    if (!atomic_compare_exchange_strong(&edition_quit_result,&queued,2)) return;
+    pumping = 1;
+    atomic_store(&edition_quit_pending, 0);
+    fprintf(stderr, "PREY_EDITION_SWITCH retail_quit\n");
+    method(cpu, console, 0x120, "quit", NULL);
+    pumping = 0;
+}
+
 void prey_port_pump(CPU *cpu) {
+    if (game_thread && !pumping && atomic_load(&edition_menu_probe) && monotonic_ms() >= edition_menu_sample) {
+        atomic_store(&edition_menu_probe, 0);
+        edition_menu_sample = monotonic_ms() + 250;
+        pumping = 1;
+        atomic_store(&edition_main_menu, edition_has_no_level(cpu));
+        pumping = 0;
+    }
+    pump_edition_switch(cpu);
+    if (!prey_edition()->addresses.console || !prey_edition()->addresses.game || !prey_edition()->addresses.ark_game) return;
     if (!game_thread || pumping || !atomic_load(&ready)) return;
     uint64_t now = monotonic_ms();
     int motion_due = rdvk_gpu_is_adreno8xx && now >= motion_blur_next;
@@ -699,7 +790,7 @@ void prey_port_pump(CPU *cpu) {
     int player_work = prey_ui_mode() == 1 && atomic_load(&capabilities) >= 0 && atomic_exchange(&world_frame, 0);
     if (!player_work && !motion_due && !(atomic_load(&pending) & SAMPLE_GRAPHICS) &&
         !(rdvk_gpu_is_adreno8xx && (atomic_load(&pending) & APPLY_SHADOWS))) return;
-    uint64_t console = rd64(UINT64_C(0x18224DA40));
+    uint64_t console = rd64((prey_edition()->addresses.console));
     if (!virtual_method(console, 0xb8) || !virtual_method(console, 0x120)) return;
     pumping = 1;
     uint32_t error = win64_get_error();
@@ -733,12 +824,12 @@ void prey_port_pump(CPU *cpu) {
             __system_property_get("debug.prey.ssdo_half", value);
             half = strcmp(value, "0") != 0; // W128 three-scene gate passed; 0 restores stock High mode 2
         }
-        int preset = (int)rd32(UINT64_C(0x182B1C7BC));
-        int mode = (int)rd32(UINT64_C(0x182B1C79C));
-        int enabled = (int)rd32(UINT64_C(0x182B1C798));
+        int preset = (int)rd32((prey_edition()->addresses.render_preset));
+        int mode = (int)rd32((prey_edition()->addresses.render_mode));
+        int enabled = (int)rd32((prey_edition()->addresses.render_enabled));
         if (preset == 1 && enabled == 1 && (mode == 2 || mode == 3)) {
             mode = half ? 3 : 2;
-            wr32(UINT64_C(0x182B1C79C), mode);
+            wr32((prey_edition()->addresses.render_mode), mode);
         }
         if (preset != last_preset || mode != last_mode || enabled != last_enabled) {
             fprintf(stderr, "PREY_SSDO preset=%d enabled=%d halfres=%d requested=%d\n",preset,enabled,mode,half);
@@ -757,10 +848,19 @@ void prey_port_pump(CPU *cpu) {
         pthread_mutex_unlock(&state_lock);
         if (!(atomic_load(&cheat_choices) & (1 << id)) || !local_player(cpu)) {
             fprintf(stderr, "PREY_CHEAT id=%u unavailable\n", id);
+            if (id >= TRAVEL_FIRST) {
+                pthread_mutex_lock(&state_lock); travel_pending = 0; pthread_mutex_unlock(&state_lock);
+            }
             continue;
         }
-        fprintf(stderr, "PREY_CHEAT id=%u dispatched=%d\n", id, update_player_cheat(cpu, console, id, 0));
+        int dispatched = update_player_cheat(cpu, console, id, 0);
+        fprintf(stderr, "PREY_CHEAT id=%u dispatched=%d\n", id, dispatched);
+        if (id >= TRAVEL_FIRST) {
+            if (dispatched) goto done;
+            pthread_mutex_lock(&state_lock); travel_pending = 0; pthread_mutex_unlock(&state_lock);
+        }
     }
+    if ((work & QA_TRAVEL) && qa_travel_poll(cpu, console)) goto done;
     if (work & QA_CHEATS) {
         const char *line;
         int inventory = inventory_ready();
@@ -769,16 +869,16 @@ void prey_port_pump(CPU *cpu) {
                (!live_sent++ && (line = prey_qa_live_take()))) {
             /* Retail startup only recognizes nodevmode. Use its own
              * SetDevMode routine on the verified CSystem in QA sessions. */
-            uint64_t system = rd64(console + 0x200);
-            if (virtual_method(system, 0x348) == UINT64_C(0x180DF2BE0) &&
-                !(uint8_t)invoke(cpu, system, 0x348, 0, NULL))
-                call_guest(cpu, UINT64_C(0x180DF42D0), system, 1, NULL);
+            uint64_t system = settings_system(console);
+            if (virtual_method(system, prey_edition()->offsets.system_is_dev) == (prey_edition()->addresses.is_dev_mode) &&
+                !(uint8_t)invoke(cpu, system, prey_edition()->offsets.system_is_dev, 0, NULL))
+                call_guest(cpu, (prey_edition()->addresses.set_dev_mode), system, 1, NULL);
             /* Same view matrix as the retail goto command at 0x181716142. */
             uint64_t view = (!strncmp(line, "goto ", 5) || !strncmp(line, "g_godMode ", 10))
-                ? invoke(cpu, rd64(UINT64_C(0x18224DAA0)), 0x190, 0, NULL) : 0;
+                ? invoke(cpu, rd64((prey_edition()->addresses.engine_3d)), 0x190, 0, NULL) : 0;
             if (view) fprintf(stderr, "PREY_QA_CHEAT view=%g,%g,%g engine_dev=%d\n",
                 (double)rdf32(view + 12), (double)rdf32(view + 28), (double)rdf32(view + 44),
-                (int)(uint8_t)invoke(cpu, system, 0x348, 0, NULL));
+                (int)(uint8_t)invoke(cpu, system, prey_edition()->offsets.system_is_dev, 0, NULL));
             method(cpu, console, 0x120, line, NULL);
             fprintf(stderr, "PREY_QA_CHEAT ran=%s\n", line);
             char name[96];

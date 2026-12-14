@@ -1,3 +1,4 @@
+#include "prey_edition.h"
 #include "../host/prey_port_settings.h"
 /* NativeActivity host. The glue thread only pumps the looper.
  * Win32 consumes touch through poll_event. Volume keys are not handled. */
@@ -6,6 +7,7 @@
 #include "touch_context.h"
 #include "../host/prey_boot.h"
 #include "../host/prey_playtest.h"
+#include "../host/prey_screenshot.h"
 
 #include <dlfcn.h>
 #include <android/asset_manager.h>
@@ -15,6 +17,8 @@
 #include <android/input.h>
 #include <android/keycodes.h>
 #include <errno.h>
+#include <ctype.h>
+#include <math.h>
 #include <fcntl.h>
 #include <jni.h>
 #include <android/native_window.h>
@@ -181,13 +185,26 @@ static int call_activity(const char *callback, const jint *argument) {
 static void notify_activity(const char *callback) {
     call_activity(callback, NULL);
 }
+#include "screenshot_bridge.inc"
 
 /* The Win64 exit imports terminate immediately after this callback. Complete
  * the task-removal binder call before returning to them. */
+int frostpunk_android_prepare_exit(void) {
+    extern void prey_rdvk_clean_exit(void);
+    prey_screenshot_drain(8000);
+    prey_screenshot_active(0);
+    prey_rdvk_clean_exit();
+    return 0;
+}
 void frostpunk_android_exiting(uint32_t code) {
     jint argument = (jint)code;
-    fflush(NULL);
     call_activity("onGameExit", &argument);
+}
+
+/* Also used by edition switching once the guest has saved and shut down. Never return to
+ * pthread TLS destructors: queue_cleanup can call the retired platform release_window hook. */
+__attribute__((visibility("default"),noreturn)) void prey_android_clean_exit(uint32_t code) {
+    prey_process_exit(code);
 }
 
 int prey_android_display_option(int operation) {
@@ -197,6 +214,7 @@ int prey_android_display_option(int operation) {
 
 static pthread_mutex_t pad_mu;   /* defined with the gamepad state below */
 static int pad_armed;
+static void pad_lifecycle(int focused, int resumed);
 
 /* Once per process: Launch.firstFrame signals that the renderer presented an image. */
 void prey_android_first_frame(void) {
@@ -208,6 +226,10 @@ void prey_android_first_frame(void) {
     pthread_mutex_unlock(&pad_mu);
     prey_port_first_frame();
     notify_activity("onFirstFrame");
+}
+
+void prey_android_edition_unavailable(void) {
+    notify_activity(prey_edition()->relaunch_dialog);
 }
 
 void prey_android_mooncrash_unavailable(void) {
@@ -243,12 +265,14 @@ void prey_android_renderer_failed(const char *reason, int device_lost) {
 #define FRAME_TIMES 304u
 static uint32_t frame_times_us[FRAME_TIMES];
 static uint64_t frame_intervals, last_present_ns;
+static uint64_t ui_frame_serial; /* Forward declaration for the present callback. */
 
 JNIEXPORT jlong JNICALL Java_com_prey_staticrecomp_TouchControls_presentedFrames(JNIEnv *env, jclass cls) {
     return (jlong)__atomic_load_n(&frame_intervals, __ATOMIC_ACQUIRE);
 }
 
 void prey_android_note_present(void) {
+    __atomic_add_fetch(&ui_frame_serial, 1, __ATOMIC_RELEASE);
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t now = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
@@ -267,11 +291,124 @@ static uint32_t ui_cursor_changes;
 /* Bits 0..1 identify the centre prompt, bit 2 a tutorial, bit 3 the zero-g HUD. */
 static uint64_t ui_context_sample;
 static int ui_modal, ui_play_seen;
+/* Pause, save, options, shared dialog, in-game dialog; slot 5 aggregates Instructions list/card. */
+static uint64_t ui_pause_until[6];
+static uint64_t ui_frame_serial = 0;
+uint64_t prey_touch_present_serial(void) {
+    return __atomic_load_n(&ui_frame_serial, __ATOMIC_ACQUIRE);
+}
 
 static uint64_t touch_millis(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+/* Explicit pause-movie lease is independent of ShowCursor (controllers keep
+ * it hidden). HUD/keypad commands must not establish this state. */
+void prey_touch_pause_menu(int source, int active) {
+    if ((unsigned)source < 5)
+        __atomic_store_n(&ui_pause_until[source], active ? touch_millis() + 1500 : 0, __ATOMIC_RELEASE);
+}
+/* Shared slot 5 aggregates two independently bounded movie sources. State bit 1
+ * selects the card, bit 0 means active. Clears never renew the other source. */
+void prey_touch_instructions_menu(int active) {
+    if ((unsigned)active > 3) return;
+    static uint64_t movie_until[2];
+    static uint64_t movie_fence[2];
+    unsigned source = (unsigned)active >> 1;
+    active &= 1;
+    /* Low 40 bits hold monotonic milliseconds (34 years) or a present serial.
+     * Bits 40..62 count transitions; bit 63 marks a present fence. The sequence
+     * and state change in one CAS. No thread holds anything while logging. */
+    const uint64_t mask = (UINT64_C(1) << 40) - 1;
+    const uint64_t expired = UINT64_C(1) << 63;
+    uint64_t old = __atomic_load_n(&ui_pause_until[5], __ATOMIC_ACQUIRE);
+    uint64_t now = touch_millis();
+    /* Movie callbacks have one producer. Retain the other movie's accepted
+     * present fence before a renewal replaces the aggregate deadline. */
+    unsigned other = source ^ 1;
+    movie_until[source] = active ? now + 1500 : 0;
+    movie_fence[source] = 0;
+    for (;;) {
+        uint64_t frame = __atomic_load_n(&ui_frame_serial, __ATOMIC_ACQUIRE);
+        if ((old & expired) && !movie_fence[other]) movie_fence[other] = expired | (old & mask);
+        if ((movie_fence[other] && (movie_fence[other] & mask) != frame) || !(old & (expired | mask))) {
+            if (movie_until[other] <= now) movie_until[other] = 0;
+            movie_fence[other] = 0;
+        }
+        uint64_t value = active ? movie_until[source] :
+                         movie_until[other] ? (movie_fence[other] ? movie_fence[other] : movie_until[other]) : 0;
+        uint64_t previous = old & (expired | mask);
+        uint64_t sequence = (old & ~expired) >> 40;
+        int changed = !!previous != !!value;
+        uint64_t next = ((sequence + changed) << 40) | value;
+        if (__atomic_compare_exchange_n(&ui_pause_until[5], &old, next, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (changed) {
+                extern int printf(const char *, ...);
+                printf("PREY_UI_LEASE seq=%llu src=5 %s\n",
+                       (unsigned long long)(sequence + 1), value ? "on" : "off");
+            }
+            break;
+        }
+    }
+}
+static int touch_pause_menu(void) {
+    uint64_t now = touch_millis();
+    for (unsigned i = 0; i < sizeof(ui_pause_until) / sizeof(ui_pause_until[0]); ++i) {
+        uint64_t lease = __atomic_load_n(&ui_pause_until[i], __ATOMIC_ACQUIRE);
+        if (i == 5) lease &= (UINT64_C(1) << 63) | ((UINT64_C(1) << 40) - 1);
+        if (!(lease & (UINT64_C(1) << 63)) && lease > now) return 1;
+    }
+    return 0;
+}
+/* Android polls independently of the renderer. Preserve the time-only host
+ * query, but fence Android control visibility after a timed-out menu. */
+static int touch_pause_frame_pending(void) {
+    uint64_t now = touch_millis();
+    /* A timed-out lease waits for a completed frame before exposing play. Encode
+     * the frame in the same atomic slot so explicit clears/renewals always win. */
+    const uint64_t expired = UINT64_C(1) << 63;
+    for (unsigned i = 0; i < sizeof(ui_pause_until) / sizeof(ui_pause_until[0]); ++i) {
+        if (i == 5) {
+            const uint64_t mask = (UINT64_C(1) << 40) - 1;
+            uint64_t old = __atomic_load_n(&ui_pause_until[i], __ATOMIC_ACQUIRE);
+            for (;;) {
+                uint64_t lease = old & (expired | mask), sequence = (old & ~expired) >> 40;
+                uint64_t frame = __atomic_load_n(&ui_frame_serial, __ATOMIC_ACQUIRE);
+                if (!lease) break;
+                if (!(lease & expired) && lease > now) return 1;
+                if ((lease & expired) && (lease & mask) == frame) return 1;
+                int retired = !!(lease & expired);
+                uint64_t next = ((sequence + retired) << 40) | (retired ? 0 : expired | frame);
+                if (__atomic_compare_exchange_n(&ui_pause_until[i], &old, next, 0,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    if (!retired) return 1;
+                    extern int printf(const char *, ...);
+                    printf("PREY_UI_LEASE seq=%llu src=5 expired\n", (unsigned long long)(sequence + 1));
+                    break;
+                }
+            }
+            continue;
+        }
+        uint64_t lease = __atomic_load_n(&ui_pause_until[i], __ATOMIC_ACQUIRE);
+        while (lease) {
+            uint64_t frame = __atomic_load_n(&ui_frame_serial, __ATOMIC_ACQUIRE);
+            if (lease & expired) {
+                if ((lease & ~expired) == frame) return 1;
+                if (__atomic_compare_exchange_n(&ui_pause_until[i], &lease, 0, 0,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    break;
+                }
+            } else {
+                if (lease > now) return 1;
+                uint64_t waiting = expired | frame;
+                if (__atomic_compare_exchange_n(&ui_pause_until[i], &lease, waiting, 0,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
+            }
+        }
+    }
+    return 0;
 }
 void prey_touch_context(int flags) {
     __atomic_store_n(&ui_context_sample, prey_touch_context_pack(touch_millis(), flags), __ATOMIC_RELEASE);
@@ -293,7 +430,10 @@ void prey_touch_choice_closed(void) {
     if (__atomic_load_n(&ui_cursor_count, __ATOMIC_ACQUIRE) < 0)
         __atomic_store_n(&ui_modal, 0, __ATOMIC_RELEASE);
 }
-int prey_touch_is_modal(void) { return __atomic_load_n(&ui_modal, __ATOMIC_ACQUIRE); }
+int prey_touch_is_modal(void) {
+    return __atomic_load_n(&ui_modal, __ATOMIC_ACQUIRE) ||
+           touch_pause_menu();
+}
 static int touch_context(void) {
     uint64_t sample = __atomic_load_n(&ui_context_sample, __ATOMIC_ACQUIRE);
     return touch_millis() - prey_touch_context_millis(sample) <= 650 ? prey_touch_context_flags(sample) : 0;
@@ -337,6 +477,7 @@ int prey_world_drawing(void) {
 }
 
 int prey_ui_mode(void) {
+    if (touch_pause_menu()) return 0;
     if (prey_info_popups && prey_info_popups()) return 0;
     /* The world may already be drawing behind the prompt. Route its touches to the HWND. */
     if (prey_any_key_prompts && prey_any_key_prompts()) return 0;
@@ -349,17 +490,42 @@ int prey_ui_mode(void) {
            !__atomic_load_n(&ui_modal, __ATOMIC_ACQUIRE) && (context & 4)));
 }
 
+static void input_poll_ownership(void);
 JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeUiMode(JNIEnv *env, jclass cls) {
+    input_poll_ownership();
     (void)env; (void)cls;
-    return prey_info_popups && prey_info_popups() ? 2 : prey_ui_mode();
+    int popups = prey_info_popups ? prey_info_popups() : 0;
+    if (touch_pause_frame_pending()) return 0;
+    return popups ? 2 : prey_ui_mode();
 }
 
 /* android/host/prey_aaudio_sink.c: pauses only the AAudio stream; Wwise keeps a virtual clock. */
 void prey_aasink_pause(int paused);
 
+JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeBottleneck(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    extern unsigned prey_pt_bottleneck(void);
+    return (jint)prey_pt_bottleneck();
+}
+JNIEXPORT jlong JNICALL Java_com_prey_staticrecomp_ShaderProgress_snapshot(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    extern uint64_t prey_shader_progress_snapshot(void);
+    return (jlong)prey_shader_progress_snapshot();
+}
+
+/* Zero while Android has paused the activity; a new foreground epoch also
+ * gives the watchdog a fresh grace period after a long HOME pause. */
+int64_t prey_android_resumed_at_ns;
+static void watchdog_lifecycle(int resumed) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    __atomic_store_n(&prey_android_resumed_at_ns, resumed ?
+        (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec : 0, __ATOMIC_RELEASE);
+}
 JNIEXPORT void JNICALL Java_com_prey_staticrecomp_GameActivity_nativeAudioPaused(JNIEnv *env, jclass cls, jboolean paused) {
     (void)env;
     (void)cls;
+    watchdog_lifecycle(!paused);
     prey_aasink_pause(paused ? 1 : 0);
 }
 
@@ -531,20 +697,65 @@ static void *vulkan_provider(void *opaque) {
     return NULL;
 }
 
+/* Only adjacent packets with the same button state can be coalesced:
+ * a button edge must never disappear with a motion sample. */
+static int merge_motion(FrostpunkAndroidEvent *old, const FrostpunkAndroidEvent *event) {
+    if (old->type != event->type || old->source != event->source ||
+        old->buttons != event->buttons || old->window_generation != event->window_generation ||
+        old->scroll_x || old->scroll_y || event->scroll_x || event->scroll_y) return 0;
+    if (event->type == FP_ANDROID_RELATIVE) {
+        old->x += event->x; old->y += event->y; old->time_ns = event->time_ns;
+        return 1;
+    }
+    if (event->type == FP_ANDROID_MOTION && old->action == event->action &&
+        old->pointer_id == event->pointer_id &&
+        (event->action == AMOTION_EVENT_ACTION_MOVE || event->action == AMOTION_EVENT_ACTION_HOVER_MOVE)) {
+        *old = *event; return 1;
+    }
+    return 0;
+}
 static void push(app_context *c, FrostpunkAndroidEvent event) {
     pthread_mutex_lock(&c->mutex);
     event.window_generation = c->generation;
-    if (c->count == EVENTS) c->count = EVENTS - 1;
+    if (c->count == EVENTS) {
+        FrostpunkAndroidEvent *last = &c->events[(c->head + c->count - 1) % EVENTS];
+        if (merge_motion(last, &event)) { pthread_mutex_unlock(&c->mutex); return; }
+        /* No safe motion slot: cancel all held guest input before accepting
+         * the packet. In particular a release must never be silently dropped. */
+        c->head = 0; c->count = 1;
+        c->events[0] = (FrostpunkAndroidEvent){.type = FP_ANDROID_CANCEL_INPUT,
+            .window_generation = c->generation};
+    }
     c->events[(c->head + c->count) % EVENTS] = event;
     if (c->count < EVENTS) ++c->count;
     ++c->wake_sequence;
     pthread_cond_broadcast(&c->changed);
     pthread_mutex_unlock(&c->mutex);
 }
+/* Injected taps are indivisible: never publish a down without its up. */
+static int push_pair(app_context *c, FrostpunkAndroidEvent event) {
+    pthread_mutex_lock(&c->mutex);
+    int accepted = c->count <= EVENTS - 2;
+    if (accepted) {
+        event.window_generation = c->generation;
+        event.action = AKEY_EVENT_ACTION_DOWN;
+        c->events[(c->head + c->count++) % EVENTS] = event;
+        event.action = AKEY_EVENT_ACTION_UP;
+        c->events[(c->head + c->count++) % EVENTS] = event;
+        ++c->wake_sequence;
+        pthread_cond_broadcast(&c->changed);
+    }
+    pthread_mutex_unlock(&c->mutex);
+    return accepted;
+}
 
 /* UI submits input only; the game consumes it on the existing input path. */
 static pthread_mutex_t controls_mu = PTHREAD_MUTEX_INITIALIZER;
 static app_context *controls_context;
+extern void prey_qte_input_source(int touch);
+extern int prey_qte_try_physical_input(void);
+extern void prey_split_focus(int focused);
+static unsigned qte_mouse, touch_mouse;
 
 /* The weapon button holds Prey's "enter_focusmode" (the favourites / weapon wheel). Its default is
  * the middle mouse button, but players rebind it (actionmaps.xml: <action name="enter_focusmode">
@@ -552,7 +763,8 @@ static app_context *controls_context;
  * becomes the player's binding, read from the profile at every press. */
 /* Positive bindings are Android keycodes. Negative bindings describe mouse buttons
  * (-1/-2/-4) and wheel notches (-5 up, -6 down). Zero means use the default. */
-static int binding_device_keycode(const char *profile, const char *action_name, int *rebound, int pad) {
+static int binding_name_keycode(const char *name);
+static int binding_device_keycode_map(const char *profile, const char *map, const char *action_name, int *rebound, int pad) {
     char path[768];
     *rebound = 0;
     snprintf(path, sizeof path, "%s/Saved Games/Arkane Studios/Prey/Profiles/default/actionmaps.xml", profile);
@@ -564,23 +776,51 @@ static int binding_device_keycode(const char *profile, const char *action_name, 
     text[n] = 0;
     char needle[96];
     snprintf(needle, sizeof needle, "name=\"%s\"", action_name);
-    char *action = strstr(text, needle);
+    char *start = text, *map_end = NULL;
+    if (map) {
+        char map_needle[96];
+        snprintf(map_needle, sizeof map_needle, "name=\"%s\"", map);
+        start = text;
+        while ((start = strstr(start, "<actionmap"))) {
+            char *close = strchr(start, '>'), *name = strstr(start, map_needle);
+            if (close && name && name < close) break;
+            ++start;
+        }
+        if (!start) return 0;
+        map_end = strstr(start, "</actionmap>");
+        if (!map_end) return 0;
+    }
+    char *action = strstr(start, needle);
+    if (map_end && action && action >= map_end) return 0;
     if (!action) return 0;
     char *end = strstr(action, "</action>");
+    char *tag_end = strchr(action, '>');
+    if (!tag_end || (tag_end > action && tag_end[-1] == '/')) return 0;
+    if (!end || (map_end && end > map_end)) return 0;
     char *rebind = strstr(action, pad ? "device=\"xboxpad\"" : "device=\"keyboard\"");
     char *mouse = pad ? NULL : strstr(action, "device=\"mouse\"");
     if (mouse && (!rebind || mouse < rebind)) rebind = mouse;
-    char *input = rebind ? strstr(rebind, "input=\"") : NULL;
-    if (!input || (end && input > end)) return 0;
+    if (!rebind || rebind >= end) return 0;
+    char *binding_tag = rebind;
+    while (binding_tag > action && *binding_tag != '<') --binding_tag;
+    char *binding_end = strchr(rebind, '>');
+    char *input = strstr(binding_tag, "input=\"");
+    if (!input || !binding_end || input >= binding_end || input >= end) return 0;
     *rebound = 1;
     input += 7;
     char name[32];
     size_t len = 0;
     while (input[len] && input[len] != '"' && len + 1 < sizeof name) { name[len] = input[len]; ++len; }
     name[len] = 0;
+    return binding_name_keycode(name);
+}
+static int binding_name_keycode(const char *name) {
+    size_t len = strlen(name);
     static const struct { const char *name; int keycode; } keys[] = {
         {"xi_x", AKEYCODE_BUTTON_X}, {"xi_y", AKEYCODE_BUTTON_Y},
         {"xi_a", AKEYCODE_BUTTON_A}, {"xi_b", AKEYCODE_BUTTON_B},
+        {"xi_thumbr", AKEYCODE_BUTTON_THUMBR},
+        {"xi_triggerr_btn", AKEYCODE_BUTTON_R2},
         {"mouse1", -1}, {"mouse2", -2}, {"mouse3", -4}, {"mwheel_up", -5}, {"mwheel_down", -6},
         {"escape", AKEYCODE_ESCAPE}, {"lalt", AKEYCODE_ALT_LEFT}, {"ralt", AKEYCODE_ALT_RIGHT}, {"lshift", AKEYCODE_SHIFT_LEFT},
         {"rshift", AKEYCODE_SHIFT_RIGHT}, {"lctrl", AKEYCODE_CTRL_LEFT}, {"rctrl", AKEYCODE_CTRL_RIGHT},
@@ -599,8 +839,85 @@ static int binding_device_keycode(const char *profile, const char *action_name, 
     if (name[0] == 'f' && len <= 3 && atoi(name + 1) >= 1 && atoi(name + 1) <= 12) return AKEYCODE_F1 + atoi(name + 1) - 1;
     return 0;
 }
+static int binding_device_keycode(const char *profile, const char *action_name, int *rebound, int pad) {
+    return binding_device_keycode_map(profile, NULL, action_name, rebound, pad);
+}
 static int binding_keycode(const char *profile, const char *action_name, int *rebound) {
     return binding_device_keycode(profile, action_name, rebound, 0);
+}
+static int qte_binding(int action, int pad) {
+    int rebound = 0, key = 0;
+    pthread_mutex_lock(&controls_mu);
+    if (controls_context) key = binding_device_keycode_map(controls_context->profile, "button_mash",
+        action == 3 ? "attack1" : action == 2 ? "prone" : "jump", &rebound, pad);
+    pthread_mutex_unlock(&controls_mu);
+    if (rebound) return key; /* Explicitly unbound/unsupported is never a default key. */
+    return key ? key : pad ? (action == 3 ? AKEYCODE_BUTTON_R2 : action == 2 ? AKEYCODE_BUTTON_THUMBR : AKEYCODE_BUTTON_A) :
+        (action == 3 ? -1 : action == 2 ? AKEYCODE_V : AKEYCODE_SPACE);
+}
+static unsigned binding_ascii(int key) {
+    return key >= AKEYCODE_A && key <= AKEYCODE_Z ? 'A' + key - AKEYCODE_A :
+        key >= AKEYCODE_0 && key <= AKEYCODE_9 ? '0' + key - AKEYCODE_0 :
+        key == AKEYCODE_SPACE ? 32 : 0;
+}
+static unsigned binding_glyph(int key) {
+    unsigned ascii = binding_ascii(key);
+    return ascii ? ascii : key < 0 ? 1024u + (unsigned)-key : 256u + (unsigned)key;
+}
+unsigned prey_qte_binding_value(unsigned selector) {
+    if (selector == 20591 || selector == 20592) return binding_ascii(qte_binding(selector - 20590, 0));
+    int rebound = 0, key = 0, pad = selector == 20594;
+    pthread_mutex_lock(&controls_mu);
+    if (controls_context) key = binding_device_keycode_map(controls_context->profile, "player", "specialUse", &rebound, pad);
+    pthread_mutex_unlock(&controls_mu);
+    return pad ? (key ? key : AKEYCODE_BUTTON_Y) : binding_glyph(key ? key : AKEYCODE_G);
+}
+int prey_qte_prompt_action(const char *platform, const char *token) {
+    /* Semantic movie reports take priority over ambiguous rebound glyphs. */
+    int semantic = !strcmp(platform, "jump") ? 1 : !strcmp(platform, "prone") ? 2 : !strcmp(platform, "attack1") ? 3 : 0;
+    if (semantic) return qte_binding(semantic, 0) ? semantic : 0;
+    /* Compare the actual prompt against each map-scoped binding, never player/jump. */
+    char plain[64]; unsigned n = 0;
+    for (; *token && n + 1 < sizeof plain; ++token)
+        if (*token != '[' && *token != ']' && *token != ' ') plain[n++] = (char)tolower((unsigned char)*token);
+    plain[n] = 0;
+    for (int action = 3; action >= 1; --action) {
+        int key = qte_binding(action, 0), pad = qte_binding(action, 1);
+        int named = binding_name_keycode(plain);
+        if (named && (!strncmp(plain,"xi_",3) ? pad : key) == named) return action;
+        unsigned ascii = binding_ascii(key);
+        if ((ascii && n == 1 && plain[0] == tolower(ascii)) ||
+            (key == AKEYCODE_SPACE && (!strcmp(plain,"space") || !strcmp(plain,"spacebar")))) return action;
+        static const struct { const char *name; int key; } names[] = {
+            {"xi_a", AKEYCODE_BUTTON_A}, {"xi_b", AKEYCODE_BUTTON_B}, {"xi_x", AKEYCODE_BUTTON_X},
+            {"xi_y", AKEYCODE_BUTTON_Y}, {"xi_thumbr", AKEYCODE_BUTTON_THUMBR},
+            {"pad_cross", AKEYCODE_BUTTON_A}, {"pad_circle", AKEYCODE_BUTTON_B},
+            {"pad_square", AKEYCODE_BUTTON_X}, {"pad_triangle", AKEYCODE_BUTTON_Y}, {"pad_r3", AKEYCODE_BUTTON_THUMBR},
+            {"xi_triggerr_btn", AKEYCODE_BUTTON_R2}, {"pad_r2", AKEYCODE_BUTTON_R2},
+            {"mouse1", -1}, {"mouse2", -2}, {"mouse3", -4},
+            {"leftshift", AKEYCODE_SHIFT_LEFT}, {"rightshift", AKEYCODE_SHIFT_RIGHT},
+            {"leftctrl", AKEYCODE_CTRL_LEFT}, {"rightctrl", AKEYCODE_CTRL_RIGHT},
+            {"leftalt", AKEYCODE_ALT_LEFT}, {"rightalt", AKEYCODE_ALT_RIGHT}
+        };
+        for (unsigned i = 0; i < sizeof names / sizeof *names; ++i)
+            if (!strcmp(plain,names[i].name) &&
+                (!strncmp(plain,"xi_",3) || !strncmp(plain,"pad_",4) ? pad : key) == names[i].key) return action;
+    }
+    /* Retail's baked xbox/ps4 and mouse animations mean attack1 (RT / Mouse1).
+     * Whiplash 0x1816A6840 reads actions+0x120, interned as attack1 at 0x181832778. */
+    if (!n && (!strcmp(platform,"xbox") || !strcmp(platform,"ps4") || !strcmp(platform,"mouse") || !strcmp(platform,"pc"))) return 3;
+    return 0;
+}
+JNIEXPORT jstring JNICALL Java_com_prey_staticrecomp_QteTouch_nativeState(JNIEnv *env, jclass cls) {
+    extern void prey_qte_state(char *, size_t);
+    char state[80]; prey_qte_state(state, sizeof state);
+    return (*env)->NewStringUTF(env, state);
+}
+JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_QteTouch_nativeBinding(JNIEnv *env, jclass cls, jint action) {
+    return qte_binding(action, 0);
+}
+JNIEXPORT jlong JNICALL Java_com_prey_staticrecomp_QteTouch_nativeFrames(JNIEnv *env, jclass cls) {
+    return Java_com_prey_staticrecomp_TouchControls_presentedFrames(env, cls);
 }
 JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeHackPadKey(JNIEnv *env, jclass cls, jstring action, jint fallback) {
     const char *name = (*env)->GetStringUTFChars(env, action, NULL);
@@ -671,13 +988,14 @@ JNIEXPORT jstring JNICALL Java_com_prey_staticrecomp_GameActivity_nativeHackStat
     return (*env)->NewStringUTF(env, state);
 }
 JNIEXPORT jboolean JNICALL Java_com_prey_staticrecomp_GameActivity_nativeTouchModal(JNIEnv *env, jclass cls) {
-    return prey_touch_is_modal() != 0;
+    return touch_pause_frame_pending() || prey_touch_is_modal() != 0;
 }
 JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeWeaponBinding(JNIEnv *env, jclass cls, jstring action, jint fallback) {
     return action_binding(env, action, fallback, 1);
 }
 static int focus_key_down;   /* resolved binding for the entire hold, 0 none */
 static unsigned focus_buttons(unsigned logical) {
+    if (logical & 8u) return logical & 7u; /* literal mouse3 from a held use binding */
     if (!(logical & 4)) return logical;
     return (logical & ~4u) | (focus_key_down < 0 && focus_key_down >= -4 ? (unsigned)-focus_key_down : 0u);
 }
@@ -694,10 +1012,7 @@ JNIEXPORT void JNICALL Java_com_prey_staticrecomp_GameActivity_nativePulseBindin
             event.type = FP_ANDROID_KEY;
             event.source = AINPUT_SOURCE_KEYBOARD;
             event.keycode = binding;
-            event.action = AKEY_EVENT_ACTION_DOWN;
-            push(controls_context, event);
-            event.action = AKEY_EVENT_ACTION_UP;
-            push(controls_context, event);
+            push_pair(controls_context, event);
         } else {
             event.type = FP_ANDROID_RELATIVE;
             event.source = AINPUT_SOURCE_TOUCHSCREEN;
@@ -721,6 +1036,8 @@ JNIEXPORT void JNICALL Java_com_prey_staticrecomp_GameActivity_nativePulseBindin
 JNIEXPORT void JNICALL Java_com_prey_staticrecomp_GameActivity_submitInput(
     JNIEnv *env, jclass cls, jint key, jboolean down, jfloat dx, jfloat dy, jint buttons) {
     (void)env; (void)cls;
+    /* Repeats, releases and gyro counts carry no ownership information.
+     * Real contacts report ownership before Java routes their DOWN event. */
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     FrostpunkAndroidEvent event = {
@@ -733,7 +1050,7 @@ JNIEXPORT void JNICALL Java_com_prey_staticrecomp_GameActivity_submitInput(
     pthread_mutex_lock(&controls_mu);
     if (controls_context) {
         if (!key) {
-            int wheel = (buttons & 4) != 0;
+            int wheel = (buttons & 4) != 0 && !(buttons & 8);
             if (wheel && !focus_key_down) {
                 int bound = focus_keycode(controls_context->profile);
                 focus_key_down = bound;
@@ -745,7 +1062,9 @@ JNIEXPORT void JNICALL Java_com_prey_staticrecomp_GameActivity_submitInput(
                     fprintf(stderr, "PREY_FOCUS_WHEEL key=%d\n", bound);
                 } else if (bound == -5 || bound == -6) event.scroll_y = bound == -5 ? 1 : -1;
             }
-            event.buttons = focus_buttons(event.buttons);
+            event.buttons = (buttons & 8) ? (buttons & 7) : focus_buttons(event.buttons);
+            touch_mouse = event.buttons;
+            event.buttons |= qte_mouse;
             if (!wheel && focus_key_down) {
                 if (focus_key_down > 0) {
                     FrostpunkAndroidEvent release = event;
@@ -775,9 +1094,43 @@ void prey_android_submit_key(int keycode, int down) {
     submit_native((FrostpunkAndroidEvent){.type = FP_ANDROID_KEY, .action = down ? AKEY_EVENT_ACTION_DOWN : AKEY_EVENT_ACTION_UP,
                                           .source = AINPUT_SOURCE_KEYBOARD, .keycode = (uint32_t)keycode});
 }
+int prey_android_key_pair(int keycode) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    pthread_mutex_lock(&controls_mu);
+    int accepted = controls_context && push_pair(controls_context, (FrostpunkAndroidEvent){
+        .type = FP_ANDROID_KEY, .source = AINPUT_SOURCE_KEYBOARD, .keycode = (uint32_t)keycode,
+        .time_ns = (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec});
+    pthread_mutex_unlock(&controls_mu);
+    return accepted;
+}
 /* Mouse buttons 1 left, 2 right, 4 middle, at the current pointer. */
 void prey_android_submit_buttons(int buttons) {
     submit_native((FrostpunkAndroidEvent){.type = FP_ANDROID_RELATIVE, .source = AINPUT_SOURCE_TOUCHSCREEN, .buttons = (uint32_t)buttons});
+}
+JNIEXPORT void JNICALL Java_com_prey_staticrecomp_QteTouch_nativeTouch(JNIEnv *env, jclass cls) {
+    prey_qte_input_source(1);
+}
+JNIEXPORT void JNICALL Java_com_prey_staticrecomp_QteTouch_nativeEdge(JNIEnv *env, jclass cls, jint binding, jboolean down) {
+    char trace[PROP_VALUE_MAX];
+    if (__system_property_get("debug.prey.touch_trace", trace) && !strcmp(trace, "1"))
+        fprintf(stderr, "PREY_QTE_INPUT binding=%d down=%d\n", binding, !!down);
+    if (binding > 0) { prey_android_submit_key(binding, down); return; }
+    if (binding == -5 || binding == -6) {
+        pthread_mutex_lock(&controls_mu);
+        unsigned buttons = touch_mouse;
+        pthread_mutex_unlock(&controls_mu);
+        if (down) submit_native((FrostpunkAndroidEvent){.type=FP_ANDROID_RELATIVE,
+            .source=AINPUT_SOURCE_TOUCHSCREEN, .buttons=buttons,
+            .scroll_y=binding == -5 ? 1 : -1});
+        return;
+    }
+    if (binding != -1 && binding != -2 && binding != -4) return;
+    pthread_mutex_lock(&controls_mu);
+    qte_mouse = down ? (unsigned)-binding : 0;
+    unsigned buttons = touch_mouse | qte_mouse;
+    pthread_mutex_unlock(&controls_mu);
+    prey_android_submit_buttons(buttons);
 }
 /* The options screen's ANDROID tab. */
 void prey_android_port_settings(void) { notify_activity("onPortSettings"); }
@@ -796,13 +1149,35 @@ static int pad_physical, pad_virtual, pad_armed;   /* armed after the first fram
 static uint32_t rumble_strong, rumble_weak, rumble_sent_strong = 0xFFFFFFFFu, rumble_sent_weak = 0xFFFFFFFFu;
 static int rumble_thread_started;
 static struct android_app *rumble_app;
+static int input_analog_owner(int device, int active, uint64_t now);
+static int title_a_held, pad_focused, pad_resumed, pad_java_focused;
+static void pad_reset_locked(void) {
+    pad_buttons = 0;
+    memset(pad_axes, 0, sizeof pad_axes);
+    memset(pad_triggers, 0, sizeof pad_triggers);
+    title_a_held = 0;
+    input_analog_owner(0, 0, 0);
+}
+static int pad_active_locked(void) { return pad_focused && pad_resumed && pad_java_focused; }
+static void pad_lifecycle(int focused, int resumed) {
+    pthread_mutex_lock(&pad_mu);
+    if (focused >= 0) pad_focused = focused;
+    if (resumed >= 0) pad_resumed = resumed;
+    if (!pad_active_locked()) pad_reset_locked();
+    pthread_mutex_unlock(&pad_mu);
+}
+JNIEXPORT void JNICALL Java_com_prey_staticrecomp_GameActivity_nativePadFocus(JNIEnv *env, jclass cls, jboolean focused) {
+    (void)env; (void)cls;
+    pthread_mutex_lock(&pad_mu);
+    pad_java_focused = !!focused;
+    if (!pad_active_locked()) pad_reset_locked();
+    pthread_mutex_unlock(&pad_mu);
+}
 
 JNIEXPORT void JNICALL Java_com_prey_staticrecomp_GameActivity_nativeHackPadDisconnected(JNIEnv *env, jclass cls) {
     pthread_mutex_lock(&pad_mu);
     pad_physical = 0;
-    pad_buttons = 0;
-    memset(pad_axes, 0, sizeof pad_axes);
-    memset(pad_triggers, 0, sizeof pad_triggers);
+    pad_reset_locked();
     pthread_mutex_unlock(&pad_mu);
 }
 
@@ -906,9 +1281,94 @@ static int16_t pad_stick(float value, int invert) {
     return (int16_t)(value < 0 ? value * 32768.0f : value * 32767.0f);
 }
 
+/* A brief stick spike or neutral-axis packet is not a deliberate takeover.
+ * Require 120 ms beyond the dead zone. Android need not repeat a held axis:
+ * device -1 polls the pending excursion; device 0 resets it on disconnection.
+ * Called under pad_mu; consume an excursion only after accepted ownership. */
+static int input_analog_owner(int device, int active, uint64_t now) {
+    static int candidate = -1, tracking;
+    static uint64_t since;
+    if (device != -1) {
+        if (device <= 0 || !active) { tracking = 0; return 0; }
+        if (!tracking || device != candidate) {
+            candidate = device; since = now; tracking = 1;
+        }
+    }
+    if (tracking == 1 && now >= since && now - since >= 120 && prey_qte_try_physical_input()) {
+        tracking = 2; return 1;
+    }
+    return 0;
+}
+static void input_poll_ownership(void) {
+    pthread_mutex_lock(&pad_mu);
+    if (pad_active_locked()) input_analog_owner(-1, 0, touch_millis());
+    pthread_mutex_unlock(&pad_mu);
+}
+
+/* Match the keyboard keys translated by win64_window.c, excluding the port's
+ * screenshot shortcut. System/media keys have no game meaning. */
+static int input_game_key(int key) {
+    if ((key >= AKEYCODE_A && key <= AKEYCODE_Z) ||
+        (key >= AKEYCODE_0 && key <= AKEYCODE_9) ||
+        (key >= AKEYCODE_F1 && key < AKEYCODE_F12)) return 1;
+    switch (key) {
+    case AKEYCODE_BACK: case AKEYCODE_ESCAPE: case AKEYCODE_ENTER: case AKEYCODE_NUMPAD_ENTER:
+    case AKEYCODE_TAB: case AKEYCODE_SPACE: case AKEYCODE_DEL: case AKEYCODE_FORWARD_DEL:
+    case AKEYCODE_DPAD_LEFT: case AKEYCODE_DPAD_UP: case AKEYCODE_DPAD_RIGHT: case AKEYCODE_DPAD_DOWN:
+    case AKEYCODE_SHIFT_LEFT: case AKEYCODE_SHIFT_RIGHT: case AKEYCODE_CTRL_LEFT: case AKEYCODE_CTRL_RIGHT:
+    case AKEYCODE_ALT_LEFT: case AKEYCODE_ALT_RIGHT: case AKEYCODE_CAPS_LOCK: case AKEYCODE_NUM_LOCK:
+    case AKEYCODE_SCROLL_LOCK: case AKEYCODE_MOVE_HOME: case AKEYCODE_MOVE_END:
+    case AKEYCODE_PAGE_UP: case AKEYCODE_PAGE_DOWN: case AKEYCODE_INSERT:
+    case AKEYCODE_MINUS: case AKEYCODE_EQUALS: case AKEYCODE_LEFT_BRACKET: case AKEYCODE_RIGHT_BRACKET:
+    case AKEYCODE_BACKSLASH: case AKEYCODE_SEMICOLON: case AKEYCODE_APOSTROPHE:
+    case AKEYCODE_COMMA: case AKEYCODE_PERIOD: case AKEYCODE_SLASH: case AKEYCODE_GRAVE: return 1;
+    default: return 0;
+    }
+}
+
+/* Ignore enter/exit/zero-motion packets. Absolute pointers need a baseline;
+ * captured pointers already supply deltas. Only hardware devices can take over. */
+static int input_mouse_owner(int device, int relative, int motion, int click, float wheel, float x, float y, uint64_t now) {
+    static int previous_device = -1, previous_relative;
+    static float previous_x, previous_y, sum_x, sum_y;
+    static uint64_t last;
+    if (device <= 0) return 0;
+    int deliberate = click || (isfinite(wheel) && wheel != 0);
+    if (motion && isfinite(x) && isfinite(y)) {
+        int continuing = device == previous_device && relative == previous_relative && now >= last && now - last <= 250;
+        if (relative) {
+            if (!continuing) sum_x=sum_y=0;
+            sum_x+=x; sum_y+=y;
+            deliberate |= sum_x*sum_x + sum_y*sum_y >= 4;
+            if (deliberate) sum_x=sum_y=0;
+        }
+        else if (continuing) {
+            float dx=x-previous_x, dy=y-previous_y;
+            deliberate |= dx*dx + dy*dy >= 16;
+        }
+        if (relative || !continuing || deliberate) { previous_x=x; previous_y=y; }
+        previous_device=device; previous_relative=relative; last=now;
+    } else if (!relative) previous_device=-1;
+    return deliberate;
+}
+
+/* Same dead zone the analog-owner gate already applies to a joystick sample. */
+static int pad_axis_significant(float hx, float hy, float lt, float rt, float x, float y, float z, float rz) {
+    return fabsf(hx) > .5f || fabsf(hy) > .5f || lt > .15f || rt > .15f ||
+        fabsf(x) > .25f || fabsf(y) > .25f || fabsf(z) > .25f || fabsf(rz) > .25f;
+}
+/* Host-only wake. No XInput write. Coalesce so a held stick cannot fill the queue.
+ * The host posts at most one restore per iconic generation. */
+static void pad_note_restore(app_context *c) {
+    pthread_mutex_lock(&c->mutex);
+    int pending = c->count > 0 &&
+        c->events[(c->head + c->count - 1) % EVENTS].type == FP_ANDROID_PAD_RESTORE;
+    pthread_mutex_unlock(&c->mutex);
+    if (!pending) push(c, (FrostpunkAndroidEvent){.type = FP_ANDROID_PAD_RESTORE});
+}
+static app_context *pad_restore_host;
 /* 1 when the event was a gamepad's (consumed). */
 static int pad_event(AInputEvent *native) {
-    static int title_a_held;
     int32_t source = AInputEvent_getSource(native);
     int type = AInputEvent_getType(native);
     if (!pad_source(source)) return 0;
@@ -919,6 +1379,9 @@ static int pad_event(AInputEvent *native) {
         if (!bit && trigger < 0) return 0;
         int down = AKeyEvent_getAction(native) == AKEY_EVENT_ACTION_DOWN;
         pthread_mutex_lock(&pad_mu);
+        if (!pad_active_locked()) { pthread_mutex_unlock(&pad_mu); return 1; }
+        int restore = down && !AKeyEvent_getRepeatCount(native);
+        if (down && !AKeyEvent_getRepeatCount(native) && AInputEvent_getDeviceId(native) > 0) prey_qte_input_source(0);
         if (!pad_physical) fprintf(stderr, "PREY_GAMEPAD physical source=0x%x\n", (unsigned)source);
         pad_physical = 1;
         /* The first XInput poll establishes a baseline and can swallow a held A.
@@ -929,15 +1392,16 @@ static int pad_event(AInputEvent *native) {
             title_a_held = down;
             pthread_mutex_unlock(&pad_mu);
             if (enter) {
-                prey_android_submit_key(AKEYCODE_ENTER, 1);
-                prey_android_submit_key(AKEYCODE_ENTER, 0);
+                prey_android_key_pair(AKEYCODE_ENTER);
                 fprintf(stderr, "PREY_GAMEPAD attract_A_enter\n");
             }
+            if (restore && pad_restore_host) pad_note_restore(pad_restore_host);
             return 1;
         }
         if (bit) { if (down) pad_buttons |= bit; else pad_buttons &= (uint16_t)~bit; }
         else pad_triggers[trigger] = down ? 255 : 0;
         pthread_mutex_unlock(&pad_mu);
+        if (restore && pad_restore_host) pad_note_restore(pad_restore_host);
         return 1;
     }
     if (type == AINPUT_EVENT_TYPE_MOTION && (source & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK) {
@@ -950,6 +1414,13 @@ static int pad_event(AInputEvent *native) {
         float hx = AMotionEvent_getAxisValue(native, AMOTION_EVENT_AXIS_HAT_X, 0);
         float hy = AMotionEvent_getAxisValue(native, AMOTION_EVENT_AXIS_HAT_Y, 0);
         pthread_mutex_lock(&pad_mu);
+        if (!pad_active_locked()) { pthread_mutex_unlock(&pad_mu); return 1; }
+        int significant = pad_axis_significant(hx, hy, lt, rt,
+            AMotionEvent_getAxisValue(native, AMOTION_EVENT_AXIS_X, 0),
+            AMotionEvent_getAxisValue(native, AMOTION_EVENT_AXIS_Y, 0),
+            AMotionEvent_getAxisValue(native, AMOTION_EVENT_AXIS_Z, 0),
+            AMotionEvent_getAxisValue(native, AMOTION_EVENT_AXIS_RZ, 0));
+        input_analog_owner(AInputEvent_getDeviceId(native), significant, touch_millis());
         if (!pad_physical) fprintf(stderr, "PREY_GAMEPAD physical source=0x%x\n", (unsigned)source);
         pad_physical = 1;
         pad_axes[0] = pad_stick(AMotionEvent_getAxisValue(native, AMOTION_EVENT_AXIS_X, 0), 0);
@@ -965,6 +1436,7 @@ static int pad_event(AInputEvent *native) {
         if (hx < -.5f) pad_buttons |= 0x0004;
         if (hx > .5f) pad_buttons |= 0x0008;
         pthread_mutex_unlock(&pad_mu);
+        if (significant && pad_restore_host) pad_note_restore(pad_restore_host);
         return 1;
     }
     return 0;
@@ -980,9 +1452,7 @@ static int pad_event(AInputEvent *native) {
 static int render_scale_percent = -1, resolution_height;
 int prey_resolution_height(void) { return resolution_height; }
 static int default_render_percent(int64_t panel_pixels) {
-    (void)panel_pixels; /* Auto is 50% on every device, or 20% with potato graphics. */
-    const char *potato = getenv("PORT_OPTION_POTATO_GRAPHICS");
-    if (potato && !strcmp(potato, "1")) return 20;
+    (void)panel_pixels; /* Resolution is independent of every quality preset. */
     return PREY_DEFAULT_RENDER_SCALE;
 }
 JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeDefaultGraphicsSpec(JNIEnv *env, jclass cls) {
@@ -1078,7 +1548,14 @@ static void apply_frame_rate(ANativeWindow *window) {
     char v[PROP_VALUE_MAX] = {0};
     const char *option = getenv("PORT_OPTION_FPS_LIMIT");
     int limit = __system_property_get("debug.prey.fpslimit", v) > 0 && v[0] ? atoi(v) : option && *option ? atoi(option) : 60;
-    float rate = limit == 45 ? 90.0f : limit == 30 ? 60.0f : 120.0f;
+    extern void prey_sched_frame_target(double);
+    const char *display_hz = getenv("PREY_DISPLAY_HZ");
+    double display = display_hz ? atof(display_hz) : 60.0;
+    if (display < 1 || display > 1000) display = 60;
+    prey_sched_frame_target(limit > 0 && limit <= 240 ? limit : display);
+    const char *preferred_hz = getenv("PREY_PREFERRED_HZ");
+    float rate = preferred_hz ? (float)atof(preferred_hz) : (float)display;
+    if (!(rate >= 1 && rate <= 1000)) rate = (float)display;
     /* CHANGE_FRAME_RATE_ALWAYS (API 31): the default ONLY_IF_SEAMLESS kept this phone at 60 Hz. */
     typedef int32_t (*with_strategy_fn)(ANativeWindow *, float, int8_t, int8_t);
     static with_strategy_fn with_strategy;
@@ -1115,8 +1592,7 @@ static void *game_worker(void *opaque) {
     int rc = prey_android_main(&c->api);
     fprintf(stderr, "PREY_MAIN_RETURNED %d\n", rc);
     fflush(stderr);
-    if (!stopping(c)) frostpunk_android_exiting((uint32_t)rc);
-    return NULL;
+    prey_android_clean_exit((uint32_t)rc);
 }
 
 static void start_worker(app_context *c) {
@@ -1150,10 +1626,17 @@ static void command(struct android_app *app, int32_t value) {
     } else if (value == APP_CMD_TERM_WINDOW) {
         set_window(c, NULL);
     } else if (value == APP_CMD_GAINED_FOCUS || value == APP_CMD_LOST_FOCUS) {
+        pad_lifecycle(value == APP_CMD_GAINED_FOCUS, -1);
         fprintf(stderr, "PREY_FOCUS window=%d resumed=%d\n", value == APP_CMD_GAINED_FOCUS, c->resumed);
-        if (value == APP_CMD_LOST_FOCUS) push(c, (FrostpunkAndroidEvent){.type = FP_ANDROID_CANCEL_INPUT});
+        if (value == APP_CMD_LOST_FOCUS) {
+            prey_split_focus(0);
+            push(c, (FrostpunkAndroidEvent){.type = FP_ANDROID_CANCEL_INPUT});
+        }
     } else if (value == APP_CMD_RESUME || value == APP_CMD_PAUSE || value == APP_CMD_STOP) {
         int resumed = value == APP_CMD_RESUME;
+        pad_lifecycle(-1, resumed);
+        watchdog_lifecycle(resumed);
+        if (!resumed) prey_split_focus(0);
         if (c->resumed != resumed) {
             c->resumed = resumed;
             fprintf(stderr, "PREY_FOCUS lifecycle=%s guest=%d\n", resumed ? "resume" : "pause/stop", resumed);
@@ -1170,8 +1653,10 @@ static void command(struct android_app *app, int32_t value) {
 
 static int32_t input(struct android_app *app, AInputEvent *native) {
     app_context *c = app->userData;
+    pad_restore_host = c;
     if (pad_event(native)) return 1;
     int type = AInputEvent_getType(native);
+    int32_t source = AInputEvent_getSource(native);
     /* A captured mouse (GameActivity requests pointer capture in play when a mouse is connected):
      * relative motion turns the camera, its buttons are the game's mouse buttons, the wheel scrolls. */
     if (type == AINPUT_EVENT_TYPE_MOTION &&
@@ -1190,6 +1675,11 @@ static int32_t input(struct android_app *app, AInputEvent *native) {
         float wheel = (AMotionEvent_getAction(native) & AMOTION_EVENT_ACTION_MASK) == AMOTION_EVENT_ACTION_SCROLL ?
             AMotionEvent_getAxisValue(native, AMOTION_EVENT_AXIS_VSCROLL, 0) : 0;
         if (wheel) dx = dy = 0;
+        int kind = AMotionEvent_getAction(native) & AMOTION_EVENT_ACTION_MASK;
+        if (input_mouse_owner(AInputEvent_getDeviceId(native), 1,
+            kind == AMOTION_EVENT_ACTION_MOVE || kind == AMOTION_EVENT_ACTION_HOVER_MOVE,
+            kind == AMOTION_EVENT_ACTION_DOWN || kind == AMOTION_EVENT_ACTION_BUTTON_PRESS, wheel, dx, dy, touch_millis()))
+            prey_qte_input_source(0);
         push(c, (FrostpunkAndroidEvent){
             .type = FP_ANDROID_RELATIVE, .source = (uint32_t)AInputEvent_getSource(native),
             .x = dx, .y = dy, .buttons = (uint32_t)buttons, .scroll_y = wheel,
@@ -1200,6 +1690,14 @@ static int32_t input(struct android_app *app, AInputEvent *native) {
     if (type == AINPUT_EVENT_TYPE_MOTION) {
         int action = AMotionEvent_getAction(native);
         int kind = action & AMOTION_EVENT_ACTION_MASK;
+        if ((source & AINPUT_SOURCE_MOUSE) == AINPUT_SOURCE_MOUSE) {
+            if (input_mouse_owner(AInputEvent_getDeviceId(native), 0,
+                kind == AMOTION_EVENT_ACTION_MOVE || kind == AMOTION_EVENT_ACTION_HOVER_MOVE,
+                kind == AMOTION_EVENT_ACTION_DOWN || kind == AMOTION_EVENT_ACTION_BUTTON_PRESS,
+                kind == AMOTION_EVENT_ACTION_SCROLL ? AMotionEvent_getAxisValue(native, AMOTION_EVENT_AXIS_VSCROLL, 0) : 0,
+                AMotionEvent_getX(native, 0), AMotionEvent_getY(native, 0), touch_millis())) prey_qte_input_source(0);
+        } else if ((source & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN &&
+                   kind == AMOTION_EVENT_ACTION_DOWN) prey_qte_input_source(1);
         size_t count = (size_t)AMotionEvent_getPointerCount(native);
         size_t selected = (size_t)((action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
         for (size_t i = 0; i < count; ++i) {
@@ -1231,7 +1729,13 @@ static int32_t input(struct android_app *app, AInputEvent *native) {
     }
     if (type == AINPUT_EVENT_TYPE_KEY) {
         int keycode = AKeyEvent_getKeyCode(native);
+        if (keycode == AKEYCODE_F12 || keycode == AKEYCODE_SYSRQ) {
+            if (AKeyEvent_getAction(native) == AKEY_EVENT_ACTION_DOWN && !AKeyEvent_getRepeatCount(native)) prey_screenshot_request();
+            return 1;
+        }
         if (keycode == AKEYCODE_VOLUME_UP || keycode == AKEYCODE_VOLUME_DOWN || keycode == AKEYCODE_VOLUME_MUTE) return 0;
+        if (AInputEvent_getDeviceId(native) > 0 && AKeyEvent_getAction(native) == AKEY_EVENT_ACTION_DOWN &&
+            !AKeyEvent_getRepeatCount(native) && input_game_key(keycode)) prey_qte_input_source(0);
         push(c, (FrostpunkAndroidEvent){
             .type = FP_ANDROID_KEY,
             .action = (uint32_t)AKeyEvent_getAction(native),
@@ -1250,11 +1754,11 @@ static int32_t input(struct android_app *app, AInputEvent *native) {
 /* PORT_PHONE_VIBRATION=1 (GameActivity, port setting phoneVibration): the profile's own option
  * Option.i_forcefeedback (the game's "Vibration", greyed out in its menu without a gamepad) is
  * switched on, so the engine produces force feedback; prey_input_bridge.c plays it on the phone. */
-static void enable_force_feedback(app_context *c) {
+void prey_android_enable_force_feedback(const char *profile) {
     const char *want = getenv("PORT_PHONE_VIBRATION");
     if (!want || strcmp(want, "1")) return;
     char path[768], temp[800];
-    snprintf(path, sizeof path, "%s/Saved Games/Arkane Studios/Prey/Profiles/default/attributes.xml", c->profile);
+    snprintf(path, sizeof path, "%s/Saved Games/Arkane Studios/Prey/Profiles/default/attributes.xml", profile);
     FILE *in = fopen(path, "rb");
     if (!in) return;
     char *text = NULL;
@@ -1389,7 +1893,8 @@ void android_main(struct android_app *app) {
             else unlink(part);
         }
     }
-    int qa_profile = use_qa_profile();
+    const char *selected_qa = getenv("PREY_QA_PROFILE_SELECTED");
+    int qa_profile = selected_qa && !strcmp(selected_qa, "1");
     /* qa_saves.py compares the original English menu and tutorial screenshots. */
     if (qa_profile) {
         char language[PROP_VALUE_MAX] = {0};
@@ -1424,14 +1929,23 @@ void android_main(struct android_app *app) {
     first_frame_app = app;
     rumble_app = app;
     prepare_dirs(c);
-    enable_force_feedback(c);
+    /* Profile settings are changed only after selected DLL validation. */
     snprintf(log, sizeof log, "%s/%s", getenv("PREY_PORT_DIR"), qa_profile ? "native-qa.log" : "native.log");
     /* A relaunch after a native stop must not discard the only fault record. */
+    char previous2[sizeof log + sizeof ".previous2"];
     char previous[sizeof log + sizeof ".previous"];
     snprintf(previous, sizeof previous, "%s.previous", log);
-    if (rename(log, previous) != 0 && errno != ENOENT)
+    snprintf(previous2, sizeof previous2, "%s.previous2", log);
+    if (rename(previous, previous2) != 0 && errno != ENOENT)
+        __android_log_print(ANDROID_LOG_WARN, "PreyPort", "Could not rotate older native log: %s", strerror(errno));
+    int preserve_log = rename(log, previous) != 0 && errno != ENOENT;
+    if (preserve_log)
         __android_log_print(ANDROID_LOG_WARN, "PreyPort", "Could not rotate native log: %s", strerror(errno));
-    output = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0660);
+    if (preserve_log) {
+        char fallback[sizeof log + sizeof ".relaunch-XXXXXX"];
+        snprintf(fallback, sizeof fallback, "%s.relaunch-XXXXXX", log);
+        output = mkostemp(fallback, O_CLOEXEC);
+    } else output = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0660);
     if (output >= 0) {
         /* Android 16 external app storage keeps the mode bits: 0600 hides the log from adb's
          * ext_data_rw group (realme RMX3851, SDK 36). The app umask would drop the group bits. */
@@ -1442,6 +1956,12 @@ void android_main(struct android_app *app) {
         setvbuf(stderr, NULL, _IOLBF, 0);
         setvbuf(stdout, NULL, _IOLBF, 0);
     }
+    extern int prey_sched_policy_active(void);
+    fprintf(stderr, "PREY_PROFILE selected=%s\n", qa_profile ? "profile-qa" : "profile");
+    prey_sched_policy_active();
+    fprintf(stderr, "PREY_BUILD apk_sha256=%s edition=%s\n",
+            getenv("PREY_APK_SHA256") ? getenv("PREY_APK_SHA256") : "unknown",
+            getenv("PORT_OPTION_EDITION") ? getenv("PORT_OPTION_EDITION") : "prey");
     if (a8xx_saved_ready) {
         if (a8xx_saved_tu[0]) fprintf(stderr, "PREY_TURNIP_ENV TU_DEBUG=%s\n", a8xx_saved_tu);
         if (a8xx_saved_turnip) {

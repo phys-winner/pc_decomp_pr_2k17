@@ -11,6 +11,26 @@ import java.util.Map;
  *  (native_vulkan, dxvk, native_turnip, turnip, panvk) are aliases in port.json and stay accepted here,
  *  because the in-game panel and saved choices may still hold them. */
 public final class PreyLauncherHooks implements PortHooks {
+    @Override public String optionProblem(Context context, String key, String value) {
+        if (!"fps_limit".equals(key)) return null;
+        int fps;
+        try { fps = Integer.parseInt(value); } catch (NumberFormatException invalid) { return "Invalid frame rate"; }
+        if (fps <= 60) return null; // Existing saved values remain valid on every display.
+        android.hardware.display.DisplayManager manager = context.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display display = manager == null ? null : manager.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+        if (display != null) {
+            android.view.Display.Mode current = display.getMode();
+            for (android.view.Display.Mode mode : display.getSupportedModes())
+                if (mode.getPhysicalWidth() == current.getPhysicalWidth() && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                        && FrameRates.even(mode.getRefreshRate(), fps)) return null;
+        }
+        switch (Launch.language(context)) {
+        case "ru": return "Экран не поддерживает равномерный вывод с этой частотой.";
+        case "de": return "Das Display unterstützt keine gleichmäßige Ausgabe mit dieser Bildrate.";
+        case "pl": return "Ekran nie obsługuje równego wyświetlania przy tej liczbie klatek.";
+        default: return "The display does not support an even cadence at this frame rate.";
+        }
+    }
     @Override public void migrate(Context context) { PreyStorage.migrateWithProgress(context); }
 
     @Override public void addLauncherActions(Activity activity, LinearLayout parent) {

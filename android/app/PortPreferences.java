@@ -35,8 +35,10 @@ public final class PortPreferences {
         public Editor putFloat(String key, float value) { return putString(key, Float.toString(value)); }
         public Editor putBoolean(String key, boolean value) { return putString(key, Boolean.toString(value)); }
         public Editor remove(String key) { return putString(key, null); }
-        public void apply() {
-            if (State.update(PreyStorage.portDir, name, this::merge)) merge(values);
+        public void apply() { commit(); }
+        public boolean commit() {
+            if (!State.update(PreyStorage.portDir, name, this::merge)) return false;
+            merge(values); return true;
         }
         private void merge(Properties target) {
             changes.forEach((k,v) -> { if (v == null) target.remove(k); else target.setProperty(k, v); });

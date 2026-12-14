@@ -1,6 +1,4 @@
 /* Archive hot paths. The PE uses little-endian words and Win64 zlib uLong fields. */
-void L_000181B68450(CPU *);
-void __real_L_000180E68A40(CPU *);
 
 static uint32_t twofish_g(uint64_t key, uint32_t x) {
     return rd32(key + 4 * (x & 255)) ^ rd32(key + 0x400 + 4 * ((x >> 8) & 255)) ^
@@ -9,7 +7,7 @@ static uint32_t twofish_g(uint64_t key, uint32_t x) {
 
 static void native_181B68450(CPU *c) {
     uint64_t in = c->rcx, out = c->rdx, key = c->r8;
-    if (!in || !out || !key) { L_000181B68450(c); return; }
+    if (!in || !out || !key) { (prey_edition()->originals.twofish_block)(c); return; }
     uint64_t k = key + 0x1000;
     uint32_t a = rd32(in) ^ rd32(k), b = rd32(in + 4) ^ rd32(k + 4);
     uint32_t x = rd32(in + 8) ^ rd32(k + 8), y = rd32(in + 12) ^ rd32(k + 12);
@@ -25,7 +23,7 @@ static void native_181B68450(CPU *c) {
     c->rcx = x ^ rd32(k + 16); c->rdx = y ^ rd32(k + 20);
     c->r8 = a ^ rd32(k + 24); c->r9 = b ^ rd32(k + 28);
     wr32(out, c->rcx); wr32(out + 4, c->rdx); wr32(out + 8, c->r8); wr32(out + 12, c->r9);
-    c->rip = 0x181B68450ull;
+    c->rip = prey_edition()->addresses.native_twofish_block;
     c->rax = 0;
     c->rsp += 8;
 }
@@ -85,17 +83,17 @@ static void native_180E68A40(CPU *c) {
         }
         if (!(op & 16)) {
             if (op & 32) wr32(state, 11);
-            else error = GVA(0x181DB1440);
+            else error = GVA(prey_edition()->addresses.inflate_bad_distance);
             break;
         }
         unsigned len = (code >> 16) + pak_extra(&b, op & 15);
         code = pak_code(&b, dists, dmask);
-        if (!(code & 16)) { error = GVA(0x181DB1460); break; }
+        if (!(code & 16)) { error = GVA(prey_edition()->addresses.inflate_bad_code); break; }
         unsigned dist = (code >> 16) + pak_extra(&b, code & 15);
         unsigned produced = (uint32_t)(out - begin);
         if (dist > produced) {
             unsigned back = dist - produced, size = rd32(state + 32), write = rd32(state + 40);
-            if (back > rd32(state + 36)) { error = GVA(0x181DB1478); break; }
+            if (back > rd32(state + 36)) { error = GVA(prey_edition()->addresses.inflate_distance_too_far); break; }
             uint64_t window = rd64(state + 48);
             unsigned pos = write >= back ? write - back : size - back + write;
             unsigned n = len < back ? len : back;
@@ -115,6 +113,6 @@ static void native_180E68A40(CPU *c) {
     wr32(state + 56, b.hold & pak_mask(b.bits)); wr32(state + 60, b.bits);
     c->rax = (uint32_t)(end - out); c->rcx = b.bits; c->rdx = z;
     c->r8 = out - 1; c->r9 = state; c->r11 = b.bits;
-    c->rip = 0x180E68A40ull;
+    c->rip = prey_edition()->addresses.native_inflate_fast;
     c->rsp += 8;
 }

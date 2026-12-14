@@ -57,6 +57,7 @@ class Activity {
  protected void onPause(){}boolean isFinishing(){return finishing;}boolean isDestroyed(){return destroyed;}
 }
 public class LauncherActivity extends Activity {
+    void pauseEditionSwitch(){}
  Object ui=new Object();boolean checking,touching,finishAfterLaunch,visible=true;int touchSequence;
  final Set<Integer> refreshPending=new LinkedHashSet<>();
  Spec spec=new Spec();static final long PROBE_POLL_MS=400;

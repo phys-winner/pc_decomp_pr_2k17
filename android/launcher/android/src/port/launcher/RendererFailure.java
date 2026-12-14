@@ -158,8 +158,8 @@ final class RendererFailure {
     }
 
     static RendererFailure last(Context context, Spec spec, Spec.Distribution d) {
-        java.util.Properties launch = State.read(context, State.launch(d.id));
-        return last(State.folder(context), d.id, launch, Launch.build(context), Launch.reachedFrame(context, d, launch),
+        java.util.Properties launch = Launch.diagnosticRecord(context, d);
+        return last(State.folder(context), Launch.diagnosticId(context, d), launch, Launch.build(context), Launch.reachedFrame(context, d, launch),
             spec.rendererFailureWindowMs);
     }
 
@@ -170,7 +170,7 @@ final class RendererFailure {
     }
 
     static void answered(Context context, Spec.Distribution d) {
-        State.put(context, State.launch(d.id), ANSWERED, "1");
+        State.put(context, State.launch(Launch.diagnosticId(context, d)), ANSWERED, "1");
     }
 
     /** For the crash line and the diagnostic report: what the game said. */

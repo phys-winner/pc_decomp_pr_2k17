@@ -1,4 +1,4 @@
-"""Lift base-game PreyDll.dll (Win64) to C. Whiplash is refused by hash.
+"""Lift pinned base or Whiplash PreyDll.dll (Win64) to isolated C trees.
 
 The lifter is the unchanged pcrecomp generate64 used by the Frostpunk port,
 with Prey-local fixes for MPX branches, MSVC's stack fence, BSWAP, and
@@ -16,6 +16,7 @@ import sys
 import time
 from pathlib import Path
 from prey_resolution_patch import patch_body
+from prey_editions import edition as get_edition
 
 ROOT = Path(__file__).resolve().parents[1]
 PCRECOMP = ROOT / "third_party" / "pcrecomp" / "tools" / "lift"
@@ -99,6 +100,9 @@ class PreyLifter(Lifter):
     def translate(self, instruction, labels):
         mnemonic = instruction.mnemonic
         operands = instruction.operands
+        extra = self.instruction_repairs(instruction)
+        if extra is not None:
+            return extra
         if mnemonic.startswith("lock ") and operands and operands[0].type == X86_OP_MEM \
                 and self.seg_name(operands[0]) is None and operands[0].size in (1, 2, 4, 8):
             operation = mnemonic[5:]
@@ -130,29 +134,81 @@ class PreyLifter(Lifter):
             return [self.dst_write(instruction, operand, value)]
         return super().translate(instruction, labels)
 
+    def instruction_repairs(self, insn):
+        """Shared by base, Whiplash, Bink and dependency lifting."""
+        m, ops = insn.mnemonic, insn.operands
+        if m=='xgetbv':return ['guest_xgetbv(c, 0x%Xull);'%insn.address]
+        if m=='int' and len(ops)==1 and ops[0].imm==0x29:
+            return ['guest_int29(c, 0x%Xull);'%insn.address]
+        if m=='addsubps':
+            k=self._xi(ops[0])
+            return ['c->xmm[%d] = guest_addsubps(c, c->xmm[%d], %s, 0x%Xull);'%(k,k,self._xm(insn,ops[1]),insn.address)]
+        def ymm(op):
+            if op.type==X86_OP_MEM:return 'guest_ymm_load(%s)'%self.addr_expr(insn,op)
+            name=self.rname(op.reg)
+            if not name.startswith('ymm'):raise NotImplementedError('not YMM: '+name)
+            return 'guest_ymm_read(c, %d)'%int(name[3:])
+        if m=='vzeroupper':return ['guest_vzeroupper(c);']
+        if m=='vmovdqu' and any(op.size==32 for op in ops):
+            value=ymm(ops[1])
+            if ops[0].type==X86_OP_MEM:return ['guest_ymm_store(%s, %s);'%(self.addr_expr(insn,ops[0]),value)]
+            return ['guest_ymm_write(c, %d, %s);'%(int(self.rname(ops[0].reg)[3:]),value)]
+        if m=='vpbroadcastw' and ops[0].size==32:
+            source='c->xmm[%d].u16[0]'%self._xi(ops[1]) if ops[1].type==X86_OP_REG else 'rd16(%s)'%self.addr_expr(insn,ops[1])
+            return ['guest_ymm_write(c, %d, guest_vpbroadcastw(%s));'%(int(self.rname(ops[0].reg)[3:]),source)]
+        if m=='vpcmpeqw' and ops[0].size==32:
+            return ['guest_ymm_write(c, %d, guest_vpcmpeqw(%s, %s));'%(int(self.rname(ops[0].reg)[3:]),ymm(ops[1]),ymm(ops[2]))]
+        if m=='vpmovmskb' and ops[1].size==32:
+            return [self.dst_write(insn,ops[0],'guest_vpmovmskb(%s)'%ymm(ops[1]))]
+        if m=='popcnt':
+            source=self.src(insn,ops[1]);size=ops[0].size
+            return ['{ uint64_t _v=(uint%d_t)(%s); %s c->zf=(_v==0); c->cf=c->of=c->sf=c->af=c->pf=0; }'%
+                    (size*8,source,self.dst_write(insn,ops[0],'__builtin_popcountll(_v)'))]
+        if m in ('div', 'idiv') and len(ops) == 1:
+            return ['guest_divide(c, (uint64_t)(%s), %d, %d, 0x%Xull);' %
+                    (self.src(insn, ops[0]), ops[0].size, m == 'idiv', insn.address)]
+        if m in ('cvttpd2dq','roundpd'):
+            k=self._xi(ops[0]);extra=', %d' % ops[2].imm if m=='roundpd' else ''
+            return ['c->xmm[%d] = guest_%s(c, %s, c->xmm[%d]%s, 0x%Xull);' %
+                    (k,m,self._xm(insn,ops[1]),k,extra,insn.address)]
+        if m in ('pmuludq','pmulld','pmovzxwd','pmovsxdq','pmovzxdq') and len(ops)==2:
+            k=self._xi(ops[0])
+            # Widening memory forms read only 64 bits, never the adjacent bytes.
+            source=self._xm(insn,ops[1])
+            if m.startswith('pmov') and ops[1].type==X86_OP_MEM:
+                source='guest_xmm_low64(rd64(%s))' % self.addr_expr(insn,ops[1])
+            args=('c->xmm[%d], ' % k if m.startswith('pmul') else '')+source
+            return ['c->xmm[%d] = guest_%s(%s);' % (k,m,args)]
+        return None
+
+    def lift_function(self, *args, **kwargs):
+        body = super().lift_function(*args, **kwargs)
+        # A unit may contain many bodies. Repeated guarded includes are harmless
+        # and keep dependency tracking selective even for dependency generators.
+        if any(name in body for name in ('guest_divide(', 'guest_pmul', 'guest_pmov',
+                                         'guest_cvttpd2dq(', 'guest_roundpd(')):
+            body = '#include "instructions/cpu64_instructions.h"\n' + body
+        if any(name in body for name in ('guest_ymm_','guest_vzero','guest_vpm')):
+            body = '#include "instructions/cpu64_avx.h"\n' + body
+        if 'guest_addsubps(' in body:
+            body = '#include "instructions/cpu64_sse_arith.h"\n' + body
+        if 'guest_xgetbv(' in body or 'guest_int29(' in body:
+            body = '#include "instructions/cpu64_control.h"\n' + body
+        return body
+
     def _bink_ops(self, insn):
         """Instructions the shared lifter leaves as RECOMP_TODO, first met in bink2w64.dll (Bink 2):
-        movnti, div with a 128-bit numerator, pmaddubsw, addsubps, movsldup/movshdup, psllw by a
+        movnti, pmaddubsw, movsldup/movshdup, psllw by a
         memory count. None when the instruction is not one of them."""
         m, ops = insn.mnemonic, insn.operands
         if m == "movnti" and len(ops) == 2:
             return [self.dst_write(insn, ops[0], self.src(insn, ops[1]))]
-        if m == "div" and len(ops) == 1 and ops[0].size == 8:
-            divisor = self.src(insn, ops[0])
-            return ["{ uint64_t _d = %s; unsigned __int128 _n = ((unsigned __int128)c->rdx << 64) | c->rax;"
-                    " if (!_d || (c->rdx >= _d)) RECOMP_TODO(%#x, \"div: #DE\");"
-                    " c->rax = (uint64_t)(_n / _d); c->rdx = (uint64_t)(_n %% _d); }" % (divisor, insn.address)]
         if m == "pmaddubsw" and len(ops) == 2:
             k = self._xi(ops[0])
             body = " ".join("{ int32_t _v = (int32_t)_d.u8[%d] * _s.i8[%d] + (int32_t)_d.u8[%d] * _s.i8[%d];"
                             " c->xmm[%d].i16[%d] = (int16_t)(_v < -32768 ? -32768 : _v > 32767 ? 32767 : _v); }"
                             % (2 * i, 2 * i, 2 * i + 1, 2 * i + 1, k, i) for i in range(8))
             return ["{ XMM _d = c->xmm[%d], _s = %s; %s }" % (k, self._xm(insn, ops[1]), body)]
-        if m == "addsubps" and len(ops) == 2:
-            k = self._xi(ops[0])
-            return ["{ XMM _s = %s; c->xmm[%d].f32[0] -= _s.f32[0]; c->xmm[%d].f32[1] += _s.f32[1];"
-                    " c->xmm[%d].f32[2] -= _s.f32[2]; c->xmm[%d].f32[3] += _s.f32[3]; }"
-                    % (self._xm(insn, ops[1]), k, k, k, k)]
         if m in ("movsldup", "movshdup") and len(ops) == 2:
             k, o = self._xi(ops[0]), 0 if m == "movsldup" else 1
             return ["{ XMM _s = %s; c->xmm[%d].u32[0] = _s.u32[%d]; c->xmm[%d].u32[1] = _s.u32[%d];"
@@ -173,6 +229,18 @@ class PreyLifter(Lifter):
     def sse(self, instruction):
         if PACKED_CMP_RE.match(instruction.mnemonic):
             return self._packed_cmp(instruction)
+        if instruction.mnemonic == "pmaddwd":
+            # Two int16 products fit in int32; their sum can be 2^31. Signed addition
+            # of that sum is UB. Unsigned addition wraps to the x86 dword (80000000).
+            destination, source = instruction.operands
+            k = self._xi(destination)
+            out = ["{ XMM _d = c->xmm[%d], _s = %s;" % (k, self._xm(instruction, source))]
+            for i in range(4):
+                out.append(" c->xmm[%d].u32[%d] = (uint32_t)((int32_t)_d.i16[%d] * _s.i16[%d])"
+                           " + (uint32_t)((int32_t)_d.i16[%d] * _s.i16[%d]);"
+                           % (k, i, 2 * i, 2 * i, 2 * i + 1, 2 * i + 1))
+            out.append(" }")
+            return ["".join(out)]
         if instruction.mnemonic in ("addss", "mulss"):
             destination, source = instruction.operands
             target = self._ss(instruction, destination)
@@ -221,6 +289,9 @@ def self_test() -> None:
     added = lifter.lift_function(bytes.fromhex("f30f58c0c3"), 0x180001000)
     if "guest_addss" not in added:
         raise AssertionError(added)
+    pmadd = lifter.lift_function(bytes.fromhex("660ff5c1c3"), 0x180001000)
+    if "c->xmm[0].u32[0] = (uint32_t)((int32_t)_d.i16[0] * _s.i16[0])" not in pmadd or ".i32[" in pmadd:
+        raise AssertionError(pmadd)
     multiplied = lifter.lift_function(bytes.fromhex("f30f59c0c3"), 0x180001000)
     if "guest_mulss" not in multiplied:
         raise AssertionError(multiplied)
@@ -372,6 +443,18 @@ def register_jump_tables(read_va, base: int, bounds, text_lo: int, text_hi: int)
                         and w.address + w.size + w.operands[1].mem.disp == base
                         for w in insns[max(0, k - 24):k])
             if not image:
+                # Outlined thunk: the image base is already in base_reg and the displacement
+                # is the table RVA (Whiplash jmp 0x18196E7D7, table 0x18196E904). Accept it
+                # only when the first slot lands in .text near the jmp.
+                disp = load.operands[1].mem.disp
+                if 0 < disp < (text_hi - base):
+                    try:
+                        off0 = int.from_bytes(read_va(base + disp, 4), "little", signed=True)
+                    except Exception:
+                        off0 = None
+                    target0 = (base + off0) & 0xFFFFFFFFFFFFFFFF if off0 is not None else 0
+                    image = text_lo <= target0 < text_hi and abs(target0 - ins.address) < 0x10000
+            if not image:
                 continue
             index_reg = reg64(load.reg_name(load.operands[1].mem.index))
             table = base + load.operands[1].mem.disp
@@ -390,10 +473,18 @@ def register_jump_tables(read_va, base: int, bounds, text_lo: int, text_hi: int)
                 # Two-level switch: the bound covers the byte table that selects the arm.
                 for w in before[bound_at:]:
                     ops = w.operands
+                    mem = ops[1].mem if len(ops) == 2 and ops[1].type == X86_OP_MEM else None
+                    # MSVC addresses the byte map as [index + image_base + disp]. Capstone
+                    # may put the image base in either mem.base or mem.index.
+                    mem_regs = set()
+                    if mem is not None:
+                        if mem.base:
+                            mem_regs.add(reg64(w.reg_name(mem.base)))
+                        if mem.index:
+                            mem_regs.add(reg64(w.reg_name(mem.index)))
                     if w.mnemonic == "movzx" and len(ops) == 2 and ops[0].type == X86_OP_REG \
-                            and reg64(w.reg_name(ops[0].reg)) == index_reg and ops[1].type == X86_OP_MEM \
-                            and ops[1].size == 1 and ops[1].mem.base \
-                            and reg64(w.reg_name(ops[1].mem.base)) == base_reg and ops[1].mem.scale == 1:
+                            and reg64(w.reg_name(ops[0].reg)) == index_reg and mem is not None \
+                            and ops[1].size == 1 and base_reg in mem_regs and mem.scale in (0, 1):
                         try:
                             selectors = read_va(base + ops[1].mem.disp, bound)
                         except Exception:
@@ -418,17 +509,18 @@ def register_jump_tables(read_va, base: int, bounds, text_lo: int, text_hi: int)
     return tables
 
 
-def lift(dll: Path, outdir: Path, split: int) -> None:
+def lift(dll: Path, outdir: Path, split: int, edition="base", jobs=None) -> None:
     import re
     sha = digest(dll)
-    if sha == WHIPLASH_PREYDLL_SHA256:
-        raise SystemExit("refusing Whiplash PreyDll.dll")
-    if sha != PREYDLL_SHA256:
-        raise SystemExit(f"PreyDll.dll hash is {sha}, expected the pinned base game")
+    selected = get_edition(edition)
+    if sha != selected["sha256"]:
+        raise SystemExit(f"PreyDll.dll hash is {sha}, expected pinned {edition}")
+    if edition == "whiplash" and outdir.resolve() != selected["generated"].resolve():
+        raise SystemExit("Whiplash output must be generated/whiplash")
     self_test()
     print("[*] lifter self-test passed", flush=True)
     data, base, image_size, entry, sections, import_rva, reloc_rva, reloc_size = generate64.read_pe(dll)
-    catalog = ROOT / "config" / "PreyDll.pdata.functions.txt"
+    catalog = selected["catalog"]
     pdata_count = write_catalog(data, base, image_size, sections, catalog)
     print(f"[*] pdata catalog {pdata_count} ranges", flush=True)
     entry_main = export_rva(data, sections, "EntryMain")
@@ -457,6 +549,17 @@ def lift(dll: Path, outdir: Path, split: int) -> None:
             return ('/* ERROR %s at %#x: %s */\n'
                     'void %s(CPU *c) { (void)c; RECOMP_TODO(%#x, "lift error"); }'
                     % (name, va, error, fname, va))
+
+    if edition == "whiplash":
+        # Integrate orphan callbacks into the canonical table and normal closure.
+        orphans = {int(line.split()[0], 16) for line in selected["orphans"].read_text().splitlines()
+                   if line and not line.startswith("#")}
+        starts = sorted(bounds)
+        for target in sorted(orphans - set(bounds)):
+            index = bisect.bisect_right(starts, target)
+            end = starts[index] if index < len(starts) else text_hi
+            bounds[target] = (min(end - target, 0x10000), "sub_%X_orphan" % target)
+            bisect.insort(starts, target)
 
     print("[*] scanning relocations", flush=True)
     pointers = generate64.reloc_code_pointers(data, base, sections, reloc_rva, reloc_size, text_lo, text_hi)
@@ -525,7 +628,7 @@ def lift(dll: Path, outdir: Path, split: int) -> None:
             added_arms += 1
     print(f"[*] register jump tables {len(reg_tables)} leaving their range {outside_tables} "
           f"arms {len(arms)} new {added_arms}", flush=True)
-    if 0x181261AE9 not in reg_tables or 0x181261B81 not in bounds:
+    if edition == "base" and (0x181261AE9 not in reg_tables or 0x181261B81 not in bounds):
         raise SystemExit("register jump table scan missed the c1-131 switch at 0x181261AE9")
 
     bodies = {}
@@ -596,8 +699,9 @@ def lift(dll: Path, outdir: Path, split: int) -> None:
             continue
         body = bodies.get(va) or lift_one(va)
         # W124: reproduce the canonical resolution hand patch before localflags.
-        body = patch_body(body)
-        if va == 0x1814C7480:
+        if edition == "base":
+            body = patch_body(body)
+        if edition == "base" and va == 0x1814C7480:
             # Port compatibility: this audio lookup can return NULL on save restore.
             # Keep the original epilogue (including the saved nonvolatile rdi).
             call = r'(^[^\n]*0001814C748C: call 0x1814bfeb0[^\n]*\n)'
@@ -663,7 +767,7 @@ def lift(dll: Path, outdir: Path, split: int) -> None:
         "imports": len(iat),
         "pdata_ranges": pdata_count,
         "closure_added": added_total,
-        "whiplash_sha256_refused": WHIPLASH_PREYDLL_SHA256,
+        **({"whiplash_sha256_refused": WHIPLASH_PREYDLL_SHA256} if edition == "base" else {"edition": edition}),
         "catalog_complete": False,
         "game_boot_proven": False,
     }
@@ -672,11 +776,23 @@ def lift(dll: Path, outdir: Path, split: int) -> None:
           f"seconds={time.time() - started:.0f}", flush=True)
     # Direct guest calls as direct C calls, except where the host handles the address (tools/direct_calls.py).
     import direct_calls
+    direct_calls.configure(edition)
     direct_calls.transform()
+    if edition == "whiplash":
+        from whiplash_patches import apply
+        apply(outdir)
+    # Audited polling loads/unlocks: preserve guest CFG and PGO function hashes.
+    import fix_spin_acquire
+    fix_spin_acquire.repair_tree(outdir, edition)
+    import fix_zero_stride_guard
+    fix_zero_stride_guard.repair_tree(outdir, edition)
+    import fix_pmaddwd
+    fix_pmaddwd.repair_tree(outdir)
     # The shape that is compiled: flags in locals, `CPU *restrict c` (tools/localflags.py).
     import localflags
+    localflags.configure(edition)
     localflags.make_header()
-    localflags.units(max(1, (os.cpu_count() or 4) - 2), restrict=True)
+    localflags.units(jobs or max(1, (os.cpu_count() or 4) - 2), restrict=True, edition=edition)
 
 
 def main() -> None:
@@ -685,9 +801,16 @@ def main() -> None:
         self_test()
         print("self-test passed")
         return
-    dll = Path(argv[0]) if argv else DEFAULT_DLL
-    outdir = ROOT / "generated" / "preydll"
-    lift(dll, outdir, split=300)
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dll", nargs="?", type=Path)
+    parser.add_argument("--edition", choices=("base", "whiplash"), default="base")
+    parser.add_argument("--jobs", type=int)
+    parser.add_argument("--split", type=int, default=300)
+    args = parser.parse_args(argv)
+    selected = get_edition(args.edition)
+    lift(args.dll or selected["dll"], selected["generated"], split=args.split,
+         edition=args.edition, jobs=args.jobs)
 
 
 if __name__ == "__main__":
