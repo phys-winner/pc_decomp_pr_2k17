@@ -23,6 +23,8 @@ LOCAL = Path(os.environ["LOCALAPPDATA"])
 SDK = Path(os.environ.get("ANDROID_SDK", LOCAL / "Android" / "Sdk"))
 PINNED_NDK = SDK / "ndk" / "27.2.12479018"
 LLVM_BIN = Path("toolchains/llvm/prebuilt/windows-x86_64/bin")
+# Shipped as xz in assets/native unless PREY_GAME_XZ=0 (tools/native_xz.py, GameLibrary.java).
+GAME_LIBRARIES = ("libprey_game_base.so", "libprey_game_whiplash.so")
 
 
 def newest(directory: Path) -> Path:
@@ -469,6 +471,8 @@ def main():
         "Turnip-LICENSE-NOTE.txt": turnip_licenses / "Turnip-LICENSE-NOTE.txt",
         "adrenotools.BSD-2-Clause.txt": turnip_licenses / "adrenotools.BSD-2-Clause.txt",
         "linkernsbypass.BSD-2-Clause.txt": turnip_licenses / "linkernsbypass.BSD-2-Clause.txt",
+        # XZ Embedded (0BSD): libpreyxz.so, the unpacker of the xz edition libraries.
+        "xz-embedded.0BSD.txt": ROOT / "third_party" / "xz-embedded" / "COPYING",
     }
     # Mesa PanVK for Mali (mode vulkan-panvk): the one shared reference build of the launcher base,
     # pinned by its MANIFEST.json (owner's decision of 24 Nov 2026).
@@ -551,6 +555,22 @@ def main():
     strip = os.environ.get("PREY_STRIP", "1") != "0"
     for name, path in prey_libs.items():
         libs[name] = prepare_apk_library(path, stage, strip)
+    # The edition libraries travel as chunked xz in assets/native (tools/native_xz.py), unpacked by
+    # lib/libpreyxz.so on the first start of an edition (GameLibrary.java). PREY_GAME_XZ=0 keeps
+    # them in lib/ (prey_edition.c then dlopens the bare names).
+    packed_games = {}
+    if os.environ.get("PREY_GAME_XZ", "1") != "0":
+        import native_xz
+        for name in GAME_LIBRARIES:
+            library = libs.pop(name)
+            xz, digest, sizes = native_xz.compress_library(library, ROOT / "build" / "native-xz")
+            packed_games[name] = (xz, native_xz.index_line(name, library.stat().st_size, digest,
+                                                           native_xz.CHUNK, sizes))
+            print(f"APK_XZ {name} bytes={library.stat().st_size} xz_bytes={xz.stat().st_size} "
+                  f"chunks={len(sizes)} sha256={digest}", flush=True)
+        libs["libpreyxz.so"] = native_xz.build_unpacker(clang, OUT / "unpack" / "libpreyxz.so")
+        # The same unpacker as an adb-shell command (xzunpack IN.xz OUT TOTAL CHUNK SIZES) for on-device checks.
+        native_xz.build_unpacker(clang, OUT / "unpack" / "xzunpack", main=True)
     print(f"TURNIP_LIBS driver_sha256={purple_sha}", flush=True)
     print(f"PANVK_LIB driver_sha256={panvk_sha}", flush=True)
     with zipfile.ZipFile(unsigned, "a", compression=zipfile.ZIP_DEFLATED) as package:
@@ -558,6 +578,10 @@ def main():
             package.write(path, f"lib/arm64-v8a/{name}")
         package.write(dex, "classes.dex")
         package.write(shaderlib, "assets/rdvk-shaderlib.bin", compress_type=zipfile.ZIP_STORED)
+        for name, (xz, _line) in packed_games.items():
+            package.write(xz, f"assets/native/{name}.xz", compress_type=zipfile.ZIP_STORED)
+        if packed_games:
+            package.writestr("assets/native/index.txt", "".join(line for _xz, line in packed_games.values()))
     keystore = OUT / "debug.keystore"
     if not keystore.exists():
         run([str(keytool), "-genkeypair", "-keystore", str(keystore), "-storepass", "android",
@@ -576,6 +600,14 @@ def main():
     with zipfile.ZipFile(apk) as package:
         if package.getinfo("assets/rdvk-shaderlib.bin").compress_type != zipfile.ZIP_STORED:
             raise SystemExit("Shader library must be stored for mmap")
+        names = set(package.namelist())
+        for name in packed_games:
+            if f"lib/arm64-v8a/{name}" in names:
+                raise SystemExit(f"{name} is both in lib/ and assets/native")
+            if package.getinfo(f"assets/native/{name}.xz").compress_type != zipfile.ZIP_STORED:
+                raise SystemExit(f"assets/native/{name}.xz must be stored for mmap")
+        if packed_games and "lib/arm64-v8a/libpreyxz.so" not in names:
+            raise SystemExit("libpreyxz.so missing")
         if os.environ.get("PREY_SHADER_PROFILE", "normal") == "normal":
             renderer = package.read("lib/arm64-v8a/libprey_rdvk.so")
             if any(name in renderer for name in (b"DxbcModule", b"DxbcCompiler")):

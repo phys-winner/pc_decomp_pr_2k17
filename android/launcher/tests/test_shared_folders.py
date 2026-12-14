@@ -27,7 +27,8 @@ def check(root, folder):
             "static String resolutionKey(", "static Resolution resolve(", "static void rememberResolution(", "private static Resolution resolveUncached(",
             "static String rawMount(", "static String editionSubfolder(", "static boolean editionAvailable(", "static File archiveIndex(",
             "static boolean mountedPresent(", "static File existingChild(", "static File standaloneTarget(",
-            "static File standaloneParent(", "static File defaultImportTarget(", "static java.util.Set<String> editionSubfolders(", "private static boolean managedUserdata(", "static File target(", "static File editionRoot(", "static File textureCacheRoot(", "static File legacyArchiveIndex(", "static File registrationIndex(", "static void freezeLegacyMount(", "static void registerMount("))
+            "static File standaloneParent(", "static File defaultImportTarget(", "static java.util.Set<String> editionSubfolders(", "private static boolean managedUserdata(", "static File target(", "static File editionRoot(", "static File textureCacheRoot(", "static File legacyArchiveIndex(", "static File registrationIndex(", "static void freezeLegacyMount(", "static void registerMount(",
+            "static String mountPrefix(", "static boolean ready(", "static Resolution snapshotResolution("))
         activity = (root / "android/src/port/launcher/LauncherActivity.java").read_text(encoding="utf-8")
         initialize = method(activity, "private void initialize(")
         worker = initialize[initialize.index("background(() -> {"):initialize.index("}, interrupted -> {")]
@@ -55,7 +56,8 @@ class StoredArchive {static final int SIDECAR=1;}
 class GameAccess {static String boundRoot(Context c,String p){return null;}static String boundEdition(Context c){return null;}static Properties snapshot(Context c){return new Properties();}}
 class Install {
     private static final java.util.Map<String, Resolution> resolutions = new java.util.concurrent.ConcurrentHashMap<>();
-    static boolean archiveAvailable(Context c,String source,File index){return archiveOk;}
+    static Set<String> gone=new HashSet<>();
+    static boolean archiveAvailable(Context c,String source,File index){return archiveOk&&!gone.contains(source);}
     static boolean archiveOk;static boolean archiveAvailable(Context c,Spec.Distribution d,Spec.Part p,String source){return archiveOk;}
     static List<File> downloadArchives(File folder,String prefix){return Collections.emptyList();}
     private static final String NO_MEDIA=".nomedia";
@@ -208,6 +210,69 @@ public class SharedFoldersCheck {
         assert Install.mount(c,d,p).equals("base.zip");Install.archiveOk=true;
         System.out.println("PASS legacy single-index migration, independent per-edition source/sidecar/index, selected folder override replaced, stale archive rejected without registration change");
     }
+    /** A stored Mooncrash-only archive (indexed below Whiplash/) is registered for its edition only:
+     *  a stale base mount stays the base's, and a later base archive does not take Mooncrash over. */
+    static void standaloneMount(Context c,File work)throws Exception {
+        Spec spec=new Spec();File storage=new File(work,"Prey_2017");
+        Spec.Distribution d=add(spec,"prey","",storage.getAbsolutePath());Spec.Part p=d.parts.get(0);p.mount=true;
+        p.fallbackFolder=new File(work,"private-game").getAbsolutePath();
+        p.required.add("base.dat");p.requiredByEdition.put("base",Arrays.asList("base.dat"));
+        p.requiredByEdition.put("whiplash",Arrays.asList("Whiplash/game.dll","Whiplash/level.pak"));
+        // The 12-14 state: a stale base "play from the archive" whose sidecar is gone.
+        File staleSidecar=new File(work,"mount-prey-game");
+        index(Install.legacyArchiveIndex(c,d,p),"base.dat");
+        State.put(c,State.CHOICES,Install.key(d,p),staleSidecar.getAbsolutePath());
+        State.put(c,State.CHOICES,Install.key(d,p)+".mount","content://stale-base.zip");
+        Install.gone.add("content://stale-base.zip");Install.archiveOk=true;
+        State.put(c,State.CHOICES,"option.edition","base");
+        Spec.Part standalone=Install.editionPart(p,"whiplash",true);
+        assert standalone.mount&&Install.mountPrefix(standalone).equals("Whiplash/")&&Install.mountPrefix(p).isEmpty():"MC-only archive is mountable below Whiplash/";
+        File broken=new File(work,"mc-broken"),bi=new File(work,"mc-broken.zmi");broken.mkdirs();index(bi,"Whiplash/game.dll");
+        try{Install.registerMount(c,d,standalone,broken,bi,"content://mc-broken.zip");throw new AssertionError("incomplete MC archive registered");}
+        catch(IOException expected){}
+        assert State.get(c,State.CHOICES,Install.editionKey(d,p,"whiplash")+".mount","").isEmpty();
+        File mc=new File(work,"mount-prey-game-mc"),mi=new File(work,"mount-mc.zmi");mc.mkdirs();index(mi,"Whiplash/game.dll","Whiplash/level.pak");
+        Install.registerMount(c,d,standalone,mc,mi,"content://mc.zip");   // while base is selected
+        assert State.get(c,State.CHOICES,Install.key(d,p),"").equals(staleSidecar.getAbsolutePath())
+            &&State.get(c,State.CHOICES,Install.key(d,p)+".mount","").equals("content://stale-base.zip"):"MC mount never touches the base keys";
+        assert !State.get(c,State.CHOICES,Install.editionKey(d,p,"base")+".mount","").equals("content://mc.zip")
+            &&!State.get(c,State.CHOICES,Install.editionKey(d,p,"base"),"").equals(mc.getAbsolutePath()):"MC mount is not recorded for base";
+        assert State.get(c,State.CHOICES,Install.editionKey(d,p,"whiplash"),"").equals(mc.getAbsolutePath())
+            &&State.get(c,State.CHOICES,Install.editionKey(d,p,"whiplash")+".mount","").equals("content://mc.zip")
+            &&State.get(c,State.CHOICES,Install.editionKey(d,p,"whiplash")+".index","").equals(mi.getAbsolutePath()):"MC mount recorded per edition";
+        assert !Install.editionAvailable(c,spec,d,p,"base")&&Install.editionAvailable(c,spec,d,p,"whiplash"):"stale base degrades only base";
+        assert !Install.ready(c,spec,d):"base selected: not ready";
+        State.put(c,State.CHOICES,"option.edition","whiplash");
+        assert Install.ready(c,spec,d):"Mooncrash from the archive is ready";
+        assert Install.folder(c,spec,d,p).equals(mc)&&Install.mount(c,d,p).equals("content://mc.zip")&&Install.archiveIndex(c,d,p).equals(mi);
+        // What Launch.start snapshots and Launch.environment exports: PORT_PART_GAME, PORT_MOUNT_GAME (+ FD).
+        Install.Resolution launch=Install.snapshotResolution(c,spec,d,p,"whiplash");
+        assert launch.root.equals(mc)&&launch.source.equals("content://mc.zip")&&launch.index.equals(mi):"launch snapshot of the MC mount";
+        File game=Install.editionRoot(c,p,Install.folder(c,spec,d,p));
+        assert game.equals(new File(mc,"Whiplash")):"texture root is the edition folder in the sidecar: "+game;
+        File cache=Install.textureCacheRoot(c,spec,d,game);
+        assert !cache.toPath().startsWith(mc.toPath()):"texture cache of a mount lives outside the disposable sidecar";
+        // A combined base + Mooncrash archive mounted later with base selected keeps the MC-only mount.
+        State.put(c,State.CHOICES,"option.edition","base");
+        File base=new File(work,"mount-prey-game-base"),ci=new File(work,"mount-base.zmi");base.mkdirs();index(ci,"base.dat","Whiplash/game.dll","Whiplash/level.pak");
+        Install.registerMount(c,d,p,base,ci,"content://base.zip");
+        assert Install.editionAvailable(c,spec,d,p,"base")&&Install.folder(c,spec,d,p).equals(base)&&Install.mount(c,d,p).equals("content://base.zip");
+        assert State.get(c,State.CHOICES,Install.editionKey(d,p,"whiplash")+".mount","").equals("content://mc.zip"):"base mount coexists with MC mount";
+        State.put(c,State.CHOICES,"option.edition","whiplash");
+        assert Install.folder(c,spec,d,p).equals(mc)&&Install.mount(c,d,p).equals("content://mc.zip");
+        // The MC archive goes away: only Mooncrash says so, base still plays from its archive.
+        Install.gone.add("content://mc.zip");
+        assert !Install.editionAvailable(c,spec,d,p,"whiplash")&&!Install.ready(c,spec,d)&&Install.mount(c,d,p).equals("content://mc.zip");
+        State.put(c,State.CHOICES,"option.edition","base");
+        assert Install.editionAvailable(c,spec,d,p,"base")&&Install.ready(c,spec,d);
+        // An MC unpack later replaces only the MC mount.
+        Install.gone.remove("content://mc.zip");
+        File unpacked=new File(storage,"Whiplash");put(unpacked,"game.dll");put(unpacked,"level.pak");Install.choose(c,d,standalone,unpacked);
+        assert State.get(c,State.CHOICES,Install.editionKey(d,p,"whiplash")+".mount","").isEmpty()&&Install.editionAvailable(c,spec,d,p,"whiplash");
+        assert Install.mount(c,d,p).equals("content://base.zip");
+        Install.gone.clear();
+        System.out.println("PASS MC-only stored archive: per-edition mount, stale base isolated, ready, launch snapshot, coexists with base mount");
+    }
     public static void main(String[] args)throws Exception{
         Context c=new Context(new File(args[0]));Spec spec=new Spec();
         Spec.Distribution vanilla=add(spec,"vanilla","gold","/default/gold"),hof=add(spec,"hof","gold","/default/gold"),toe=add(spec,"toe","","/default/toe");
@@ -284,6 +349,7 @@ public class SharedFoldersCheck {
         importTarget(new Context(new File(args[0],"import-state")),new File(args[0],"import"));
         mounts(new Context(new File(args[0],"mount-state")),new File(args[0],"mounts"));
         editionFlows(new Context(new File(args[0],"editions-state")),new File(args[0],"editions"));
+        standaloneMount(new Context(new File(args[0],"standalone-mount-state")),new File(args[0],"standalone-mount"));
         System.out.println("PASS shared folders: two logical roots, legacy ambiguity, same-path migration, choice from either edition, real persisted reload, no file moves or old setting loss");
         System.out.println("PASS user folders: both roots, case preservation, idempotence, access/mount/ambiguity guards, missing game, occupied file and real link containment");
     }

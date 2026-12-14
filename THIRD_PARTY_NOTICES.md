@@ -8,6 +8,7 @@ Original port code is GPL-3.0-or-later; see LICENSE and NOTICE. Existing depende
 | Frostpunk port code | Shared host and renderer foundations | GPL-3.0-or-later; original port copyright 2026 Eugene (phys-winner) |
 | bcdec | BC texture decoding | MIT; `third_party/bcdec/LICENSE` |
 | meshoptimizer | Mesh processing | MIT; `third_party/meshoptimizer/LICENSE.md` |
+| XZ Embedded | Unpacking the xz edition libraries on first start (`libpreyxz.so`); vendored decoder files, upstream tukaani-project/xz-embedded 52f2742f | 0BSD; `third_party/xz-embedded/COPYING` (APK: `assets/licenses/xz-embedded.0BSD.txt`) |
 | Arm astcenc | ASTC texture encoding | Apache-2.0; `licenses/astcenc.Apache-2.0.txt` |
 | Mesa / Turnip | Bundled Adreno Vulkan driver | `licenses/Mesa-MIT.txt` and `licenses/Turnip-LICENSE-NOTE.txt` |
 | Mesa / PanVK | Bundled Mali Vulkan driver | `licenses/Mesa-PanVK-NOTICE.txt` |

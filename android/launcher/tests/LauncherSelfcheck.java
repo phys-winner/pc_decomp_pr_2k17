@@ -133,6 +133,45 @@ public final class LauncherSelfcheck {
                     "standalone import preserves base and level pak "+prefix);
             }
         }
+        // Play from the archive: a stored Mooncrash-only ZIP (either root level) is offered, and its index
+        // lists the files below Whiplash/, the layout the game and the texture converter read.
+        boolean wasMount = p.mount; p.mount = true;
+        String[] mcFiles = {"Binaries/Danielle/x64/Release/PreyDll.dll", "Engine/Engine.pak", "GameSDK/GameData.pak",
+            "GameSDK/Precache/Campaign.pak", "GameSDK/Levels/Campaign/Whiplash/Crater/levelData_textures.pak"};
+        for (String prefix : new String[]{"", "Whiplash/", "Prey/Whiplash/"}) {
+            File archive=new File(folder,"mc-stored-"+prefix.length()+".zip");
+            try (java.util.zip.ZipOutputStream out=new java.util.zip.ZipOutputStream(new FileOutputStream(archive))) {
+                for (String path : mcFiles) {
+                    java.util.zip.ZipEntry e=new java.util.zip.ZipEntry(prefix+path);
+                    if (!path.equals("Engine/Engine.pak")) {
+                        CRC32 crc=new CRC32();crc.update(1);
+                        e.setMethod(java.util.zip.ZipEntry.STORED);e.setSize(1);e.setCompressedSize(1);e.setCrc(crc.getValue());
+                    }
+                    out.putNextEntry(e);out.write(1);out.closeEntry();
+                }
+            }
+            try (Zip zip=new Zip(new FileInputStream(archive).getChannel())) {
+                List<Install.ArchivePart> plans=Install.plan(zip,Collections.singletonList(d));
+                Install.ArchivePart part=plans.get(0);
+                check(plans.size()==1 && part.part.mount && part.also.isEmpty() && part.compressed==1
+                    && part.part.importEdition.equals("whiplash"), "stored MC-only archive offers Play from the archive "+prefix);
+                check(Install.mountPrefix(part.part).equals("Whiplash/") && Install.mountPrefix(p).isEmpty(), "MC mount prefix "+prefix);
+                StoredArchive.Plan mount=StoredArchive.plan(zip,part.root,part.part.needed,Install.mountPrefix(part.part));
+                check(mount.items.size()==5 && mount.sidecarFiles==1, "MC mount plan "+mount.items.size()+"/"+mount.sidecarFiles+" "+prefix);
+                File sidecar=new File(folder,"mc-sidecar-"+prefix.length()), index=new File(folder,"mc-"+prefix.length()+".zmi");
+                for (StoredArchive.Item item : mount.items) {
+                    check(item.path.startsWith("Whiplash/") && !item.path.startsWith("Whiplash/Whiplash/"), "MC index path "+item.path);
+                    if (!item.stored()) write(new File(sidecar,item.path),1);   // where MountJob unpacks it
+                }
+                StoredArchive.writeIndex(mount,zip.length(),StoredArchive.fingerprint(zip),index);
+                check(StoredArchive.matches(zip,index) && Install.mountedPresent(Install.editionPart(p,"whiplash",false),sidecar,index),
+                    "MC-only index makes Mooncrash ready "+prefix);
+                check(!Install.mountedPresent(Install.editionPart(p,"base",false),sidecar,index), "MC-only index never makes base ready "+prefix);
+                new File(sidecar,"Whiplash/Engine/Engine.pak").delete();
+                check(!Install.mountedPresent(Install.editionPart(p,"whiplash",false),sidecar,index), "missing MC sidecar file disables readiness "+prefix);
+            }
+        }
+        p.mount = wasMount;
         File fullArchive = new File(folder,"full.zip");
         try (java.util.zip.ZipOutputStream out=new java.util.zip.ZipOutputStream(new FileOutputStream(fullArchive))) {
             for (String path : new String[]{"Prey/GameSDK/Textures.pak", "Prey/Whiplash/GameSDK/Precache/Campaign_textures-part0.pak"}) {

@@ -88,7 +88,9 @@ final class Install {
         if (standalone) {
             part.importSubfolder = subfolder;
             part.importEdition = edition;
-            part.mount = false;
+            /* Played from a stored archive too: its index lists the files under the edition's subfolder
+               (mountPrefix), the layout of a combined base + edition archive, so readiness, Play and the
+               texture converter treat both the same. */
             part.needed = new ArrayList<>();
             for (String path : new String[]{"Binaries/", "Engine/", "GameSDK/", "Localization/", "system.cfg"}) part.needed.add(new Glob(path));
         }
@@ -340,10 +342,25 @@ final class Install {
             }
         });
     }
-    static void registerMount(Context c, Spec.Distribution d, Spec.Part p, File sidecar, File index, String source) throws IOException {
+    /** Where a part's files go in its archive index: "" for a whole game root, the edition subfolder
+     *  ("Whiplash/") for a standalone edition archive, so the game finds them where it expects them. */
+    static String mountPrefix(Spec.Part part) {
+        return part.importSubfolder.isEmpty() ? "" : part.importSubfolder + "/";
+    }
+
+    static void registerMount(Context c, Spec.Distribution d, Spec.Part mounted, File sidecar, File index, String source) throws IOException {
         if(!archiveAvailable(c,source,index))throw new IOException("Archive changed before registration");
+        // A standalone edition archive registers only its edition, on the manifest's part: never the
+        // base or the legacy per-part keys, whatever edition is selected.
+        final String selected=mounted.importEdition.isEmpty()?selectedEdition(c):mounted.importEdition;
+        Spec.Part original=mounted;
+        if(!mounted.importEdition.isEmpty()){
+            original=null;for(Spec.Part o:d.parts)if(o.id.equals(mounted.id))original=o;
+            if(original==null||!original.requiredByEdition.containsKey(selected))throw new IOException("Unknown edition part "+mounted.id);
+        }
+        final Spec.Part p=original;
         freezeLegacyMount(c,d,p);
-        String selected=selectedEdition(c); java.util.Set<String> accepted=new java.util.HashSet<>();
+        java.util.Set<String> accepted=new java.util.HashSet<>();
         for(String edition:p.requiredByEdition.keySet())
             if(mountedPresent(editionPart(p,edition,false),sidecar,index) &&
                (edition.equals(selected)||!editionAvailable(c,Spec.get(c),d,p,edition)))accepted.add(edition);

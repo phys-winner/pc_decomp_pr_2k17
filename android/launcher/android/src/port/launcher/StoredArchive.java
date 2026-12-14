@@ -64,7 +64,11 @@ final class StoredArchive {
     private StoredArchive() { }
 
     /** The files under root ("" or "folder/") that the game would read from the archive. */
-    static Plan plan(Zip zip, String root, List<Glob> needed) throws IOException {
+    static Plan plan(Zip zip, String root, List<Glob> needed) throws IOException { return plan(zip, root, needed, ""); }
+
+    /** prefix ("" or "Folder/") goes before every indexed path: a standalone edition archive is
+     *  indexed as the edition's subfolder of the game root (needed still applies below root). */
+    static Plan plan(Zip zip, String root, List<Glob> needed, String prefix) throws IOException {
         List<Item> items = new ArrayList<>();
         for (Zip.Entry e : zip.entries) {
             if (e.directory() || !e.name.regionMatches(true, 0, root, 0, root.length())) continue;
@@ -74,7 +78,7 @@ final class StoredArchive {
             if (e.encrypted()) throw new Failure(Failure.ENCRYPTED, e.name);
             if (!Zip.supported(e.method)) throw new Failure(Failure.METHOD, Zip.methodName(e.method));
             boolean stored = e.method == Zip.STORED && e.packedSize == e.size;
-            items.add(new Item(path, e, stored ? zip.dataOffset(e) : -1));
+            items.add(new Item(prefix + path, e, stored ? zip.dataOffset(e) : -1));
         }
         if (items.isEmpty()) throw new Failure(Failure.NOT_FOUND, root);
         Collections.sort(items, (a, b) -> key(a.path).compareTo(key(b.path)));

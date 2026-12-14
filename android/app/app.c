@@ -228,6 +228,50 @@ void prey_android_first_frame(void) {
     notify_activity("onFirstFrame");
 }
 
+/* prey_edition.c, on the game thread before the edition library is opened: GameActivity.gameLibrary
+ * waits for (or does) the unpack of a release APK's xz library and returns its absolute path, "" for
+ * a development APK with the library in lib/. A failed unpack is a STOP: never the bare name. */
+const char *prey_android_game_library(const char *id) {
+    static char path[4096];
+    struct android_app *app = first_frame_app;
+    JNIEnv *env = NULL;
+    int attached = 0;
+    if (!app || !app->activity || !app->activity->vm || !app->activity->clazz) return NULL;
+    JavaVM *vm = app->activity->vm;
+    jint state = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
+    if (state == JNI_EDETACHED) {
+        if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return NULL;
+        attached = 1;
+    } else if (state != JNI_OK || !env) {
+        return NULL;
+    }
+    const char *result = NULL;
+    jclass cls = (*env)->GetObjectClass(env, app->activity->clazz);
+    jmethodID method = cls ? (*env)->GetMethodID(env, cls, "gameLibrary", "(Ljava/lang/String;)Ljava/lang/String;") : NULL;
+    jstring edition = method ? (*env)->NewStringUTF(env, id) : NULL;
+    jstring answer = edition ? (jstring)(*env)->CallObjectMethod(env, app->activity->clazz, method, edition) : NULL;
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "STOP unpacking the Prey edition library failed (%s)\n", id);
+        fflush(stderr);
+        abort();
+    }
+    if (answer) {
+        const char *text = (*env)->GetStringUTFChars(env, answer, NULL);
+        if (text) {
+            if (snprintf(path, sizeof path, "%s", text) < (int)sizeof path) result = path;
+            (*env)->ReleaseStringUTFChars(env, answer, text);
+        }
+        (*env)->DeleteLocalRef(env, answer);
+    }
+    if (edition) (*env)->DeleteLocalRef(env, edition);
+    if (cls) (*env)->DeleteLocalRef(env, cls);
+    fprintf(stderr, "PREY_GAME_LIBRARY method=%d path=%s\n", method ? 1 : 0, result ? result : "(lib)");
+    if (attached) (*vm)->DetachCurrentThread(vm);
+    return result;
+}
+
 void prey_android_edition_unavailable(void) {
     notify_activity(prey_edition()->relaunch_dialog);
 }

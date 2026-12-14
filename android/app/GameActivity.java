@@ -333,6 +333,8 @@ public final class GameActivity extends NativeActivity {
             launch = null;
         }
         activeEdition = Launch.option(this, "edition");
+        // A release APK unpacks this edition's library (assets/native xz) while the activity starts.
+        GameLibrary.prefetch(this, activeEdition);
         russian = "ru".equals(Launch.language(this));
         launchRenderScale = launch != null ? launch.option("render_scale") : Os.getenv("PORT_OPTION_RENDER_SCALE");
         launchUiResolution = launch != null ? launch.option("ui_resolution") : Os.getenv("PORT_OPTION_UI_RESOLUTION");
@@ -354,6 +356,7 @@ public final class GameActivity extends NativeActivity {
         getWindow().getDecorView().post(() -> {
             if (!isFinishing() && !isDestroyed() && touch == null) addTouchControls();
         });
+        uiHandler.post(unpackPoll);
         audioRoutes = new AudioRoutes(this);
         nativeVirtualGamepad(portPrefs().getBoolean("phoneVibration", true));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -378,6 +381,74 @@ public final class GameActivity extends NativeActivity {
         Log.i("PreyPort", "PREY_BACK " + (play ? "pause" : "menu"));
         press(play ? KeyEvent.KEYCODE_ESCAPE : KeyEvent.KEYCODE_DEL);
     }
+
+    /** Native code (app.c, prey_edition.c) on the game thread, before it opens the edition library:
+     *  waits for this edition's unpack (GameLibrary) and returns the library's absolute path, "" when it
+     *  is in lib/. Throws when the unpack failed (native STOP: a partial library is never opened). */
+    public String gameLibrary(String edition) throws java.io.IOException {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+            throw new IllegalStateException("gameLibrary on the UI thread");
+        try {
+            return GameLibrary.await(this, edition);
+        } catch (java.io.IOException | RuntimeException error) {
+            Log.e("PreyPort", "PREY_UNPACK failed " + edition, error);
+            showUnpackFailure(error);
+            throw error;
+        }
+    }
+
+    /** Tells the player why the game closes (e.g. not enough storage) and waits until the dialog is
+     *  dismissed; the caller then stops the native side. Runs on the game thread. */
+    private void showUnpackFailure(Throwable error) {
+        final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
+        final String detail = error.getMessage() != null ? error.getMessage() : error.toString();
+        runOnUiThread(() -> {
+            try {
+                new AlertDialog.Builder(this)
+                    .setTitle(tr("The game could not be prepared", "Не удалось подготовить игру"))
+                    .setMessage(tr("Unpacking the game library failed:", "Ошибка распаковки библиотеки игры:") + "\n" + detail)
+                    .setCancelable(false)
+                    .setPositiveButton(android.R.string.ok, (d, w) -> closed.countDown())
+                    .setOnDismissListener(d -> closed.countDown())
+                    .show();
+            } catch (RuntimeException shown) {
+                closed.countDown();
+            }
+        });
+        /* Bounded: a dialog lost with a destroyed activity must not hold the game thread forever. */
+        try { closed.await(5, java.util.concurrent.TimeUnit.MINUTES); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+    }
+
+    private TextView unpackText;
+    /** A simple progress line while the edition library is unpacked (first start of a build). */
+    private final Runnable unpackPoll = new Runnable() {
+        @Override public void run() {
+            if (isFinishing() || isDestroyed()) return;
+            long[] progress = GameLibrary.progress();
+            if (progress != null && unpackText == null && fpsPanel != null) {
+                unpackText = new TextView(GameActivity.this);
+                unpackText.setTextSize(16);
+                unpackText.setTextColor(0xffffffff);
+                unpackText.setBackgroundColor(0xd0121619);
+                unpackText.setPadding(dp(12), dp(8), dp(12), dp(8));
+                fpsPanel.addView(unpackText, new android.widget.FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+            }
+            if (unpackText != null) {
+                if (progress != null) {
+                    int percent = (int)(progress[0] * 100 / Math.max(1, progress[1]));
+                    unpackText.setText(tr("Unpacking the game library", "Распаковка библиотеки игры") + " " + percent + "%");
+                    unpackText.setVisibility(View.VISIBLE);
+                } else {
+                    unpackText.setVisibility(View.GONE);
+                }
+            }
+            if (!GameLibrary.settled() || progress != null) uiHandler.postDelayed(this, 200);
+            else if (unpackText != null) {
+                fpsPanel.removeView(unpackText);
+                unpackText = null;
+            }
+        }
+    };
 
     /** Native code (app.c) calls this once, after the first presented frame. Any thread. */
     public void onFirstFrame() {

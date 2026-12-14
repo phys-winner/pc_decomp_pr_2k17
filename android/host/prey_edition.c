@@ -12,6 +12,9 @@
 
 const PreyEditionDesc *prey_active_edition;
 int prey_is_whiplash;
+/* app.c: asks GameActivity for the unpacked edition library (blocks until it is ready); weak so
+ * host tests without the activity glue link. Returns NULL for the bare name in lib/. */
+const char *prey_android_game_library(const char *id) __attribute__((weak));
 static const char *detected_edition = "base";
 static char edition_root[PATH_MAX];
 static int dll_present(const char *root, const char *prefix) {
@@ -105,7 +108,24 @@ void prey_edition_load(void) {
     }
     id = !strcmp(id,"whiplash") ? "whiplash" : "base";
     setenv("PORT_OPTION_EDITION",id,1);
-    void *handle = dlopen(!strcmp(id,"whiplash") ? "libprey_game_whiplash.so" : "libprey_game_base.so", RTLD_NOW | RTLD_LOCAL);
+    const char *name = !strcmp(id,"whiplash") ? "libprey_game_whiplash.so" : "libprey_game_base.so";
+    /* A release APK carries the library as xz in assets/native: GameActivity unpacks it into
+     * the app's private files (temp name, checked, renamed) and returns that absolute path.
+     * NULL (no activity, or a development APK with the library in lib/): the bare name. */
+    const char *unpacked = prey_android_game_library ? prey_android_game_library(id) : NULL;
+    char path[PATH_MAX];
+    if (unpacked && *unpacked) {
+        size_t length = strlen(unpacked), base = strlen(name);
+        /* Only the activity's own answer for this edition, never an arbitrary library. */
+        if (unpacked[0] != '/' || length <= base || unpacked[length - base - 1] != '/' ||
+            strcmp(unpacked + length - base, name) || snprintf(path, sizeof path, "%s", unpacked) >= (int)sizeof path) {
+            fprintf(stderr, "STOP unexpected Prey library path: %s\n", unpacked);
+            abort();
+        }
+        name = path;
+    }
+    fprintf(stderr, "PREY_EDITION_LIBRARY %s\n", name);
+    void *handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         fprintf(stderr, "STOP loading Prey edition: %s\n", dlerror());
         abort();

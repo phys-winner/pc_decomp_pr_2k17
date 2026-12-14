@@ -1057,11 +1057,8 @@ public class LauncherActivity extends Activity {
             Spec.Part gamePart = selected.parts.get(0);
             LinearLayout editionCard = ui.card(distributions);
             editionCard.addView(ui.label(Texts.t(this, Texts.EDITION), 16, ui.text));
-            List<Integer> editionOrder = new ArrayList<>();
-            for (int i = 0; i < editionOption.choices.size(); ++i) editionOrder.add(i);
-            String lastEdition = State.get(this, State.CHOICES, "last.edition", Install.selectedEdition(this));
-            editionOrder.sort((a, b) -> Boolean.compare(!editionOption.choices.get(a).equals(lastEdition), !editionOption.choices.get(b).equals(lastEdition)));
-            for (int i : editionOrder) {
+            /* The editions keep port.json's order: selecting one never moves the rows. */
+            for (int i = 0; i < editionOption.choices.size(); ++i) {
                 String edition = editionOption.choices.get(i);
                 boolean available = installed.editions.getOrDefault(gamePart, java.util.Collections.emptySet()).contains(edition);
                 String title = Texts.of(this, editionOption.choiceTitles.get(i));
@@ -2120,7 +2117,7 @@ public class LauncherActivity extends Activity {
 
         @Override void work() throws IOException {
             try {
-                StoredArchive.Plan plan = StoredArchive.plan(zip, part.root, part.part.needed);
+                StoredArchive.Plan plan = StoredArchive.plan(zip, part.root, part.part.needed, Install.mountPrefix(part.part));
                 if (sidecar.exists()) throw new IOException("Mount destination already exists: " + sidecar);
                 if (!sidecar.mkdirs()) throw new IOException("Cannot create " + sidecar);
                 byte[] buffer = new byte[1 << 20];
