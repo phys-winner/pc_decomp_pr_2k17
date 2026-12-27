@@ -73,6 +73,9 @@ public class LauncherActivity extends Activity {
         final java.util.Set<Spec.Distribution> ready = new java.util.HashSet<>();
         final java.util.Map<Spec.Part, List<String>> missing = new java.util.HashMap<>();
         final Set<Spec.Part> unavailableArchives = new java.util.HashSet<>();
+        /** The selected edition's file that is another version of the game (Pinned). */
+        final java.util.Map<Spec.Part, String> wrongVersion = new java.util.HashMap<>();
+        final java.util.Map<Spec.Part, String> archiveErrors = new java.util.HashMap<>();
         List<File> downloads = java.util.Collections.emptyList();
         String conflict;
     }
@@ -495,6 +498,15 @@ public class LauncherActivity extends Activity {
                 if (archive.isEmpty() && directory && absent.isEmpty()) result.unpacked.add(folder);
                 result.missing.put(p, absent);
                 complete &= absent.isEmpty() && (mounted || directory);
+                if (absent.isEmpty() && !result.unavailableArchives.contains(p) && (mounted || directory)) {
+                    try {
+                        String wrong = Install.wrongVersion(this, spec, d, p, Install.selectedEdition(this));
+                        if (wrong != null) { result.wrongVersion.put(p, wrong); complete = false; }
+                    } catch (java.io.UncheckedIOException corrupt) {
+                        result.archiveErrors.put(p, corrupt.getMessage());
+                        complete = false;
+                    }
+                }
                 if (result.conflict == null && directory)
                     result.conflict = hooks.installationProblem(this, d.id, p.id, folder);
             }
@@ -515,6 +527,8 @@ public class LauncherActivity extends Activity {
             if (scanAgain) { scanAgain = false; rescanFiles(); return; }
             boolean unchanged = result.ready.equals(installed.ready) && result.editions.equals(installed.editions) && result.missing.equals(installed.missing)
                 && result.unavailableArchives.equals(installed.unavailableArchives) && result.downloads.equals(installed.downloads)
+                && result.wrongVersion.equals(installed.wrongVersion)
+                && result.archiveErrors.equals(installed.archiveErrors)
                 && java.util.Objects.equals(result.conflict, installed.conflict);
             boolean found = !ready(selected) && result.ready.contains(selected);
             installed = result;
@@ -1051,6 +1065,8 @@ public class LauncherActivity extends Activity {
 
     private void refreshDistributions(boolean idle) {
         updateFrontendShortcuts();
+        if (!scanningFiles && Texts.t(this, Texts.EDITION_FILES_MISSING).equals(message(Texts.PLAY).getText()))
+            note(Texts.PLAY, null, false);
         distributions.removeAllViews();
         Spec.Option editionOption = spec.option("edition");
         if (editionOption != null && !selected.parts.isEmpty()) {
@@ -1089,6 +1105,9 @@ public class LauncherActivity extends Activity {
             boolean running = Launch.running(this, d);
             boolean chooseFiles = d == selected && present && !ready(d) && !running && !initializing && !scanningFiles
                 && !spec.downloadArchivePrefix.isEmpty();
+            String wrong = running ? null : d.parts.stream().map(installed.wrongVersion::get).filter(java.util.Objects::nonNull).findFirst().orElse(null);
+            String damaged = running ? null : d.parts.stream().map(installed.archiveErrors::get).filter(java.util.Objects::nonNull).findFirst().orElse(null);
+            boolean named = false;
             String status;
             if (Launch.switchWaiting(this)) status = Texts.t(this, Texts.SWITCH_WAIT);
             else if (!present) status = Texts.t(this, Texts.NOT_IN_BUILD);
@@ -1096,10 +1115,12 @@ public class LauncherActivity extends Activity {
             else if (ready) status = Texts.t(this, Texts.READY);
             else if (d.parts.stream().anyMatch(p -> installed.unavailableArchives.contains(p) && editionInstalled(p)))
                 status = Texts.t(this, Texts.ARCHIVE_UNAVAILABLE);
+            else if (named = access && damaged != null) status = damaged;
+            else if (named = access && wrong != null) status = Texts.fmt(this, Texts.WRONG_VERSION, wrong);
             else if (chooseFiles) status = Texts.t(this, Texts.CHOOSE_GAME_FILES);
             else if (!access) status = Texts.t(this, Texts.NEEDS_FILES_ACCESS);
             else status = Texts.fmt(this, Texts.MISSING, missingSummary(d)) + "\n" + Texts.t(this, Texts.CHOOSE_GAME_FILES);
-            card.addView(ui.label(status, 13, ready ? ui.good : ui.muted));
+            card.addView(ui.label(status, 13, ready ? ui.good : named ? ui.error : ui.muted));
             if (Launch.switchWaiting(this)) card.addView(ui.buttons(ui.button(Texts.t(this, Texts.RETURN), Ui.SECONDARY,
                 () -> { Launch.cancelEditionSwitch(this); Launch.resume(this, d); })));
             if (pendingEditionSwitch() && !Launch.switchWaiting(this)) card.addView(ui.buttons(ui.button(Texts.t(this, Texts.CANCEL), Ui.SECONDARY,
@@ -1110,7 +1131,9 @@ public class LauncherActivity extends Activity {
             /* The game said its renderer failed: within the rules the offer (rendererFailureOffer) replaces the
                crash report; outside them (a device loss after the window) lastExit names it as a crash. */
             RendererFailure rendererFailure = running ? null : RendererFailure.last(this, spec, d);
-            if (refused != null) {
+            if (named) {
+                /* The status names the cause: an earlier start that ended because of it says nothing more. */
+            } else if (refused != null) {
                 card.addView(ui.label(Texts.fmt(this, Texts.REFUSED, refused), 13, ui.error));
                 if ("1".equals(State.get(this, State.launch(d.id), "storageFailure", "")))
                     card.addView(ui.buttons(recoveryButton(Texts.STORAGE_SETTINGS, () -> {
@@ -1332,6 +1355,10 @@ public class LauncherActivity extends Activity {
             return true;
         } catch (ActivityNotFoundException e) {
             note(Texts.PLAY, Texts.t(this, Texts.NOT_IN_BUILD), true);
+            return false;
+        } catch (java.util.ConcurrentModificationException changed) {
+            note(Texts.PLAY, changed.getLocalizedMessage(), true);
+            refresh();
             return false;
         } catch (IllegalStateException e) {
             note(Texts.PLAY, Texts.t(this, Texts.SWITCH_SLOW), true);
@@ -1777,7 +1804,16 @@ public class LauncherActivity extends Activity {
                     }
                 }
             }
-            for (Install.Found f : found) hooks.verifyInstallation(this, f.distribution.id, f.part.id, f.folder);
+            for (Install.Found f : found) {
+                hooks.verifyInstallation(this, f.distribution.id, f.part.id, f.folder);
+                String wrong;
+                if (f.part.requiredByEdition.isEmpty()) wrong = Pinned.pick(State.privateFolder(this), f.part, f.folder);
+                else {
+                    f.selection = Pinned.folder(State.privateFolder(this), f.part, f.folder);
+                    wrong = f.selection.accepted.isEmpty() ? f.selection.rejected : null;
+                }
+                if (wrong != null) throw new Failure(Failure.WRONG_VERSION, wrong);
+            }
             List<List<Install.Found>> result = new ArrayList<>();
             result.add(found);
             result.add(alsoFound(choosing, dir, found));
@@ -1809,7 +1845,11 @@ public class LauncherActivity extends Activity {
             for (Install.Found f : found) {
                 String problem = hooks.installationProblem(this, f.distribution.id, f.part.id, f.folder);
                 if (problem != null) { refresh(); error(problem); return; }
-                if (!f.part.fixed && f.part.importSubfolder.isEmpty()) { Install.choose(this, f.distribution, f.part, f.folder); continue; }
+                if (!f.part.fixed && f.part.importSubfolder.isEmpty()) {
+                    for (Spec.Part registration : f.selection.registrations(f.part))
+                        Install.choose(this, f.distribution, registration, f.folder);
+                    continue;
+                }
                 File target = f.part.importSubfolder.isEmpty() ? Install.folder(this, spec, f.distribution, f.part)
                     : Install.standaloneTarget(Install.standaloneParent(this, spec, f.distribution, f.distribution.parts.get(0), f.part), f.part);
                 if (sameFile(f.folder, target)) continue;
@@ -1827,6 +1867,10 @@ public class LauncherActivity extends Activity {
             }
             refresh();
             if (sources.isEmpty()) {
+                for (Install.Found f : found) if (f.selection.rejected != null) {
+                    error(Texts.fmt(this, Texts.WRONG_VERSION, f.selection.rejected));
+                    return;
+                }
                 java.util.Set<String> detected = new java.util.LinkedHashSet<>();
                 for (Install.Found f : found) for (String edition : f.part.requiredByEdition.keySet())
                     if (Install.editionPresent(f.part, f.folder, edition)) detected.add("whiplash".equals(edition) ? "Mooncrash" : "Prey");
@@ -1859,7 +1903,8 @@ public class LauncherActivity extends Activity {
             if (installed || hooks.installationProblem(this, f.distribution.id, f.part.id, f.folder) != null) continue;
             try {
                 hooks.verifyInstallation(this, f.distribution.id, f.part.id, f.folder);
-                result.add(f);
+                f.selection = Pinned.folder(State.privateFolder(this), f.part, f.folder);
+                if (f.selection.rejected == null) result.add(f);
             } catch (IOException | RuntimeException e) {
                 Work.warn("folder for " + f.distribution.id + " left out: " + f.folder + ": " + e, e);
             }
@@ -1935,6 +1980,8 @@ public class LauncherActivity extends Activity {
                 Zip zip = new Zip(channel);
                 List<Install.ArchivePart> plan = Install.plan(zip, spec);
                 if (plan.isEmpty()) throw new Failure(Failure.NOT_FOUND, null);
+                String wrong = Pinned.pick(zip, plan, Install.selectedEdition(this));
+                if (wrong != null) throw new Failure(Failure.WRONG_VERSION, wrong);
                 return new Object[] {zip, plan, path};
             } catch (IOException | RuntimeException | Error e) {
                 try { channel.close(); } catch (IOException close) { e.addSuppressed(close); }
@@ -1985,6 +2032,10 @@ public class LauncherActivity extends Activity {
         for (int i = 0; i < pendingPlan.size(); ++i) {
             Install.ArchivePart part = pendingPlan.get(i);
             File target = targets.get(i);
+            if (part.selection.corrupt != null)
+                body.append(Texts.failure(this, part.selection.corrupt)).append('\n');
+            if (part.selection.rejected != null)
+                body.append(Texts.fmt(this, Texts.WRONG_VERSION, part.selection.rejected)).append('\n');
             size += part.size;
             replace |= target.exists() && target.list() != null && target.list().length > 0;
             body.append(importTitle(part)).append(": ").append(Texts.size(this, part.size))
@@ -1998,7 +2049,8 @@ public class LauncherActivity extends Activity {
         android.app.AlertDialog.Builder b = ui.dialog().setTitle(Texts.t(this, Texts.IMPORT_TITLE)).setMessage(withNotificationNote(body.toString()))
             .setNegativeButton(Texts.t(this, Texts.CANCEL), (dlg, w) -> dropPending())
             .setOnCancelListener(dlg -> dropPending());
-        b.setPositiveButton(Texts.t(this, Texts.UNPACK), (dlg, w) -> unpackDefault());
+        if (pendingPlan.get(0).selection.corrupt == null)
+            b.setPositiveButton(Texts.t(this, Texts.UNPACK), (dlg, w) -> unpackDefault());
         if (mountable) b.setNeutralButton(Texts.t(this, Texts.PLAY_FROM_ARCHIVE), (dlg, w) -> mount());
         else if (!allFixed()) b.setNeutralButton(Texts.t(this, Texts.CHOOSE_PART), (dlg, w) -> pick(Pickers.FOLDER, ASK_TARGET, spec.storageRoot()));
         ui.show(b);
@@ -2093,7 +2145,10 @@ public class LauncherActivity extends Activity {
         File index = new File(State.privateFolder(this), "mount-"+part.distribution.id+"-"+part.part.id+"-"+java.util.UUID.randomUUID()+".zmi");
         File sidecar = new File(State.privateFolder(this), "mount-" + part.distribution.id + "-" + part.part.id + "-" + java.util.UUID.randomUUID());
         startJob(new MountJob(zip, part, index, sidecar, () -> {
-            try { Install.registerMount(this,part.distribution,part.part,sidecar,index,mountedSource); }
+            try {
+                for (Spec.Part registration : part.selection.registrations(part.part))
+                    Install.registerMount(this, part.distribution, registration, sidecar, index, mountedSource);
+            }
             catch(IOException error){throw new IllegalStateException(error);}
         }));
     }
@@ -2117,7 +2172,7 @@ public class LauncherActivity extends Activity {
 
         @Override void work() throws IOException {
             try {
-                StoredArchive.Plan plan = StoredArchive.plan(zip, part.root, part.part.needed, Install.mountPrefix(part.part));
+                StoredArchive.Plan plan = StoredArchive.plan(zip, part.root, part.part.needed, Install.mountPrefix(part.part), part.part);
                 if (sidecar.exists()) throw new IOException("Mount destination already exists: " + sidecar);
                 if (!sidecar.mkdirs()) throw new IOException("Cannot create " + sidecar);
                 byte[] buffer = new byte[1 << 20];
@@ -2353,6 +2408,12 @@ public class LauncherActivity extends Activity {
     private List<Renderers.Status> rendererStatuses(Spec.Distribution d) {
         boolean converted = selected == d && convertedTextures();
         return Renderers.evaluate(this, spec, d, gpu, converted, converted && textureScan.originalsRemoved);
+    }
+
+    boolean canRecommendDefault(Spec.Distribution d) {
+        if (gpu == null) return false;
+        Renderers.Status fallback = Renderers.status(rendererStatuses(d), spec.defaultMode);
+        return fallback != null && fallback.available && fallback.verified;
     }
 
     private void refreshRenderer() {

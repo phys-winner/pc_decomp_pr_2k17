@@ -25,9 +25,10 @@ final class TouchLayout {
     static final float[] DX = {140, 48, 140, 48, 230, 230, 226, 58, 134, 30, 82, 46, 48, 150, 132, 220, 360, 300, 294, 80};
     static final float[] DY = {142, 156, 50, 80, 218, 128, 42, 196, 30, 30, 30, 290, 246, 200, 112, 30, 88, 88, 270, 30};
     static final float[] SIZE = {92, 68, 70, 62, 62, 68, 56, 54, 44, 44, 44, 50, 50, 64, 120, 48, 48, 48, 60, 48};
-    /** Lean is held with the movement thumb busy: optional, shown from the layout editor. */
+    /** Lean is held with the movement thumb busy: optional, shown from the layout editor.
+     *  The camera is optional too: its action is in the More pie. */
     static final boolean[] HIDDEN = {false, false, false, false, false, false, false, false,
-        false, false, false, true, true, false, false, false, false, false, false, false};
+        false, false, false, true, true, false, false, false, false, false, false, true};
     /** Smallest finger target, whatever the player's control size. */
     static final float MIN_DP = 44;
     /** The smallest designed combat control; below its scale the floor keeps the arc. */

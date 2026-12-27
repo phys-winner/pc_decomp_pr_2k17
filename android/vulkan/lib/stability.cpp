@@ -31,6 +31,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 #include "device.h"
+#include "prebuild_guard.h"
 #include "rdvk.h"
 
 namespace rdvk {
@@ -73,10 +74,23 @@ void write_crash_marker() {
     write_guard(crash_text[slot], crash_len[slot]);
 }
 
+std::atomic<bool> marked{false};
+}  // namespace
+
+/* What the next start must know about a crash; async-signal-safe.  drain_then_report (prey_log_exit.cpp) calls it before
+ * it waits for the log, on_fatal for a build without that wrapper.  The first thread that crashed counts. */
+void crash_mark() {
+    if (marked.exchange(true)) return;
+    write_crash_marker();
+    prebuild_guard::crashed(int(syscall(SYS_gettid)));
+}
+
+namespace {
 /* Fixed little-endian uint64_t record (88 bytes): RDVKFLT1, signal,
  * si_code, address, native PC/LR/SP, library base, Linux TID, guard level,
  * reserved. A single write bypasses stderr even if another thread owns it. */
 void on_fatal(int sig, siginfo_t* info, void* context) {
+    crash_mark();
     if (!handling.exchange(true)) {
         uint64_t record[11] = {UINT64_C(0x31544c464b564452), uint64_t(sig)};
         record[2] = info ? uint64_t(int64_t(info->si_code)) : 0;
@@ -92,7 +106,6 @@ void on_fatal(int sig, siginfo_t* info, void* context) {
         record[8] = uint64_t(syscall(SYS_gettid));
         record[9] = uint64_t(level);
         if (fault_fd >= 0) (void)write(fault_fd, record, sizeof record);
-        write_crash_marker();
     }
     /* Preserve the original siginfo/ucontext for the guest raw record. Re-raising
      * first would replace the fault PC/address with the chaining machinery. */
@@ -193,7 +206,10 @@ void guard_present(uint64_t frames) {
     log("RDVK_GUARD stable: five minutes of native frames, crash counter reset");
 }
 
+static std::atomic<bool> serialized{false};
+bool driver_serialized() { return serialized; }
 void serialize_driver(const char* reason) {
+    serialized = true;
 #define RDVK_SERIAL_WRAP(name) \
     if (vk.name && !real_##name) { real_##name = vk.name; vk.name = &Serial<PFN_##name>::template call<&real_##name>; }
     RDVK_SERIAL_LIST(RDVK_SERIAL_WRAP)

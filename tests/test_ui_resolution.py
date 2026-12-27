@@ -604,7 +604,8 @@ int main(){
 ''')
 
 
-def test_sparse_deferred_scopes_cached_nested_and_disabled(tmp_path):
+@pytest.mark.parametrize('direct', ['true', 'false'])   # execute_list: the frequent methods without a COM frame, or all with one
+def test_sparse_deferred_scopes_cached_nested_and_disabled(tmp_path, direct):
     source = (ROOT / 'android/vulkan/lib/deferred.cpp').read_text()
     scope = (ROOT / 'android/vulkan/lib/ui_scope.h').read_text()
     run_cpp(tmp_path, r'''
@@ -631,7 +632,7 @@ struct CommandStream {
 };
 struct CommandListObject {CommandStream*stream;};
 struct SavedState{};
-struct {void save_state(SavedState&){}void clear_state(){}void restore_state(SavedState&){};}g_ctx;
+struct {void save_state(SavedState&){}void clear_state(){}void restore_state(SavedState&){};bool direct_lists(){return ''' + direct + r''';}}g_ctx;
 struct CPU{uint64_t rcx,rdx,r8,r9,rsp;char xmm[16][16];};
 static void* g_context=nullptr;
 static uint64_t guest_of(void*){return 0;}
@@ -639,6 +640,7 @@ static CommandListObject*object_of(uint64_t p){return (CommandListObject*)p;}
 static std::vector<unsigned> seen;
 static bool immediate_call(CPU*,unsigned){seen.push_back(tls.flags);return true;}
 static void replay_upload(const Command&){seen.push_back(tls.flags);}
+static bool replay_direct(const Command&){seen.push_back(tls.flags);return true;}
 static void stop(const char*,...){abort();}
 constexpr uint16_t UPLOAD=0xffff;
 ''' + function(source,'void execute_list(') + r'''
@@ -855,7 +857,7 @@ struct SwapChainObject{unsigned width=2780,height=1264;bool resized=false;d3d::S
 static Texture replacement;
 static unsigned create_texture(int,const d3d::TEXTURE2D_DESC*,void*,Texture**out){*out=&replacement;return 0;}
 static void release(Texture*){}static void ui_release(SwapChainObject*){}
-static void log(const char*,...){}static void stop(const char*,...){assert(false);}
+static void log(const char*,...){}static void back_buffer_failed(SwapChainObject*){assert(false);}
 static struct{void ui_drain_depth(SwapChainObject*){}void flush(){}}g_ctx;
 static struct{unsigned device=0;void wait_idle(){}}gpu;
 static struct{void vkDestroyImageView(unsigned,void*,void*){}}vk;

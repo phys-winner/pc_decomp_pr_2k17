@@ -37,8 +37,8 @@ const char* vk_result(VkResult r) {
 }
 void (*device_lost_hook)() = nullptr;
 static void note_device_lost(VkResult r) {
-    static bool once = false;
-    if (r == VK_ERROR_DEVICE_LOST && device_lost_hook && !once) { once = true; device_lost_hook(); }
+    static std::atomic<bool> once{false};   /* workers that build pipelines report it too */
+    if (r == VK_ERROR_DEVICE_LOST && device_lost_hook && !once.exchange(true)) device_lost_hook();
 }
 void vk_check(VkResult r, const char* what) {
     if (r == VK_SUCCESS) return;
@@ -109,7 +109,10 @@ int Allocator::choose(uint32_t bits, VkMemoryPropertyFlags required, VkMemoryPro
 }
 Allocation Allocator::allocate(const VkMemoryRequirements& req, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred, bool dedicated) {
     int type = choose(req.memoryTypeBits, required, preferred | required);
-    if (type < 0) stop("no memory type for bits=0x%x required=0x%x", req.memoryTypeBits, required);
+    if (type < 0) {
+        if (!any_present()) renderer_failure(false, "no memory type for bits=0x%x required=0x%x", req.memoryTypeBits, required);
+        stop("no memory type for bits=0x%x required=0x%x", req.memoryTypeBits, required);
+    }
     bool host = properties_.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
     constexpr VkDeviceSize BLOCK = 64ull << 20;
     Allocation out;
@@ -158,6 +161,7 @@ Allocation Allocator::allocate(const VkMemoryRequirements& req, VkMemoryProperty
         auto empty = std::find_if(blocks_.begin(), blocks_.end(), [](const Block& b) { return !b.memory; });
         if (empty != blocks_.end()) *empty = std::move(block); else blocks_.push_back(std::move(block));
     }
+    if (!any_present()) renderer_failure(false, "allocator: no space for %llu bytes", (unsigned long long)req.size);
     stop("allocator: no space for %llu bytes", (unsigned long long)req.size);
 }
 Allocation Allocator::try_allocate(const VkMemoryRequirements& req) {
@@ -369,7 +373,6 @@ void Ring::frame_done(uint64_t completed) {
         if (c.size > chunk_ || (idle_.size() > keep && completed > c.idle_since + 600)) {
             vk.vkDestroyBuffer(gpu.device, c.buffer, nullptr);
             gpu.memory.release(c.memory);
-            cb_forget(c.buffer);
             bytes_ -= c.size;
             c.buffer = VK_NULL_HANDLE; c.memory = Allocation{}; c.size = 0; c.used = 0;
             empty_.push_back(idle_[i]);
@@ -518,7 +521,6 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     // Adreno timestamps tick at 19.2 MHz; some Turnip builds advertise 33.1 ns (W125: GPU ms read 1.57x low).
     if (driver.driverID == VK_DRIVER_ID_MESA_TURNIP) caps.timestamp_period = float(1e9 / 19.2e6);
     caps.max_anisotropy = limits.maxSamplerAnisotropy;
-    caps.max_dynamic_ubo = limits.maxDescriptorSetUniformBuffersDynamic;
     snprintf(caps.name, sizeof(caps.name), "%s", props.properties.deviceName);
     adreno8xx.store(rdvk_match_adreno8xx(caps.vendor, caps.device_id, caps.name), std::memory_order_release);
     if (props.properties.apiVersion < VK_API_VERSION_1_3) { log("RDVK_GPU needs Vulkan 1.3 (%s)", caps.name); return false; }
@@ -529,6 +531,8 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     vk.vkEnumerateDeviceExtensionProperties(physical, nullptr, &count, extensions.data());
 
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDeviceShaderTileImageFeaturesEXT tile{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT};
+    if (has_extension(extensions, VK_EXT_SHADER_TILE_IMAGE_EXTENSION_NAME)) eds3.pNext = &tile;
     VkPhysicalDeviceRobustness2FeaturesEXT robust2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, &eds3};
     VkPhysicalDeviceDepthClipEnableFeaturesEXT clip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT, &robust2};
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &clip};
@@ -548,7 +552,11 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     want.depthBiasClamp = core.depthBiasClamp;
     want.samplerAnisotropy = core.samplerAnisotropy;
     want.independentBlend = core.independentBlend;
-    want.dualSrcBlend = core.dualSrcBlend;
+    /* debug.prey.rdvk_nodual=1: as on a driver without the feature (two draws per dual-source draw).  With
+     * debug.prey.rdvk_live=1 the feature stays and the context can switch forms during play. Mode 3 requests tile reads. */
+    caps.nodual = atoi(property("debug.prey.rdvk_nodual").c_str());
+    const bool live_dual = property("debug.prey.rdvk_live") == "1";
+    want.dualSrcBlend = core.dualSrcBlend && (caps.nodual != 1 || live_dual);
     want.imageCubeArray = core.imageCubeArray;
     want.fragmentStoresAndAtomics = core.fragmentStoresAndAtomics;
     want.shaderStorageImageWriteWithoutFormat = core.shaderStorageImageWriteWithoutFormat;
@@ -614,6 +622,19 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
         has_extension(extensions, "VK_AMD_buffer_marker");
     if (request_amd_marker) device_extensions.push_back("VK_AMD_buffer_marker");
     void** chain = &w13.pNext;
+    VkPhysicalDeviceShaderTileImageFeaturesEXT wtile{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT};
+    VkPhysicalDeviceShaderTileImagePropertiesEXT tile_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_PROPERTIES_EXT};
+    caps.tile_color = tile.shaderTileImageColorReadAccess;
+    if (caps.use_tile(caps.nodual) || (caps.tile_color && live_dual)) {
+        device_extensions.push_back(VK_EXT_SHADER_TILE_IMAGE_EXTENSION_NAME);
+        wtile.shaderTileImageColorReadAccess = VK_TRUE;
+        *chain = &wtile; chain = &wtile.pNext;
+        VkPhysicalDeviceProperties2 tp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &tile_props};
+        vk.vkGetPhysicalDeviceProperties2(physical, &tp);
+    } else caps.tile_color = false;
+    log("RDVK_DUAL_SOURCE native=%d tile_supported=%u tile_enabled=%d tile_default=%d coherent_accelerated=%u nodual=%d",
+        caps.dual_src_blend, tile.shaderTileImageColorReadAccess, caps.tile_color, caps.use_tile(caps.nodual),
+        tile_props.shaderTileImageCoherentReadAccelerated, caps.nodual);
     VkPhysicalDeviceRobustness2FeaturesEXT wr2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
     if (has_extension(extensions, "VK_EXT_robustness2") && robust2.nullDescriptor) {
         device_extensions.push_back("VK_EXT_robustness2");
@@ -648,6 +669,9 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
         caps.push_descriptor = true;
         caps.max_push_descriptors = push.maxPushDescriptors;
     }
+    log("RDVK_TILE_EXT tile_image=%d local_read=%d raster_order=%d merge_feedback=%d", int(has_extension(extensions, "VK_EXT_shader_tile_image")),
+        int(has_extension(extensions, "VK_KHR_dynamic_rendering_local_read")), int(has_extension(extensions, "VK_EXT_rasterization_order_attachment_access")),
+        int(has_extension(extensions, "VK_EXT_subpass_merge_feedback")));
     for (const char* name : {"VK_EXT_index_type_uint8", "VK_KHR_index_type_uint8"})
         if (has_extension(extensions, name)) { caps.index_uint8 = false; }  /* not needed by the engine */
 
@@ -699,8 +723,6 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
         int flags = atoi(property("debug.fp.rdvk_debug").c_str());
         if (flags & 4) { caps.push_descriptor = false; log("RDVK_DEBUG push descriptors off"); }
         if (flags & 8) { caps.robustness2_null = false; log("RDVK_DEBUG null descriptors off (stand-ins)"); }
-        caps.dyncb = property("debug.prey.rdvk_dyncb") == "1" && caps.max_dynamic_ubo >= 8;
-        log("RDVK_DYNCB on=%d max_dynamic_ubo=%u", int(caps.dyncb), caps.max_dynamic_ubo);
         /* The Mali-G615 driver (r?? on Vulkan 1.3.247) did not keep dynamic state (cull mode, front
          * face...) across vkCmdBeginRendering: the first draw of a pass that inherited them from the
          * previous pass was culled.  The HUD's mask draws are single draws in their own pass, so the
@@ -787,11 +809,12 @@ bool Gpu::init_provider(PFN_vkGetInstanceProcAddr get, bool& device_created) {
     if (lag.empty() && caps.vendor == 0x5143) presentlag_limit_ = 1;
     log("RDVK_FRAME_LATENCY game=%u presentlag=%u", dxgi_frame_latency(), presentlag_limit_);
     begin_frame();
+    /* PowerVR only.  ARM r44p1, measured 2026-12-26: the render thread gets 3.7 % shorter, the frame 6-10 % longer. */
     if (caps.vendor == 0x1010 && guard_level() == 0) {
         caps.defer_attachment_transitions = true;
         try {
             submit_thread_ = std::thread([this] { submit_loop(); });
-            log("RDVK_QUEUE async=1");
+            log("RDVK_QUEUE async=1 vendor=0x%x", caps.vendor);
         } catch (const std::system_error& e) {
             log("RDVK_QUEUE synchronous fallback: %s", e.what());
         }
@@ -1034,7 +1057,7 @@ void Gpu::begin_frame() {
     uint64_t marker = 0;
     if (marker_on_) {
         marker = marker_done();
-        signaled = marker >= f.serial && vk.vkGetFenceStatus(device, f.fence) == VK_SUCCESS;
+        signaled = marker >= f.serial && handed_over(f.serial) && vk.vkGetFenceStatus(device, f.fence) == VK_SUCCESS;
     }
     if (!signaled) {
         uint64_t t0 = mono_ns();
@@ -1131,7 +1154,8 @@ void Gpu::timing_report(uint64_t frames) {
         const TimingStat& s = *order[i].second;
         // Keep SSDO A/B measurable even when the half-size pass falls below
         // the general top-18 budget. This is only active with GPU timing.
-        if (i >= 18 && !strstr(s.label, "a448d9af5b6d18ab") && !strstr(s.label, "535b800e21eed30f")) continue;
+        if (i >= 18 && !strstr(s.label, "a448d9af5b6d18ab") && !strstr(s.label, "535b800e21eed30f") &&
+            strncmp(s.label, "present ", 8) && strncmp(s.label, "ui-scene ", 9)) continue;
         log("RDVK_GPU_PASS rank=%zu ms_per_frame=%.3f share=%.1f%% per_frame=%.2f draws_per=%.1f %s", i + 1,
             s.ns / 1e6 / double(frames), total > 0 ? 100.0 * s.ns / total : 0.0, double(s.count) / double(frames),
             s.count ? double(s.draws) / double(s.count) : 0.0, s.label);
@@ -1147,7 +1171,20 @@ void Gpu::upload_copy(VkBuffer src, VkBuffer dst, const VkBufferCopy& region, ui
     uploads_.push_back(UploadJob{src, dst, region, nullptr, prior_use});
 }
 
+/* A fence, the queue and a swapchain belong to one thread at a time (Vulkan "externally synchronized").
+ * With the queue thread the caller first lets it hand over what is waiting: microseconds, and never
+ * from the queue thread itself. Without that thread this is one comparison. */
+void Gpu::queue_handed_over() {
+    if (!submit_thread_.joinable() || submit_thread_.get_id() == std::this_thread::get_id()) return;
+    std::unique_lock lock(submissions_mutex_);
+    if (submissions_.empty() && !submitting_) return;
+    const uint64_t t0 = mono_ns();
+    submissions_ready_.wait(lock, [&] { return submissions_.empty() && !submitting_; });
+    ++handover_waits_; handover_wait_ns_ += mono_ns() - t0;
+}
+
 void Gpu::wait_fence(VkFence fence, const char* what) {
+    queue_handed_over();
     unsigned interrupted = 0, timeouts = 0;
     for (;;) {
         VkResult r = vk.vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
@@ -1282,6 +1319,7 @@ void Gpu::submit_now(Submission& job) {
     vk_check(vk.vkQueueSubmit(queue, 1, &info, job.fence), "vkQueueSubmit");
     uint64_t t1 = mono_ns();
     ++sync.submits; sync.submit_ns += t1 - t0;
+    handed_.store(job.serial, std::memory_order_release);
     if (job.present) { job.present(); sync.present_ns += mono_ns() - t1; }
 }
 
@@ -1346,7 +1384,7 @@ bool Gpu::can_retire(uint64_t serial, bool pressure) {
     if (serial <= proven()) return true;
     if (!pressure || serial > completed() || serial >= serial_ || retirement_probe_frame_ == serial_) return false;
     Frame& slot = frames_[serial % FRAMES];
-    if (slot.serial != serial) return false;
+    if (slot.serial != serial || !handed_over(serial)) return false;
     retirement_probe_frame_ = serial_;
     ++sync.retire_checks;
     uint64_t start = mono_ns();
@@ -1366,6 +1404,7 @@ bool Gpu::staged_write_ready(uint64_t serial, bool blocking) {
     if (slot.serial != serial) stop("rdvk: missing staged write fence");
     if (blocking) wait_fence(slot.fence, "vkWaitForFences(staged write)");
     else {
+        if (!handed_over(serial)) return false;
         VkResult status = vk.vkGetFenceStatus(device, slot.fence);
         if (status == VK_NOT_READY) return false;
         vk_check(status, "vkGetFenceStatus(staged write)");
@@ -1457,6 +1496,9 @@ void Gpu::throttle_periodic() {
     log("RDVK_INFLIGHT n=%u waits=%llu wait_ms=%.1f", inflight_limit_, (unsigned long long)inflight_waits_,
         double(inflight_wait_ns_) / 1e6);
     log("RDVK_SUBMITS_PER_PRESENT %.2f", throttle_presents_ ? double(throttle_submits_) / throttle_presents_ : 0.0);
+    if (submit_thread_.joinable())
+        log("RDVK_QUEUE handover_waits=%llu wait_ms=%.2f", (unsigned long long)handover_waits_, double(handover_wait_ns_) / 1e6);
+    handover_waits_ = handover_wait_ns_ = 0;
     inflight_waits_ = inflight_wait_ns_ = presentlag_waits_ = presentlag_wait_ns_ = 0;
     throttle_submits_ = throttle_presents_ = 0;
 }
@@ -1486,12 +1528,13 @@ void Gpu::wait_serial(uint64_t serial) {
     if (dt > 50000) { ++sync.fence_waits; sync.fence_wait_ns += dt; }
     uint64_t done = completed();
     if (marker_on_) done = std::max(done, marker_done());
-    else for (Frame& f : frames_) if (f.serial < serial_ && vk.vkGetFenceStatus(device, f.fence) == VK_SUCCESS) done = std::max(done, f.serial);
+    else for (Frame& f : frames_) if (f.serial < serial_ && handed_over(f.serial) && vk.vkGetFenceStatus(device, f.fence) == VK_SUCCESS) done = std::max(done, f.serial);
     completed_.store(std::max(done, serial), std::memory_order_release);
 }
 
 VkResult Gpu::wait_serial_for(uint64_t serial, uint64_t timeout_ns) {
     if (serial <= completed()) return VK_SUCCESS;
+    queue_handed_over();
     if (fencegate_) {
         /* Same match as the ungated wait. Success publishes through note_fence (a real
          * vkWaitForFences), which is what wait_serial_gated does for the blocking path. */
@@ -1547,13 +1590,13 @@ void Gpu::poll() {
                     uint64_t held = 0;
                     if (x > proven && x < serial_) {
                         Frame& slot = frames_[x % FRAMES];
-                        if (slot.serial == x) { held = x; fence = slot.fence; }
+                        if (slot.serial == x && handed_over(x)) { held = x; fence = slot.fence; }
                     }
                     /* The direct slot was reused. The newest serial <= m that a slot still holds. */
                     if (!fence) {
                         for (Frame& f : frames_) {
                             uint64_t s = f.serial;
-                            if (s > held && s > proven && s <= m && s < serial_) { held = s; fence = f.fence; }
+                            if (s > held && s > proven && s <= m && s < serial_ && handed_over(s)) { held = s; fence = f.fence; }
                         }
                     }
                     if (fence) {
@@ -1576,7 +1619,7 @@ void Gpu::poll() {
     }
     uint64_t t0 = mono_ns();
     for (Frame& f : frames_)
-        if (f.serial > done && f.serial < serial_) {
+        if (f.serial > done && f.serial < serial_ && handed_over(f.serial)) {
             ++sync.status_calls;
             if (vk.vkGetFenceStatus(device, f.fence) == VK_SUCCESS) {
                 done = std::max(done, f.serial);

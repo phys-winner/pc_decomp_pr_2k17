@@ -49,7 +49,7 @@ def test_retail_dialog_pointer_leases_are_independent(tmp_path):
     source = r'''
 #include <assert.h>
 #include <stdint.h>
-static uint64_t now=100;
+static uint64_t now=100,ui_closing_until,ui_frame_serial;
 static uint64_t touch_millis(void){return now;}
 ''' + app[app.index('static uint64_t ui_pause_until['):].split(';', 1)[0] + ';\n'
     source += block(app, 'void prey_touch_pause_menu(') + block(app, 'static int touch_pause_menu(')

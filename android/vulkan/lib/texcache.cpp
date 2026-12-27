@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #include "bc_upload.h"
+#include "d3d.h"
 #include "device.h"
 #include "rdvk.h"
 #include "encode.h"
@@ -27,7 +28,9 @@ using namespace prey_texcache;
 
 enum Decode : uint8_t { DEC_NONE, DEC_RGBA8, DEC_R8, DEC_R8S, DEC_RG8, DEC_RG8S, DEC_RGB9E5, DEC_RGBA16F };
 
-std::array<BcRoute, 128> routes;
+std::array<BcRoute, 128> routes, atlas_routes;
+std::atomic<uint64_t> atlas_bytes{0};
+constexpr uint64_t ATLAS_LIMIT = 64ull << 20;
 bool routes_ready = false;
 
 /* ------------------------------------------------------------------ cache files */
@@ -255,7 +258,8 @@ void decode_region(Decode kind, Src src, const uint8_t* blocks, size_t pitch, ui
                 }
             }
             for (uint32_t y = 0; y < 4 && by * 4 + y < h; ++y)
-                memcpy(dst + (size_t(by * 4 + y) * w + bx * 4) * px, tex[y * 4], std::min(4u, w - bx * 4) * px);
+                for (uint32_t i = 0; i < 4 && bx * 4 + i < w; ++i)   /* a texel has 8 bytes in `tex`, px in the image */
+                    memcpy(dst + (size_t(by * 4 + y) * w + bx * 4 + i) * px, tex[y * 4 + i], px);
         }
 }
 
@@ -289,6 +293,13 @@ void texcache_init() {
         if (is_bc(dxgi)) {
             const bool probe_or_channel = (dxgi >= 79 && dxgi <= 84) || (dxgi >= 94 && dxgi <= 96);
             route(dxgi, gpu.caps.compact_bc_cache && probe_or_channel);
+            BcRoute& a = atlas_routes[dxgi] = routes[dxgi];
+            if (a.xlat == XLAT_CACHE && a.target == DST_ASTC6 && usable(VK_FORMAT_R8G8B8A8_UNORM) && usable(VK_FORMAT_R8G8B8A8_SRGB)) {
+                a.xlat = XLAT_DECODE;
+                a.image = a.unorm = VK_FORMAT_R8G8B8A8_UNORM; a.srgb = VK_FORMAT_R8G8B8A8_SRGB;
+                a.storage = storage(1, 4);
+                a.target = DEC_RGBA8;
+            }
         }
     routes_ready = true;
     bool any = false;
@@ -312,13 +323,29 @@ void texcache_init() {
         cache_skip ? classes : 0, cache_skip);
 }
 
-const BcRoute& bc_route(uint32_t dxgi) {
+const BcRoute& bc_route(uint32_t dxgi, bool atlas) {
     static const BcRoute none;
     if (dxgi >= routes.size() || !routes_ready || !is_bc(dxgi)) return none;
-    return routes[dxgi];
+    return atlas ? atlas_routes[dxgi] : routes[dxgi];
 }
 
-const Format& bc_storage(uint32_t dxgi) { return bc_route(dxgi).storage; }
+const Format& bc_storage(uint32_t dxgi, bool atlas) { return bc_route(dxgi, atlas).storage; }
+
+bool atlas_shape(uint32_t dxgi, uint32_t w, uint32_t h, uint32_t mips, uint32_t layers, bool default_usage, uint32_t bind, bool has_data) {
+    return !has_data && default_usage && !(bind & (d3d::BIND_RENDER_TARGET | d3d::BIND_DEPTH_STENCIL | d3d::BIND_UNORDERED_ACCESS)) && mips == 1 && layers == 1 && w >= 1024 && h >= 1024 &&
+           bc_route(dxgi).xlat == XLAT_CACHE && bc_route(dxgi, true).xlat == XLAT_DECODE;
+}
+
+bool atlas_reserve(uint32_t dxgi, uint32_t w, uint32_t h) {
+    const uint64_t bytes = uint64_t(w) * h * 4, total = atlas_bytes.fetch_add(bytes) + bytes;
+    const bool fits = total <= ATLAS_LIMIT;
+    if (!fits) atlas_bytes -= bytes;
+    log("RDVK_TEXCACHE atlas %ux%u dxgi=%u image=%s kb=%llu all_kb=%llu", w, h, dxgi, fits ? "R8G8B8A8" : "ASTC_6x6 (limit reached)",
+        (unsigned long long)(fits ? bytes >> 10 : 0), (unsigned long long)((fits ? total : total - bytes) >> 10));
+    return fits;
+}
+
+void atlas_release(uint32_t w, uint32_t h) { atlas_bytes -= uint64_t(w) * h * 4; }
 
 size_t translated_bytes(uint32_t dxgi, uint32_t w, uint32_t h) {
     const BcRoute& r = bc_route(dxgi);
@@ -326,8 +353,8 @@ size_t translated_bytes(uint32_t dxgi, uint32_t w, uint32_t h) {
 }
 
 bool translate(uint32_t dxgi, const uint8_t* src, size_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-               uint32_t full_w, uint32_t full_h, uint8_t* dst) {
-    const BcRoute& r = bc_route(dxgi);
+               uint32_t full_w, uint32_t full_h, uint8_t* dst, bool atlas) {
+    const BcRoute& r = bc_route(dxgi, atlas);
     const Src s = src_of_dxgi(dxgi);
     if (r.xlat == XLAT_DECODE) {
         decode_region(Decode(r.target), s, src, pitch, w, h, dst);
@@ -338,8 +365,8 @@ bool translate(uint32_t dxgi, const uint8_t* src, size_t pitch, uint32_t x, uint
     if (r.xlat != XLAT_CACHE) return false;
     const Dst d = Dst(r.target);
     const bool whole = x == 0 && y == 0 && w == full_w && h == full_h;
-    if (d == DST_ASTC6 && !whole) {
-        /* 6x6 blocks do not line up with BC's 4x4 ones */
+    if (d == DST_ASTC6 && (x % 12 || y % 12 || (w % 12 && x + w != full_w) || (h % 12 && y + h != full_h))) {
+        /* 6x6 blocks do not line up with BC's 4x4 ones; the callers grow a tile to whole blocks of both (BcTiles) */
         if (++counters.refused <= 8) log("RDVK_TEXCACHE partial ASTC upload refused dxgi=%u at %u,%u %ux%u of %ux%u", dxgi, x, y, w, h, full_w, full_h);
         return false;
     }
@@ -381,11 +408,60 @@ bool translate(uint32_t dxgi, const uint8_t* src, size_t pitch, uint32_t x, uint
     return ok;
 }
 
-bool translatable(uint32_t dxgi, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t full_w, uint32_t full_h) {
+bool six_texel_blocks(uint32_t dxgi) {
     const BcRoute& r = bc_route(dxgi);
-    if (r.xlat != XLAT_CACHE || r.target != DST_ASTC6 || (x == 0 && y == 0 && w == full_w && h == full_h)) return r.xlat != XLAT_NONE;
-    if (++counters.refused <= 8) log("RDVK_TEXCACHE partial ASTC upload refused dxgi=%u at %u,%u %ux%u of %ux%u", dxgi, x, y, w, h, full_w, full_h);
-    return false;
+    return r.xlat == XLAT_CACHE && r.target == DST_ASTC6;
+}
+
+void blank_blocks(uint32_t dxgi, uint32_t w, uint32_t h, uint8_t* dst) {
+    const size_t end = translated_bytes(dxgi, w, h);
+    const BcRoute& r = bc_route(dxgi);
+    if (r.xlat != XLAT_CACHE || (r.target != DST_ASTC6 && r.target != DST_ASTC4_HDR)) { memset(dst, 0, end); return; }
+    /* ASTC's constant colour block: RGBA as four 16-bit values; a zeroed BC1 block is opaque */
+    uint8_t block[16] = {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    if (src_of_dxgi(dxgi) == SRC_BC1) block[14] = block[15] = 0xff;
+    for (size_t at = 0; at < end; at += sizeof block) memcpy(dst + at, block, sizeof block);
+}
+
+TileUpload tile_upload(uint32_t dxgi, std::map<uint32_t, BcTiles>& tiles, BcTiles::Written& written, uint32_t sub, uint32_t full_w, uint32_t full_h,
+                       const BcTiles::Region& tile, const uint8_t* blocks, size_t pitch, std::vector<uint8_t>& out) {
+    TileUpload r;
+    const uint32_t bytes = src_block_bytes(src_of_dxgi(dxgi));
+    if (!pitch) pitch = size_t((tile.w + 3) / 4) * bytes;
+    auto kept = tiles.find(sub);
+    r.region = tile;
+    if (tile.w == full_w && tile.h == full_h) {
+        if (kept != tiles.end()) kept->second.put(tile, blocks, pitch);
+    } else if (!BcTiles::aligned(tile, full_w, full_h)) {
+        if (++counters.refused <= 8)
+            log("RDVK_TEXCACHE tile refused dxgi=%u at %u,%u %ux%u of %ux%u: not on BC blocks", dxgi, tile.x, tile.y, tile.w, tile.h, full_w, full_h);
+        r.refused = true;
+        return r;
+    } else {
+        if (kept == tiles.end()) {
+            kept = tiles.try_emplace(sub).first;
+            kept->second.start(full_w, full_h, bytes);
+            r.first = true;
+            r.blank = !written.has(sub);
+        }
+        kept->second.put(tile, blocks, pitch);
+        r.region = kept->second.grown(tile);
+        kept->second.take(tile, r.region, out);
+    }
+    written.mark(sub);
+    return r;
+}
+
+void note_tile(uint32_t dxgi, const BcTiles& tiles, const BcTiles::Region& tile, bool first, double ms) {
+    static std::atomic<uint64_t> count{0}, atlases{0}, bytes{0}, us{0}, worst{0};
+    if (first) { ++atlases; bytes += tiles.memory(); }
+    const uint64_t n = ++count, now = uint64_t(ms * 1000.0);
+    us += now;
+    if (now > worst) worst = now;
+    if (!first && (n & (n - 1))) return;
+    log("RDVK_TEXCACHE tiles %ux%u dxgi=%u tile=%ux%u at %u,%u atlases=%llu kept_kb=%llu tiles=%llu encode_ms=%.1f worst_ms=%.1f",
+        tiles.width, tiles.height, dxgi, tile.w, tile.h, tile.x, tile.y, (unsigned long long)atlases.load(), (unsigned long long)(bytes.load() >> 10),
+        (unsigned long long)n, us.load() / 1000.0, worst.load() / 1000.0);
 }
 
 void texcache_frame() { report(false); }

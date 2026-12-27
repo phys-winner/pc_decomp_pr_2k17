@@ -352,8 +352,11 @@ def main():
     so = OUT / "libprey_common.so"
     game_so = OUT / "libprey_game_base.so"
     relr_flags = ["-Wl,--pack-dyn-relocs=android+relr"] if os.environ.get("PREY_RELR", "1") != "0" else []
+    # One drain for all native STOPs, including aborts in the two edition DSOs.
+    log_exits = ("_Exit", "_exit", "exit", "abort")
     link_flags = [
         str(clangxx), "--target=aarch64-linux-android30", "-shared", "-fPIC", "-static-libstdc++",
+        *("-Wl,--wrap=" + name for name in log_exits),
         "-Wl,-z,max-page-size=16384", "-Wl,--gc-sections", "-Wl,--build-id=sha1",
         "-Wl,-O2", "-Wl,-Bsymbolic-functions", "-Wl,--no-undefined", *relr_flags,
     ] + os.environ.get("PREY_LINK_EXTRA_FLAGS", "").split()
@@ -374,6 +377,7 @@ def main():
     game_undefined = symbol_names(game_objs + whiplash_objs + peer_libraries, "--undefined-only")
     dlsym_names = project_dlsym_names()
     common_exports = common_defined & game_undefined
+    common_exports |= {"__wrap_" + name for name in log_exits} | {"prey_log_drain"}
     common_exports |= {s for s in common_defined if s.startswith("Java_")}
     common_exports |= {"ANativeActivity_onCreate", "prey_shader_asset_manager",
                        "frostpunk_dxvk_upscaler", "fp_data_stat", "prey_android_screenshot",
@@ -462,6 +466,7 @@ def main():
         "Prey-port.THIRD_PARTY_NOTICES.md": ROOT / "THIRD_PARTY_NOTICES.md",
         "pcrecomp-runtime.MIT.txt": ROOT / "native" / "runtime64" / "LICENSE",
         "FSR1.MIT.txt": ROOT / "licenses" / "FSR1.txt",
+        "SGSR1.BSD-3-Clause.txt": ROOT / "licenses" / "SGSR1.BSD-3-Clause.txt",
         "bcdec.txt": ROOT / "third_party" / "bcdec" / "LICENSE",
         # astcenc (ARM-software/astc-encoder baff485b, Apache-2.0): the texture cache converter and the
         # renderer's encoder for cache misses.

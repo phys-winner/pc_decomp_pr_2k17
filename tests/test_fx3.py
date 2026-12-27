@@ -1,6 +1,7 @@
 """Run the actual split limiter, UI classification and mouse detection code."""
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 
@@ -46,13 +47,14 @@ def test_pad_pause_and_save_override_hidden_cursor(tmp_path):
 #include <assert.h>
 #include <stdint.h>
 #include <limits.h>
-static uint64_t now=100,ui_pause_until[5],ui_frame_serial;
+static uint64_t now=100,ui_pause_until[5],ui_closing_until,ui_frame_serial;
 static uint64_t touch_millis(void){return now;}
 static int32_t ui_cursor_count=-1;
-static uint32_t ui_world_hold=45;
+static uint32_t ui_world_hold=45,ui_load;
 static int ui_modal,ui_play_seen,context,info,prompts;
 static int touch_context(void){return context;}
 static int prey_info_popups(void){return info;}
+static int prey_reset_card(void){return 0;}
 static unsigned prey_any_key_prompts(void){return prompts;}
 ''' + funcs + r'''
 int main(void) {
@@ -69,6 +71,65 @@ int main(void) {
  ui_cursor_count=-1; assert(prey_ui_mode()==1); /* ordinary HUD stays play */
 }
 ''')
+
+
+def test_menu_closed_without_a_word_ends_at_the_cursor(tmp_path):
+    """BACK and RESUME send no close: the movie stops ticking and the cursor goes away."""
+    text = (ROOT / 'android/app/app.c').read_text(encoding='utf-8')
+    names = ['void prey_touch_pause_menu(', 'static void touch_pause_cursor(', 'static int touch_pause_menu(',
+             'static int touch_pause_frame_pending(', 'void prey_ui_cursor_count(', 'int prey_ui_mode(',
+             'JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeUiMode(']
+    funcs = ''.join(block(text, name) for name in names if name in text)  # the code before the fix has no helper
+    compile_run(tmp_path, r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <limits.h>
+#define JNIEXPORT
+#define JNICALL
+""" + (re.search(r'#define CLOSING_FRAMES \w+\n', text) or ['#define CLOSING_FRAMES 30u\n'])[0] + r"""typedef void JNIEnv;typedef void *jclass;typedef int jint;
+static uint64_t now=100000,ui_pause_until[6],ui_closing_until,ui_frame_serial=40;
+static uint64_t touch_millis(void){return now;}
+static int32_t ui_cursor_count=0;
+static uint32_t ui_world_hold=45,ui_load,ui_cursor_changes;
+static int ui_modal,ui_play_seen;
+static int touch_context(void){return 0;}
+static int prey_info_popups(void){return 0;}
+static int prey_reset_card(void){return 0;}
+static unsigned prey_any_key_prompts(void){return 0;}
+static void input_poll_ownership(void){} static void ui_confirm_edge(void){}
+""" + funcs + r"""
+static int play(void){return Java_com_prey_staticrecomp_GameActivity_nativeUiMode(NULL,NULL)==1;}
+static void frame(void){++ui_frame_serial;now+=16;}
+int main(void) {
+ for (int source=0;source<3;++source) for (int late=0;late<9;late=late*2+1) {
+  prey_ui_cursor_count(0);
+  for (int i=0;i<20;++i) { prey_touch_pause_menu(source,1); assert(!play()); frame(); }
+  /* RESUME: the tick of the closing frame comes before or after the cursor's change. */
+  if (!late) prey_touch_pause_menu(source,1);
+  prey_ui_cursor_count(-1);
+  if (late) prey_touch_pause_menu(source,1);
+  for (int i=1;i<late;++i) { frame(); prey_touch_pause_menu(source,1); assert(!play()); } /* closing picture */
+  now+=400; assert(!play()); /* a stall right there: still no completed frame */
+  frame(); assert(!play()); frame(); assert(play());   /* two completed frames, not 1.5 s later */
+  for (int i=0;i<200;++i) { frame(); assert(play()); }
+ }
+ /* From one menu to the next the cursor stays: the old movie clears its lease, the new one starts. */
+ prey_ui_cursor_count(0); prey_touch_pause_menu(0,1); frame();
+ prey_touch_pause_menu(0,0); assert(!play()); prey_touch_pause_menu(2,1); assert(!play()); frame(); assert(!play());
+ /* A stall with the menu open and the cursor shown. */
+ now+=1400; assert(!play());
+ /* A controller takes over: the cursor goes, the menu stays open and ticks before each frame. Android also polls
+  * between a present and the next tick. */
+ prey_touch_pause_menu(2,1); prey_ui_cursor_count(-1);
+ for (int i=0;i<40;++i) { frame(); assert(!play()); prey_touch_pause_menu(2,1); assert(!play()); }
+ now+=1400; assert(!play()); /* and has its full lease back */
+ prey_touch_pause_menu(2,0); assert(play());
+ /* Dialogs clear their own lease; the cursor does not end it for them. */
+ prey_ui_cursor_count(0); prey_touch_pause_menu(3,1); prey_ui_cursor_count(-1);
+ frame(); assert(!play()); prey_touch_pause_menu(3,0); assert(play());
+}
+""")
 
 
 def test_split_action_queue_bounds_and_expiry(tmp_path):

@@ -81,6 +81,23 @@ static void stall_grid_dump(const char *tag,int tid,const CPU *live) {
     const uint64_t wait=base?UINT64_C(0x180BA8560):UINT64_C(0x180BC6670);
     const uint64_t physics=base?UINT64_C(0x180BB9AAC):UINT64_C(0x180BD7C1C);
     int in_query=c.rip==query || (c.rip>=(base?UINT64_C(0x180BA6830):UINT64_C(0x180BC4940)) && c.rip<wait);
+    /* The render object job (0x180EE4B10) spins on an object's lock at +0x268 (seen once, its writer byte was garbage):
+     * the object, the view's list, the job's frame and the list entry it took the object from. */
+    if (base && c.rip==UINT64_C(0x180EE9190) && c.rdi==c.r13+0x268) {
+        unsigned char list[0x38]; uint32_t index;
+        stall_grid_blob(tag,tid,"object",c.r13,0x270);
+        stall_grid_blob(tag,tid,"object_list",c.r12+0x1110,sizeof list);
+        stall_grid_blob(tag,tid,"object_frame",c.rsp,0x158);
+        if (!stall_grid_read(c.r12+0x1110,list,sizeof list) || !stall_grid_read(c.rsp+0x40,&index,4) || index>0x100000) return;
+        for (unsigned at=0;at+8<=sizeof list;at+=8) {
+            uint64_t entries=stall_grid_u64(list+at),object;   /* the pointer's place in the list is not known for sure */
+            if (entries<0x10000 || !stall_grid_read(entries+24ull*index,&object,8)) continue;
+            fprintf(stderr,"PREY_GRID %s tid=%d object_entry list+0x%x index=%u\n",tag,tid,at,index);
+            stall_grid_blob(tag,tid,"object_entry",entries+24ull*index,24);
+            if (object!=c.r13) stall_grid_blob(tag,tid,"object_first",object,0x270);
+        }
+        return;
+    }
     if (!in_query && c.rip!=wait && c.rip!=physics) return;
     stall_grid_blob(tag,tid,"stack",c.rsp,1024);
     /* The constructor publishes the address of the query lock in this global.

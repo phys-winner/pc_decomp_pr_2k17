@@ -10,6 +10,7 @@
 #include "../host/prey_screenshot.h"
 
 #include <dlfcn.h>
+#include <android/api-level.h>
 #include <android/asset_manager.h>
 #include <android/log.h>
 #include <android/native_activity.h>
@@ -34,6 +35,10 @@ static int render_scaled(int value);   /* render scale, defined before set_windo
 #include <unistd.h>
 #include "../vulkan/a8xx_compat.h"
 
+int prey_log_start(int output);
+void prey_log_drain(int timeout_ms);
+void prey_pathcache_resume(void);
+
 #define EVENTS 256
 static char a8xx_saved_tu[512];
 static char a8xx_saved_source[16];
@@ -53,6 +58,8 @@ typedef struct {
     int stopping;
     int resumed;
     int worker_started;
+    int pointer_wanted; /* 0 unset, 1 hidden, 2 visible */
+    int pointer_applied; /* glue thread only */
     pthread_t worker;
     char game[512];
     char profile[512];
@@ -198,6 +205,7 @@ int frostpunk_android_prepare_exit(void) {
 }
 void frostpunk_android_exiting(uint32_t code) {
     jint argument = (jint)code;
+    prey_log_drain(3000);
     call_activity("onGameExit", &argument);
 }
 
@@ -228,6 +236,7 @@ void prey_android_first_frame(void) {
     notify_activity("onFirstFrame");
 }
 
+extern void prey_start_stopped(const char *reason) __attribute__((weak)); /* bootstrap.c; only before the first frame */
 /* prey_edition.c, on the game thread before the edition library is opened: GameActivity.gameLibrary
  * waits for (or does) the unpack of a release APK's xz library and returns its absolute path, "" for
  * a development APK with the library in lib/. A failed unpack is a STOP: never the bare name. */
@@ -255,6 +264,7 @@ const char *prey_android_game_library(const char *id) {
         (*env)->ExceptionClear(env);
         fprintf(stderr, "STOP unpacking the Prey edition library failed (%s)\n", id);
         fflush(stderr);
+        if (prey_start_stopped) prey_start_stopped("Unpacking the game library failed");
         abort();
     }
     if (answer) {
@@ -297,8 +307,33 @@ void prey_android_renderer_failed(const char *reason, int device_lost) {
     jstring text = (*env)->NewStringUTF(env, reason ? reason : "");
     fprintf(stderr, "PREY_RENDERER_FAILED lost=%d method=%d reason=%s\n", device_lost, method ? 1 : 0, reason ? reason : "");
     fflush(stderr);
+    prey_log_drain(2000);
     if (method && text && !(*env)->ExceptionCheck(env))
         (*env)->CallVoidMethod(env, app->activity->clazz, method, text, (jboolean)(device_lost ? JNI_TRUE : JNI_FALSE));
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+/* bootstrap.c (prey_start_stopped): the activity is being destroyed, the player has closed the game. */
+int prey_android_closing(void) {
+    struct android_app *app = first_frame_app;
+    return app && (app->destroyRequested || (app->userData && stopping(app->userData)));
+}
+
+/* bootstrap.c (fail) stopped before the first presented frame: GameActivity.onStartFailed gives the launcher
+ * the reason, opens it and ends the process.  Returns only without an activity or JNI; the caller exits then. */
+void prey_android_start_failed(const char *reason) {
+    prey_log_drain(2000);
+    struct android_app *app = first_frame_app;
+    JNIEnv *env = NULL;
+    if (!app || !app->activity || !app->activity->vm || !app->activity->clazz) return;
+    JavaVM *vm = app->activity->vm;
+    jint state = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
+    if (state == JNI_EDETACHED && (*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return;
+    if (!env || (*env)->ExceptionCheck(env)) return;
+    jclass cls = (*env)->GetObjectClass(env, app->activity->clazz);
+    jmethodID method = cls ? (*env)->GetMethodID(env, cls, "onStartFailed", "(Ljava/lang/String;)V") : NULL;
+    jstring text = method ? (*env)->NewStringUTF(env, reason) : NULL;
+    if (text) (*env)->CallVoidMethod(env, app->activity->clazz, method, text);
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
 }
 
@@ -337,6 +372,7 @@ static uint64_t ui_context_sample;
 static int ui_modal, ui_play_seen;
 /* Pause, save, options, shared dialog, in-game dialog; slot 5 aggregates Instructions list/card. */
 static uint64_t ui_pause_until[6];
+static uint64_t ui_closing_until; /* present serial, see touch_pause_cursor */
 static uint64_t ui_frame_serial = 0;
 uint64_t prey_touch_present_serial(void) {
     return __atomic_load_n(&ui_frame_serial, __ATOMIC_ACQUIRE);
@@ -350,8 +386,28 @@ static uint64_t touch_millis(void) {
 /* Explicit pause-movie lease is independent of ShowCursor (controllers keep
  * it hidden). HUD/keypad commands must not establish this state. */
 void prey_touch_pause_menu(int source, int active) {
-    if ((unsigned)source < 5)
-        __atomic_store_n(&ui_pause_until[source], active ? touch_millis() + 1500 : 0, __ATOMIC_RELEASE);
+    if ((unsigned)source >= 5) return;
+    uint64_t value = active ? touch_millis() + 1500 : 0;
+    uint64_t frame = __atomic_load_n(&ui_frame_serial, __ATOMIC_ACQUIRE);
+    if (active && source < 3 && frame < __atomic_load_n(&ui_closing_until, __ATOMIC_ACQUIRE))
+        value = UINT64_C(1) << 63 | frame;
+    __atomic_store_n(&ui_pause_until[source], value, __ATOMIC_RELEASE);
+}
+/* BACK and RESUME close the pause, save and options movies without a word: the game hides the movie,
+ * which then stops ticking, and the lease ran on for its full 1.5 s. Only the cursor tells it. When it
+ * goes away, wait for one completed frame, not for the clock; the last ticks of a closing menu may come
+ * after it and must not start the clock again. A menu that stays open (a controller hides the cursor)
+ * keeps ticking and has its full lease back CLOSING_FRAMES later. */
+#define CLOSING_FRAMES 30u
+static void touch_pause_cursor(int hidden) {
+    uint64_t frame = __atomic_load_n(&ui_frame_serial, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&ui_closing_until, hidden ? frame + CLOSING_FRAMES : 0, __ATOMIC_RELEASE);
+    for (unsigned i = 0; hidden && i < 3; ++i) {
+        uint64_t lease = __atomic_load_n(&ui_pause_until[i], __ATOMIC_ACQUIRE);
+        while (lease && !(lease >> 63) &&
+               !__atomic_compare_exchange_n(&ui_pause_until[i], &lease, UINT64_C(1) << 63 | frame, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    }
 }
 /* Shared slot 5 aggregates two independently bounded movie sources. State bit 1
  * selects the card, bit 0 means active. Clears never renew the other source. */
@@ -439,7 +495,9 @@ static int touch_pause_frame_pending(void) {
         while (lease) {
             uint64_t frame = __atomic_load_n(&ui_frame_serial, __ATOMIC_ACQUIRE);
             if (lease & expired) {
-                if ((lease & ~expired) == frame) return 1;
+                /* The next frame too: an open menu whose cursor a controller hid renews the fence once a
+                 * frame, and a poll between the present and that tick read play. */
+                if (frame - (lease & ~expired) < 2) return 1;
                 if (__atomic_compare_exchange_n(&ui_pause_until[i], &lease, 0, 0,
                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                     break;
@@ -486,10 +544,13 @@ JNIEXPORT jint JNICALL Java_com_prey_staticrecomp_GameActivity_nativeTouchContex
     (void)env; (void)cls;
     return touch_context();
 }
+static void ui_confirm_edge(void);
 void prey_ui_cursor_count(int32_t count) {
     int32_t old = __atomic_exchange_n(&ui_cursor_count, count, __ATOMIC_RELEASE);
     if ((old >= 0) != (count >= 0) || old == INT32_MIN) {
         if (count < 0) __atomic_store_n(&ui_modal, 0, __ATOMIC_RELEASE);
+        touch_pause_cursor(count < 0);
+        if (count < 0) ui_confirm_edge();
         uint32_t n = __atomic_add_fetch(&ui_cursor_changes, 1, __ATOMIC_RELAXED);
         if (n <= 400) fprintf(stderr, "PREY_UI_MODE gameplay=%d count=%d n=%u\n", count < 0, (int)count, n);
     }
@@ -497,18 +558,57 @@ void prey_ui_cursor_count(int32_t count) {
 
 /* The renderer's draws per presented frame (rdvk frame_draws). The title, the loading screens,
  * the post-load prompt and the movies draw a handful of quads with a hidden cursor too; the world
- * draws hundreds. A world frame within the last WORLD_HOLD frames counts. */
+ * draws hundreds. A world frame within the last WORLD_HOLD frames counts. A dark corner can fall
+ * to about 100 draws: a world that is already on stays on down to WORLD_KEEP_DRAWS (loading
+ * screens and movies stay below 40), or its touch controls would vanish in play. */
 #define WORLD_DRAWS 120u
+#define WORLD_KEEP_DRAWS 50u
 #define WORLD_HOLD 45u
 static uint32_t ui_world_hold, ui_draws_logged;
+/* Loading a save hides the cursor before the old world's hold has run out, and the new world draws
+ * some frames before the "press any key" screen shows its cursor: the controls flashed on the black
+ * picture both times. ui_load is set when the load's backdrop movie opens (prey_bink.c; the first load,
+ * loads from a menu and after a death, not a door) and when the loading screen starts (portLoad), and
+ * ends with that prompt, or, should a load come without one, after LOAD_FRAMES world frames in which
+ * the cursor is hidden. */
+#define LOAD_FRAMES 60u
+/* A door asks first. Its dialog closes, the picture is black already and the old world draws on for 0.5
+ * to 1.9 s (30 doors in the logs) before the loading screen starts. So a dialog confirmed in play holds
+ * the controls back (LOAD_CONFIRMED) until the first frame CONFIRM_MILLIS after it closed; if no load
+ * follows, they come back then, whatever the frame rate and the cursor. */
+#define CONFIRM_MILLIS 2500u
+#define LOAD_CONFIRMED UINT32_MAX
+static uint32_t ui_load;
+static uint64_t ui_confirmed_until; /* present serial */
+static uint64_t ui_confirmed_ends;  /* touch_millis */
+void prey_ui_load_started(void) {
+    __atomic_store_n(&ui_load, LOAD_FRAMES, __ATOMIC_RELEASE);
+}
+/* From the dialog's onHide; the cursor goes with it when there is no other menu behind the dialog. */
+void prey_ui_dialog_confirmed(void) {
+    __atomic_store_n(&ui_confirmed_ends, touch_millis() + CONFIRM_MILLIS, __ATOMIC_RELEASE);
+    __atomic_store_n(&ui_confirmed_until, __atomic_load_n(&ui_frame_serial, __ATOMIC_ACQUIRE) + CLOSING_FRAMES,
+                     __ATOMIC_RELEASE);
+}
+static void ui_confirm_edge(void) {
+    uint32_t none = 0; /* a load that has begun already keeps its own count */
+    if (__atomic_load_n(&ui_frame_serial, __ATOMIC_ACQUIRE) < __atomic_load_n(&ui_confirmed_until, __ATOMIC_ACQUIRE))
+        __atomic_compare_exchange_n(&ui_load, &none, LOAD_CONFIRMED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
 void prey_ui_frame_draws(uint32_t draws) {
     uint32_t hold = __atomic_load_n(&ui_world_hold, __ATOMIC_RELAXED);
-    uint32_t next = draws >= WORLD_DRAWS ? WORLD_HOLD : hold ? hold - 1 : 0;
+    int world = draws >= (hold ? WORLD_KEEP_DRAWS : WORLD_DRAWS);
+    uint32_t next = world ? WORLD_HOLD : hold ? hold - 1 : 0;
     __atomic_store_n(&ui_world_hold, next, __ATOMIC_RELAXED);
-    if (draws >= WORLD_DRAWS) {
+    uint32_t left = __atomic_load_n(&ui_load, __ATOMIC_ACQUIRE);
+    if (left == LOAD_CONFIRMED && touch_millis() >= __atomic_load_n(&ui_confirmed_ends, __ATOMIC_ACQUIRE))
+        __atomic_compare_exchange_n(&ui_load, &left, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (world) {
+        while (left && left != LOAD_CONFIRMED && __atomic_load_n(&ui_cursor_count, __ATOMIC_ACQUIRE) < 0 &&
+               !__atomic_compare_exchange_n(&ui_load, &left, left - 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
         prey_port_world_frame();
-        prey_pt_world_frame();
     }
+    if (draws >= WORLD_DRAWS) prey_pt_world_frame(); /* ends a load: only a full world frame does */
     if ((hold != 0) != (next != 0) || ++ui_draws_logged % 600 == 0)
         fprintf(stderr, "PREY_UI_DRAWS draws=%u world=%d\n", draws, next != 0);
 }
@@ -516,6 +616,7 @@ void prey_ui_frame_draws(uint32_t draws) {
 /* 1 play, 0 menu (pointer shown, or no world drawn), -1 unknown yet. */
 unsigned prey_any_key_prompts(void) __attribute__((weak)); /* full Win64 host */
 int prey_info_popups(void) __attribute__((weak));
+int prey_reset_card(void) __attribute__((weak)); /* prey_bink.c */
 int prey_world_drawing(void) {
     return __atomic_load_n(&ui_world_hold, __ATOMIC_RELAXED) != 0;
 }
@@ -523,8 +624,17 @@ int prey_world_drawing(void) {
 int prey_ui_mode(void) {
     if (touch_pause_menu()) return 0;
     if (prey_info_popups && prey_info_popups()) return 0;
+    /* About 100 draws with the cursor hidden, like a dark view, but a full-screen movie. */
+    if (prey_reset_card && prey_reset_card()) return 0;
     /* The world may already be drawing behind the prompt. Route its touches to the HWND. */
-    if (prey_any_key_prompts && prey_any_key_prompts()) return 0;
+    if (prey_any_key_prompts && prey_any_key_prompts()) {
+        __atomic_store_n(&ui_load, 0, __ATOMIC_RELEASE); /* the prompt hides the controls from here on */
+        return 0;
+    }
+    if (__atomic_load_n(&ui_load, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&ui_play_seen, 0, __ATOMIC_RELAXED);
+        return 0;
+    }
     int32_t count = __atomic_load_n(&ui_cursor_count, __ATOMIC_ACQUIRE);
     if (count == INT32_MIN) return -1;
     int world = __atomic_load_n(&ui_world_hold, __ATOMIC_RELAXED) != 0;
@@ -560,7 +670,17 @@ JNIEXPORT jlong JNICALL Java_com_prey_staticrecomp_ShaderProgress_snapshot(JNIEn
 /* Zero while Android has paused the activity; a new foreground epoch also
  * gives the watchdog a fresh grace period after a long HOME pause. */
 int64_t prey_android_resumed_at_ns;
+/* A pause and return or a surface replacement can both happen between presents. */
+static uint64_t start_epoch;
+__attribute__((visibility("default"))) uint64_t prey_android_start_epoch(void) {
+    return __atomic_load_n(&start_epoch, __ATOMIC_ACQUIRE);
+}
+/* rdvk's present.cpp, through dlsym: the game is in front. */
+__attribute__((visibility("default"))) int prey_android_resumed(void) {
+    return __atomic_load_n(&prey_android_resumed_at_ns, __ATOMIC_ACQUIRE) != 0;
+}
 static void watchdog_lifecycle(int resumed) {
+    __atomic_add_fetch(&start_epoch, 1, __ATOMIC_RELEASE);
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     __atomic_store_n(&prey_android_resumed_at_ns, resumed ?
@@ -685,15 +805,28 @@ static void fill_display(app_context *c) {
     if (attached) (*vm)->DetachCurrentThread(vm);
 }
 
+/* The guest display count changes frequently, but the selected Win32 cursor
+ * is NULL. Wake the glue thread only when the desired Android icon changes. */
 static int set_pointer_visible(void *opaque, int visible) {
     app_context *c = opaque;
+    if (!c || !c->app || !c->app->looper || !pointer_class || !pointer_show) return 0;
+    int wanted = visible ? 2 : 1;
+    if (__atomic_exchange_n(&c->pointer_wanted, wanted, __ATOMIC_ACQ_REL) != wanted)
+        ALooper_wake(c->app->looper);
+    return 1;
+}
+
+static void apply_pointer_visible(app_context *c) {
+    int wanted = __atomic_load_n(&c->pointer_wanted, __ATOMIC_ACQUIRE);
+    if (!wanted || wanted == c->pointer_applied) return;
+    int visible = wanted == 2;
     JNIEnv *env = NULL;
     JavaVM *vm = NULL;
     int attached = 0;
     int accepted = 0;
     const char *stage = "context";
     static unsigned logged;
-    if (!c || !c->app || !c->app->activity || !c->app->activity->vm || !c->app->activity->clazz) goto done;
+    if (!c->app->activity || !c->app->activity->vm || !c->app->activity->clazz) goto done;
     if (!pointer_class || !pointer_show) { stage = "class_miss"; goto done; }
     if (stopping(c)) { stage = "stopping"; goto done; }
     vm = c->app->activity->vm;
@@ -733,7 +866,7 @@ done:
         ++logged;
         fprintf(stderr, "ANDROID_POINTER_JNI_RESULT visible=%d accepted=%d stage=%s\n", visible != 0, accepted, stage);
     }
-    return accepted;
+    if (accepted) c->pointer_applied = wanted;
 }
 
 static void *vulkan_provider(void *opaque) {
@@ -1621,6 +1754,7 @@ static void set_window(app_context *c, ANativeWindow *window) {
     if (window) ANativeWindow_acquire(window);
     if (window) prey_render_scale_apply(window);
     if (window) apply_frame_rate(window);
+    if (old != window) __atomic_add_fetch(&start_epoch, 1, __ATOMIC_RELEASE);
     c->window = window;
     ++c->generation;
     pthread_mutex_unlock(&c->mutex);
@@ -1633,6 +1767,14 @@ static void set_window(app_context *c, ANativeWindow *window) {
 
 static void *game_worker(void *opaque) {
     app_context *c = opaque;
+    const char *index = getenv("PORT_MOUNT_GAME");
+    if (index && *index) {
+        jint unused = 0;
+        if (!call_activity("prepareGameArchive", &unused)) {
+            if (prey_start_stopped) prey_start_stopped("game archive unavailable");
+            _Exit(73);
+        }
+    }
     int rc = prey_android_main(&c->api);
     fprintf(stderr, "PREY_MAIN_RETURNED %d\n", rc);
     fflush(stderr);
@@ -1657,6 +1799,7 @@ static void start_worker(app_context *c) {
         c->worker_started = 0;
         pthread_mutex_unlock(&c->mutex);
         log_text("PREY_WORKER_FAIL");
+        prey_android_start_failed("the game thread cannot be created (memory)");
     } else {
         fprintf(stderr, "PREY_HOST_STACK worker=16777216\n");
     }
@@ -1678,6 +1821,7 @@ static void command(struct android_app *app, int32_t value) {
         }
     } else if (value == APP_CMD_RESUME || value == APP_CMD_PAUSE || value == APP_CMD_STOP) {
         int resumed = value == APP_CMD_RESUME;
+        if (resumed) prey_pathcache_resume();
         pad_lifecycle(-1, resumed);
         watchdog_lifecycle(resumed);
         if (!resumed) prey_split_focus(0);
@@ -1689,12 +1833,21 @@ static void command(struct android_app *app, int32_t value) {
     } else if (value == APP_CMD_DESTROY) {
         pthread_mutex_lock(&c->mutex);
         c->stopping = 1;
+        int started = c->worker_started;
         pthread_cond_broadcast(&c->changed);
         pthread_mutex_unlock(&c->mutex);
+        /* Closed while it starts: there is nothing to save yet, and the engine cannot leave from the middle of its
+         * start (its window is refused, then it crashes: "exit 71" on the launcher's card).  Ends the process. */
+        if (started && prey_start_stopped) prey_start_stopped("the activity was closed");
         push(c, (FrostpunkAndroidEvent){.type = FP_ANDROID_DESTROY});
     }
 }
 
+/* From Android 16 a system Back belongs to GameActivity.gameBack(), which chooses Escape or Backspace. The key as
+ * well (as Escape) made one Back two keys: on the Save page it closed the page and the pause menu. */
+static int system_back(int keycode, int source, int api) {
+    return keycode == AKEYCODE_BACK && api >= 36 && (source & AINPUT_SOURCE_GAMEPAD) != AINPUT_SOURCE_GAMEPAD;
+}
 static int32_t input(struct android_app *app, AInputEvent *native) {
     app_context *c = app->userData;
     pad_restore_host = c;
@@ -1778,6 +1931,8 @@ static int32_t input(struct android_app *app, AInputEvent *native) {
             return 1;
         }
         if (keycode == AKEYCODE_VOLUME_UP || keycode == AKEYCODE_VOLUME_DOWN || keycode == AKEYCODE_VOLUME_MUTE) return 0;
+        /* Not handled: a system that does not use the callback (ColorOS) then calls onBackPressed(), which is gameBack(). */
+        if (system_back(keycode, AInputEvent_getSource(native), android_get_device_api_level())) return 0;
         if (AInputEvent_getDeviceId(native) > 0 && AKeyEvent_getAction(native) == AKEY_EVENT_ACTION_DOWN &&
             !AKeyEvent_getRepeatCount(native) && input_game_key(keycode)) prey_qte_input_source(0);
         push(c, (FrostpunkAndroidEvent){
@@ -1844,11 +1999,54 @@ static void prepare_dirs(app_context *c) {
     }
 }
 
+/* NativeActivity can be destroyed before its worker starts. The next
+ * android_main shares the process descriptors and any detached log helpers.
+ * Only rotate and redirect once, including in synchronous fallback mode. */
+static void prepare_native_log(int qa_profile) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static int configured;
+    pthread_mutex_lock(&lock);
+    if (configured) {
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    char log[640];
+    int output;
+    snprintf(log, sizeof log, "%s/%s", getenv("PREY_PORT_DIR"), qa_profile ? "native-qa.log" : "native.log");
+    /* A relaunch after a native stop must not discard the only fault record. */
+    char previous2[sizeof log + sizeof ".previous2"];
+    char previous[sizeof log + sizeof ".previous"];
+    snprintf(previous, sizeof previous, "%s.previous", log);
+    snprintf(previous2, sizeof previous2, "%s.previous2", log);
+    if (rename(previous, previous2) != 0 && errno != ENOENT)
+        __android_log_print(ANDROID_LOG_WARN, "PreyPort", "Could not rotate older native log: %s", strerror(errno));
+    int preserve_log = rename(log, previous) != 0 && errno != ENOENT;
+    if (preserve_log)
+        __android_log_print(ANDROID_LOG_WARN, "PreyPort", "Could not rotate native log: %s", strerror(errno));
+    if (preserve_log) {
+        char fallback[sizeof log + sizeof ".relaunch-XXXXXX"];
+        snprintf(fallback, sizeof fallback, "%s.relaunch-XXXXXX", log);
+        output = mkostemp(fallback, O_CLOEXEC);
+    } else output = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0660);
+    if (output >= 0) {
+        configured = 1;
+        /* Android 16 external app storage keeps the mode bits: 0600 hides the log from adb's
+         * ext_data_rw group (realme RMX3851, SDK 36). The app umask would drop the group bits. */
+        fchmod(output, 0660);
+        dup2(output, STDOUT_FILENO);
+        dup2(output, STDERR_FILENO);
+        setvbuf(stderr, NULL, _IOLBF, 0);
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        char async_log[PROP_VALUE_MAX] = {0};
+        __system_property_get("debug.prey.asynclog", async_log);
+        if (!strcmp(async_log, "0") || !prey_log_start(output)) close(output);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
 void android_main(struct android_app *app) {
     app_context *c = calloc(1, sizeof *c);
     pthread_condattr_t attr;
-    char log[640];
-    int output;
     if (!c) return;
     c->app = app;
     pthread_mutex_init(&c->mutex, NULL);
@@ -1929,8 +2127,9 @@ void android_main(struct android_app *app) {
             long total = 0;
             int ok = f != NULL;
             char buffer[1 << 16];
-            int n;
+            int n = 0;
             while (ok && (n = AAsset_read(asset, buffer, sizeof buffer)) > 0) { ok = fwrite(buffer, 1, (size_t)n, f) == (size_t)n; total += n; }
+            ok = ok && n == 0 && total == AAsset_getLength64(asset);
             if (f) ok = fclose(f) == 0 && ok;
             AAsset_close(asset);
             if (ok && rename(part, path) == 0) fprintf(stderr, "PREY_SHADER_SEED %s bytes=%ld\n", seeds[i], total);
@@ -1974,32 +2173,7 @@ void android_main(struct android_app *app) {
     rumble_app = app;
     prepare_dirs(c);
     /* Profile settings are changed only after selected DLL validation. */
-    snprintf(log, sizeof log, "%s/%s", getenv("PREY_PORT_DIR"), qa_profile ? "native-qa.log" : "native.log");
-    /* A relaunch after a native stop must not discard the only fault record. */
-    char previous2[sizeof log + sizeof ".previous2"];
-    char previous[sizeof log + sizeof ".previous"];
-    snprintf(previous, sizeof previous, "%s.previous", log);
-    snprintf(previous2, sizeof previous2, "%s.previous2", log);
-    if (rename(previous, previous2) != 0 && errno != ENOENT)
-        __android_log_print(ANDROID_LOG_WARN, "PreyPort", "Could not rotate older native log: %s", strerror(errno));
-    int preserve_log = rename(log, previous) != 0 && errno != ENOENT;
-    if (preserve_log)
-        __android_log_print(ANDROID_LOG_WARN, "PreyPort", "Could not rotate native log: %s", strerror(errno));
-    if (preserve_log) {
-        char fallback[sizeof log + sizeof ".relaunch-XXXXXX"];
-        snprintf(fallback, sizeof fallback, "%s.relaunch-XXXXXX", log);
-        output = mkostemp(fallback, O_CLOEXEC);
-    } else output = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0660);
-    if (output >= 0) {
-        /* Android 16 external app storage keeps the mode bits: 0600 hides the log from adb's
-         * ext_data_rw group (realme RMX3851, SDK 36). The app umask would drop the group bits. */
-        fchmod(output, 0660);
-        dup2(output, STDOUT_FILENO);
-        dup2(output, STDERR_FILENO);
-        close(output);
-        setvbuf(stderr, NULL, _IOLBF, 0);
-        setvbuf(stdout, NULL, _IOLBF, 0);
-    }
+    prepare_native_log(qa_profile);
     extern int prey_sched_policy_active(void);
     fprintf(stderr, "PREY_PROFILE selected=%s\n", qa_profile ? "profile-qa" : "profile");
     prey_sched_policy_active();
@@ -2065,6 +2239,7 @@ void android_main(struct android_app *app) {
         int ident = ALooper_pollOnce(-1, NULL, &events, (void **)&source);
         if (ident == ALOOPER_POLL_ERROR) { log_text("PREY_LOOPER_FAIL"); break; }
         if (source) source->process(app, source);
+        apply_pointer_visible(c);
     }
     pthread_mutex_lock(&c->mutex);
     c->stopping = 1;
@@ -2079,4 +2254,5 @@ void android_main(struct android_app *app) {
     pthread_cond_destroy(&c->changed);
     pthread_mutex_destroy(&c->mutex);
     free(c);
+    prey_log_drain(2000);
 }

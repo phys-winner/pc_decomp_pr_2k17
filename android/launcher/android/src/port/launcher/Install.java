@@ -85,6 +85,8 @@ final class Install {
         String subfolder = editionSubfolder(original, edition);
         for (String path : paths) part.required.add(standalone ? path.substring(subfolder.length() + 1) : path);
         part.marker = part.required.get(0);
+        for (java.util.Map.Entry<String, String> pin : original.sha256.entrySet())
+            if (paths.contains(pin.getKey())) part.sha256.put(standalone ? pin.getKey().substring(subfolder.length() + 1) : pin.getKey(), pin.getValue());
         if (standalone) {
             part.importSubfolder = subfolder;
             part.importEdition = edition;
@@ -234,7 +236,21 @@ final class Install {
     }
 
     static Resolution snapshotResolution(Context c, Spec s, Spec.Distribution d, Spec.Part p, String edition) {
-        return resolveUncached(c,s,d,p,edition);
+        // Use the root selected by the background scan. Opening a provider here blocks Play.
+        // The game validates the archive on the actual descriptor before using the mount.
+        Resolution resolved = resolve(c, s, d, p, edition);
+        if (resolved.source.isEmpty() && !editionPresent(p, resolved.root, edition))
+            throw new java.util.ConcurrentModificationException("Game files changed before launch");
+        return resolved;
+    }
+
+    /** Give the Play action a localized reason while it rescans the installation. */
+    static Resolution snapshotResolution(android.app.Activity activity, Spec s, Spec.Distribution d, Spec.Part p, String edition) {
+        try {
+            return snapshotResolution((Context) activity, s, d, p, edition);
+        } catch (java.util.ConcurrentModificationException changed) {
+            throw new java.util.ConcurrentModificationException(Texts.t(activity, Texts.EDITION_FILES_MISSING), changed);
+        }
     }
 
     private static Resolution resolveUncached(Context context, Spec spec, Spec.Distribution d, Spec.Part p, String edition) {
@@ -348,7 +364,16 @@ final class Install {
         return part.importSubfolder.isEmpty() ? "" : part.importSubfolder + "/";
     }
 
+    // A compatible subset of a combined pick is not a standalone edition request.
+    private static boolean keepOther(Context c, Spec.Distribution d, Spec.Part part) {
+        if (part.importEdition.isEmpty() || !part.importSubfolder.isEmpty() || part.importEdition.equals(selectedEdition(c))) return false;
+        for (Spec.Part original : d.parts) if (original.id.equals(part.id))
+            return editionAvailable(c, Spec.get(c), d, original, part.importEdition);
+        return false;
+    }
+
     static void registerMount(Context c, Spec.Distribution d, Spec.Part mounted, File sidecar, File index, String source) throws IOException {
+        if (keepOther(c, d, mounted)) return;
         if(!archiveAvailable(c,source,index))throw new IOException("Archive changed before registration");
         // A standalone edition archive registers only its edition, on the manifest's part: never the
         // base or the legacy per-part keys, whatever edition is selected.
@@ -362,7 +387,7 @@ final class Install {
         freezeLegacyMount(c,d,p);
         java.util.Set<String> accepted=new java.util.HashSet<>();
         for(String edition:p.requiredByEdition.keySet())
-            if(mountedPresent(editionPart(p,edition,false),sidecar,index) &&
+            if((mounted.importEdition.isEmpty() || edition.equals(selected)) && mountedPresent(editionPart(p,edition,false),sidecar,index) &&
                (edition.equals(selected)||!editionAvailable(c,Spec.get(c),d,p,edition)))accepted.add(edition);
         if(!p.requiredByEdition.isEmpty()&&!accepted.contains(selected))throw new IOException("Selected edition is incomplete in archive");
         if(!State.update(c,State.CHOICES,values->{
@@ -463,12 +488,14 @@ final class Install {
     }
 
     static void choose(Context context, Spec.Distribution d, Spec.Part p, File folder) {
+        if (keepOther(context, d, p)) return;
         final File selectedFolder = p.importSubfolder.isEmpty() ? folder : folder.getParentFile();
         freezeLegacyMount(context,d,p);
         final String selecting = selectedEdition(context);
-        final java.util.Set<String> keep = new java.util.HashSet<>();
+        final java.util.Map<String, Resolution> keep = new java.util.HashMap<>();
         for (String edition : p.requiredByEdition.keySet())
-            if (!edition.equals(selecting) && editionAvailable(context, Spec.get(context), d, p, edition)) keep.add(edition);
+            if (!edition.equals(selecting) && editionAvailable(context, Spec.get(context), d, p, edition))
+                keep.put(edition, resolve(context, Spec.get(context), d, p, edition));
         State.update(context, State.CHOICES, values -> {
             if (!p.importEdition.isEmpty()) {
                 values.setProperty(editionKey(d, p, p.importEdition), selectedFolder.getAbsolutePath());
@@ -479,13 +506,19 @@ final class Install {
             boolean primary = p.requiredByEdition.isEmpty() || missing(p, selectedFolder).isEmpty();
             // A DLC-only pick must not move or unmount the base installation.
             boolean keepPrimary = false;
-            for (String edition : keep) if (p.required.equals(p.requiredByEdition.get(edition))) keepPrimary = true;
+            for (String edition : keep.keySet()) if (p.required.equals(p.requiredByEdition.get(edition))) keepPrimary = true;
             if (primary && !keepPrimary) {
+                // A detected edition may still rely on the shared root.
+                for (String edition : keep.keySet()) {
+                    Resolution old = keep.get(edition);
+                    if (old.source.isEmpty() && !old.root.equals(selectedFolder))
+                        values.setProperty(editionKey(d, p, edition), old.root.getAbsolutePath());
+                }
                 values.setProperty(key(d, p), selectedFolder.getAbsolutePath());
                 values.remove(key(d, p) + ".mount");
             }
             for (String edition : p.requiredByEdition.keySet()) {
-                if (keep.contains(edition) || !editionPresent(p, selectedFolder, edition)) continue;
+                if (keep.containsKey(edition) || !editionPresent(p, selectedFolder, edition)) continue;
                 String ek = editionKey(d, p, edition), old = values.getProperty(ek, "");
                 boolean valid = !old.isEmpty() && editionPresent(p, new File(old), edition);
                 if (valid && !edition.equals(selecting)) continue;
@@ -506,6 +539,24 @@ final class Install {
             && mountedPresent(editionPart(p, edition, false), resolved.root, index);
     }
 
+    /** The file of an installed edition that is another version of the game than the port was made for
+     *  (port.json "sha256"), null when it fits, nothing is pinned or it cannot be read. Reads the file
+     *  whole the first time: never on the UI thread. */
+    static String wrongVersion(Context context, Spec spec, Spec.Distribution d, Spec.Part p, String edition) {
+        if (p.sha256.isEmpty()) return null;
+        Resolution resolved = resolve(context, spec, d, p, edition);
+        Spec.Part part = editionPart(p, edition, false);
+        File state = State.privateFolder(context);
+        if (resolved.source.isEmpty()) return Pinned.mismatch(state, part, resolved.root, null, null);
+        File index = resolved.index != null ? resolved.index : registrationIndex(context, d, p, edition);
+        try {
+            return Pinned.check(state, part, resolved.root, index,
+                () -> new android.os.ParcelFileDescriptor.AutoCloseInputStream(openArchive(context, resolved.source)));
+        } catch (Failure corrupt) {
+            throw new java.io.UncheckedIOException(Texts.failure(context, corrupt), corrupt);
+        }
+    }
+
     static boolean ready(Context context, Spec spec, Spec.Distribution d) {
         for (Spec.Part p : d.parts) {
             if (ambiguous(context, spec, d, p) || !editionAvailable(context, spec, d, p, selectedEdition(context))) return false;
@@ -519,6 +570,7 @@ final class Install {
         final Spec.Distribution distribution;
         final Spec.Part part;
         final File folder;
+        Pinned.Selection selection = new Pinned.Selection();
 
         Found(Spec.Distribution distribution, Spec.Part part, File folder) {
             this.distribution = distribution;
@@ -641,6 +693,7 @@ final class Install {
         final Spec.Distribution distribution;
         final Spec.Part part;
         final String root;
+        Pinned.Selection selection = new Pinned.Selection();
         final List<Zip.Entry> entries = new ArrayList<>();
         final List<String> paths = new ArrayList<>();
         /** Parts of other distributions in the same folder of the archive, unpacked with this one
@@ -749,7 +802,14 @@ final class Install {
         HashSet<String> taken = new HashSet<>();
         for (int i = 0; i < targets.size(); ++i) {
             File target = targets.get(i);
-            if (!plans.get(i).part.fixed && taken.contains(target.getAbsolutePath())) {
+            // Registration alone cannot protect another edition if extraction replaces its files.
+            ArchivePart plan = plans.get(i);
+            boolean protect = plan.selection.rejected != null;
+            if (plan.selection.selected != null && target.exists())
+                for (String id : plan.part.requiredByEdition.keySet())
+                    if (!id.equals(plan.selection.selected) && editionPresent(plan.part, target, id)) protect = true;
+            if (!plans.get(i).part.fixed && (taken.contains(target.getAbsolutePath())
+                    || (protect && target.exists()))) {
                 File parent = target.getParentFile();
                 String name = target.getName();
                 int n = 2;
@@ -963,7 +1023,8 @@ final class Install {
                 for (int i = 0; i < plans.size(); ++i) {
                     unpack(plans.get(i), targets.get(i));
                     if (context != null) for (ArchivePart served : plans.get(i).served())
-                        if (!served.part.fixed) choose(context, served.distribution, served.part, targets.get(i));
+                        if (!served.part.fixed) for (Spec.Part registration : served.selection.registrations(served.part))
+                            choose(context, served.distribution, registration, targets.get(i));
                 }
             } finally {
                 try { zip.close(); } catch (IOException ignored) { /* only read */ }

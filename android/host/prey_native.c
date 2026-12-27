@@ -23,14 +23,16 @@
  *
  * debug.prey.native: '0' runs the lifted bodies; anything else (or no property) the kernels.
  * debug.prey.native_off: kernel addresses (hex, e.g. "181AD10CC,1802423CD") that stay lifted.
- * Both are read once.  At the first use every kernel is compared with its lifted body on synthetic
- * state (PREY_NATIVE_SELF_TEST); a kernel whose test fails keeps its lifted body. */
+ * Both are read once. Kernels compare against lifted bodies on synthetic
+ * state at startup, or on real calls for MESH, PATHFINDER, PAK and MATPARAM (PREY_NATIVE_SELF_TEST).
+ * A kernel whose test fails keeps its lifted body. */
 #include "win64.h"
 
 #include <arm_neon.h>
 #include <inttypes.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1105,7 +1107,7 @@ static int test_lim_fir(unsigned *sums) {
 #include "prey_native_nav.inc"
 
 /* Kernels, in the order of kernel_va[]; each is used only when its own self-test passes. */
-enum { K_18036FA20, K_1810826D0, K_180A94700, K_1802413A0, K_1802423CD, K_1802426E5, K_181AD10CC, K_18023CFC8, K_181B68450, K_180E68A40, K_180F373B0, K_180C4FEE0, K_180661C2E, K_HOT_SPAN, K_HOT_VOXEL, K_HOT_DSP, K_COUNT };
+enum { K_18036FA20, K_1810826D0, K_180A94700, K_1802413A0, K_1802423CD, K_1802426E5, K_181AD10CC, K_18023CFC8, K_181B68450, K_180E68A40, K_180F373B0, K_180C4FEE0, K_180661C2E, K_HOT_SPAN, K_HOT_VOXEL, K_HOT_DSP, K_MESH, K_PATHFINDER, K_PAK, K_MATPARAM, K_COUNT };
 static const uint64_t kernel_va[K_COUNT] = {
     0x18036FA20ull, 0x1810826D0ull, 0x180A94700ull, 0x1802413A0ull, 0x1802423CDull, 0x1802426E5ull, 0x181AD10CCull,
     0x18023CFC8ull, 0x181B68450ull, 0x180E68A40ull, 0x180F373B0ull, 0x180C4FEE0ull, 0x180661C2Eull,
@@ -1117,6 +1119,10 @@ static int kernel_on[K_COUNT];
 static _Thread_local int native_testing;
 
 static inline int native_use(unsigned k);
+#include "prey_native_mesh.inc"
+#include "prey_native_pathfinder.inc"
+#include "prey_pak_fast.inc"
+#include "prey_material_params.inc"
 /* 0 for production, -1 for the reference lift, 1 for the candidate. */
 static _Thread_local int depth_test_mode;
 static _Thread_local unsigned depth_test_hits;
@@ -1457,7 +1463,8 @@ static void native_init(void) {
     char value[PROP_VALUE_MAX] = {0}, off[PROP_VALUE_MAX] = {0};
     const int wanted = !(__system_property_get("debug.prey.native", value) > 0 && value[0] == '0');
     __system_property_get("debug.prey.native_off", off);
-    for (char *p = off; *p; ++p) if (*p >= 'a' && *p <= 'f') *p = (char)(*p - 'a' + 'A');
+    for (char *p = off; *p; ++p) if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 'a' + 'A');
+    path_trace = __system_property_get("debug.prey.pathtrace", value) > 0 && !strcmp(value, "1");
     native_testing = 1;
     const unsigned passed = native_self_test();
     native_testing = 0;
@@ -1479,10 +1486,27 @@ static void native_init(void) {
     for (unsigned k = 0; k < K_COUNT; ++k) {
         char hex[24];
         uint64_t va = k == K_HOT_SPAN ? HOT_SPAN_ENTRY : k == K_HOT_VOXEL ? HOT_VOXEL_ENTRY :
-                      k == K_HOT_DSP ? HOT_DSP_WRAPPER_ENTRY : kernel_va[k];
+                      k == K_HOT_DSP ? HOT_DSP_WRAPPER_ENTRY : k == K_MESH ? MESH_CLOSEST :
+                      k == K_PATHFINDER ? PATH_WALK : k == K_PAK ? PAK_CTR : k == K_MATPARAM ? MAT_FIND : kernel_va[k];
         snprintf(hex, sizeof hex, "%" PRIX64, va);
         const int disabled = off[0] && strstr(off, hex) != NULL;
         kernel_on[k] = wanted && !disabled && ((passed >> k) & 1u);
+        if (k == K_PAK) {
+            /* Compared with the lifted functions on the first real calls. */
+            strcpy(hex, "PAK");
+            kernel_on[k] = wanted && !disabled && !strstr(off, hex) && pak_crc_ready();
+        }
+        if (k == K_MATPARAM) {
+            strcpy(hex, "MATPARAM");
+            kernel_on[k] = wanted && !disabled && !strstr(off, hex);
+        }
+        if (k == K_MESH || k == K_PATHFINDER) {
+            /* Real-input tests are deferred until the first queries. */
+            char other[24];
+            snprintf(other, sizeof other, "%llX", (unsigned long long)(k == K_MESH ? MESH_IDS : PATH_INSERT));
+            strcpy(hex, k == K_MESH ? "MESH" : "PATHFINDER");
+            kernel_on[k] = wanted && !disabled && !strstr(off, other) && !strstr(off, hex);
+        }
         if ((k == K_HOT_SPAN || k == K_HOT_VOXEL) && !jobs_wanted) kernel_on[k] = 0;
         if (k == K_HOT_VOXEL && !kernel_on[K_HOT_SPAN]) kernel_on[k] = 0;
         at += (size_t)snprintf(line + at, at < sizeof line ? sizeof line - at : 0, " %s=%d", hex, kernel_on[k]);
@@ -1499,7 +1523,23 @@ static void hot_dispatch_voxel(CPU *c) { prey_native_hot_entry(c, 1); }
 static void hot_dispatch_dsp(CPU *c) { prey_native_hot_entry(c, 2); }
 static void hot_dispatch_wrapper(CPU *c) { prey_native_hot_entry(c, 3); }
 static void hot_dispatch_nav(CPU *c) { prey_native_hot_entry(c, 4); }
+static void hot_dispatch_ids(CPU *c) { mesh_entry(c, 0); }
+static void hot_dispatch_closest(CPU *c) { mesh_entry(c, 1); }
+static void hot_dispatch_pak_ctr(CPU *c) { pak_entry(c, PAK_KIND_CTR); }
+static void hot_dispatch_pak_crc(CPU *c) { pak_entry(c, PAK_KIND_CRC); }
+static void hot_dispatch_pak_raw(CPU *c) { pak_entry(c, PAK_KIND_RAW); }
+static void hot_dispatch_mat_name(CPU *c) { mat_entry(c, MAT_KIND_NAME); }
+static void hot_dispatch_mat_find(CPU *c) { mat_entry(c, MAT_KIND_FIND); }
 void (*prey_native_block(uint64_t target))(CPU *) {
+    if (target == PATH_WALK) return path_walk_entry;
+    if (target == PATH_INSERT) return path_insert_entry;
+    if (target == PAK_CTR) return hot_dispatch_pak_ctr;
+    if (target == PAK_CRC) return hot_dispatch_pak_crc;
+    if (target == PAK_RAW) return hot_dispatch_pak_raw;
+    if (target == MAT_NAME) return hot_dispatch_mat_name;
+    if (target == MAT_FIND) return hot_dispatch_mat_find;
+    if (target == MESH_IDS) return hot_dispatch_ids;
+    if (target == MESH_CLOSEST) return hot_dispatch_closest;
     if (target == HOT_SPAN_ENTRY) return hot_dispatch_span;
     if (target == HOT_VOXEL_ENTRY) return hot_dispatch_voxel;
     if (target == HOT_DSP_ENTRY) return hot_dispatch_dsp;
@@ -1539,6 +1579,11 @@ static inline int native_use(unsigned k) {
     return kernel_on[k];
 }
 void prey_native_hot_entry(CPU *c, unsigned kind) {
+    if (kind == 7) { path_walk_entry(c); return; }
+    if (kind == 8) { path_insert_entry(c); return; }
+    if (kind == 5 || kind == 6) { mesh_entry(c, kind == 6); return; }
+    if (kind >= 9 && kind <= 11) { pak_entry(c, kind - 9); return; }
+    if (kind == 12 || kind == 13) { mat_entry(c, kind - 12); return; }
     if (native_testing) {
         uint64_t va = kind == 0 ? HOT_SPAN_ENTRY : kind == 1 ? HOT_VOXEL_ENTRY :
                       kind == 2 ? HOT_DSP_ENTRY : kind == 3 ? HOT_DSP_WRAPPER_ENTRY : HOT_NAV_JOB_ENTRY;

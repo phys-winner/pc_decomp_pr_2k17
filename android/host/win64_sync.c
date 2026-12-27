@@ -35,7 +35,8 @@ static _Thread_local unsigned once_callback_depth;
 
 static _Noreturn void sync_stop(const char *detail,int error){fprintf(stderr,"STOP Win64 sync %s error=%d\n",detail,error);exit(73);}
 static uint64_t sync_error(uint32_t code){win64_set_error(code);return 0;}
-static pid_t current_tid(void){return (pid_t)syscall(SYS_gettid);}
+/* libc keeps the id: no system call for every acquire and every release. */
+static pid_t current_tid(void){return gettid();}
 static void store_word(uint64_t address,uint64_t value){memcpy(win64_pointer(address,8,1),&value,8);}
 static uint64_t load_word(uint64_t address){uint64_t value;memcpy(&value,win64_pointer(address,8,1),8);return value;}
 static void condition_init(pthread_cond_t *condition) {
@@ -43,9 +44,13 @@ static void condition_init(pthread_cond_t *condition) {
     if(pthread_condattr_init(&attr)||pthread_condattr_setclock(&attr,CLOCK_MONOTONIC)||pthread_cond_init(condition,&attr))sync_stop("native condition initialization",0);
     pthread_condattr_destroy(&attr);
 }
+/* Under sync_mutex.  States live forever, so the last state of a slot can only be right or belong to another address. */
+static srw_state *srw_recent[256];
 static srw_state *get_srw(uint64_t address) {
     uint64_t word=load_word(address);
-    for(srw_state *s=srw_states;s;s=s->next)if(s->address==address)return s;
+    srw_state **recent=&srw_recent[(address*UINT64_C(0x9E3779B97F4A7C15))>>56];
+    if(*recent&&(*recent)->address==address)return *recent;
+    for(srw_state *s=srw_states;s;s=s->next)if(s->address==address)return *recent=s;
     if(word)sync_stop("unregistered nonzero SRW lock",87);
     srw_state *s=calloc(1,sizeof(*s));if(!s)sync_stop("SRW metadata allocation",8);
     s->address=address;condition_init(&s->changed);s->next=srw_states;srw_states=s;return s;
@@ -175,6 +180,26 @@ static uint64_t execute_once(CPU *cpu,uint64_t address,uint64_t function,uint64_
     pthread_cond_broadcast(&s->changed);pthread_mutex_unlock(&sync_mutex);
     if(success&&output)store_word(output,context);return success!=0;
 }
+/* The SRW lock calls of win64_sync_call without its walk through the names. */
+static int srw_fast(CPU *cpu,int shared,int release,int attempt) {
+    pthread_mutex_lock(&sync_mutex);srw_state *s=get_srw(cpu->rcx);
+    if(release)srw_release(s,shared);else cpu->rax=(uint64_t)srw_acquire(s,shared,attempt);
+    pthread_mutex_unlock(&sync_mutex);return 1;
+}
+static int fast_acquire_exclusive(CPU *cpu) {return srw_fast(cpu,0,0,0);}
+static int fast_acquire_shared(CPU *cpu) {return srw_fast(cpu,1,0,0);}
+static int fast_try_exclusive(CPU *cpu) {return srw_fast(cpu,0,0,1);}
+static int fast_try_shared(CPU *cpu) {return srw_fast(cpu,1,0,1);}
+static int fast_release_exclusive(CPU *cpu) {return srw_fast(cpu,0,1,0);}
+static int fast_release_shared(CPU *cpu) {return srw_fast(cpu,1,1,0);}
+int (*win64_sync_fast_import(const char *name))(CPU *) {
+    static const struct {const char *name;int (*fast)(CPU *);} table[]={
+        {"AcquireSRWLockExclusive",fast_acquire_exclusive},{"AcquireSRWLockShared",fast_acquire_shared},
+        {"TryAcquireSRWLockExclusive",fast_try_exclusive},{"TryAcquireSRWLockShared",fast_try_shared},
+        {"ReleaseSRWLockExclusive",fast_release_exclusive},{"ReleaseSRWLockShared",fast_release_shared}};
+    for(size_t i=0;i<sizeof(table)/sizeof(*table);++i)if(!strcmp(name,table[i].name))return table[i].fast;
+    return NULL;
+}
 int win64_sync_call(CPU *cpu,const char *name) {
     if(!strcmp(name,"SleepConditionVariableSRW")){cpu->rax=sleep_srw(cpu->rcx,cpu->rdx,(uint32_t)cpu->r8,(uint32_t)cpu->r9);return 1;}
     if(!strcmp(name,"SleepConditionVariableCS")){cpu->rax=sleep_critical(cpu,cpu->rcx,cpu->rdx,(uint32_t)cpu->r8);return 1;}
@@ -284,7 +309,9 @@ void win64_sync_self_test(void) {
     test_require(!test_api("SleepConditionVariableSRW",(uintptr_t)&f.cv,(uintptr_t)&f.srw,0,1)&&win64_get_error()==1460,"self-test shared condition timeout");
     test_api("ReleaseSRWLockShared",(uintptr_t)&f.srw,0,0,0);
     pthread_mutex_lock(&sync_mutex);
-    srw_state **sp=&srw_states;while((*sp)->address!=(uintptr_t)&f.srw)sp=&(*sp)->next;srw_state *srw=*sp;*sp=srw->next;pthread_cond_destroy(&srw->changed);free(srw);
+    srw_state **sp=&srw_states;while((*sp)->address!=(uintptr_t)&f.srw)sp=&(*sp)->next;srw_state *srw=*sp;*sp=srw->next;
+    for(unsigned i=0;i<256;++i)if(srw_recent[i]==srw)srw_recent[i]=NULL;
+    pthread_cond_destroy(&srw->changed);free(srw);
     cv_state **cp=&cv_states;while((*cp)->address!=(uintptr_t)&f.cv)cp=&(*cp)->next;cv_state *cv=*cp;*cp=cv->next;free(cv);
     once_state **op=&once_states;while((*op)->address!=(uintptr_t)&f.once)op=&(*op)->next;once_state *once=*op;*op=once->next;pthread_cond_destroy(&once->changed);free(once);
     pthread_mutex_unlock(&sync_mutex);win64_region_remove((uintptr_t)&f);win64_set_error(saved_error);

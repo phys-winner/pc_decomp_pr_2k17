@@ -39,6 +39,10 @@ struct SwapChainObject : Object {
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     VkSurfaceTransformFlagBitsKHR transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    VkSurfaceTransformFlagBitsKHR requested_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    bool prerotate = true;
+    std::atomic<bool> suboptimal{false};
+    uint64_t next_transform_check = 0;
     std::vector<VkImage> images;
     std::vector<VkSemaphore> rendered;
     VkSemaphore acquire[Gpu::FRAMES + 1] = {};
@@ -46,11 +50,13 @@ struct SwapChainObject : Object {
     std::atomic<bool> recreate{false};
     /* Swap chain images: the back buffer size (the compositor scales), or the window size when the
      * "Upscaling" row asks for FSR 1, which the presenter then draws from the back buffer. */
-    uint32_t out_width = 0, out_height = 0;
+    uint32_t out_width = 0, out_height = 0;     /* logical window coordinates */
+    uint32_t image_width = 0, image_height = 0; /* physical swapchain coordinates */
+    VkRect2D view{};      /* the picture in logical window coordinates; smaller than the window with black bars */
+    bool bars = false;
     int upscaler = 0;
     std::vector<VkImageView> views;
     VkImageView back_view = VK_NULL_HANDLE;
-    Texture* back_view_of = nullptr;
 };
 SwapChainObject* ui_chain(Resource* resource);
 SwapChainObject* ui_depth_chain(Resource* resource);

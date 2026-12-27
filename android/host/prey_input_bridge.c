@@ -431,6 +431,17 @@ void prey_fscommand(CPU *c) {
         c->rax = 0; c->rsp += 8; return;
     }
     if (!strcmp(cmd, "choiceOutput") || !strcmp(cmd, "onButtonPress")) fprintf(stderr, "PREY_CHOICE output %s\n", args);
+    /* The shared dialog closed on its first button: in play that is a door's question, see app.c. The in-game
+     * dialog (repair, not a door) sends the same; right before its onHide a movie names itself with portPauseMenu 0|N. */
+    static int dialog_confirmed, dialog_source;
+    if (!strcmp(cmd, "portPauseMenu")) dialog_source = args[0] && args[1] == '|' ? args[2] - '0' : 0;
+    else if (!strcmp(cmd, "onShow") || !strcmp(cmd, "onButtonPress"))
+        dialog_confirmed = !strcmp(cmd, "onButtonPress") && !strcmp(args, "0");
+    else if (!strcmp(cmd, "onHide") && dialog_confirmed) {
+        extern void prey_ui_dialog_confirmed(void);
+        dialog_confirmed = 0;
+        if (dialog_source != 4) prey_ui_dialog_confirmed();
+    }
     if (!strcmp(cmd, "portChoice")) {
         pthread_mutex_lock(&choice_mu);
         uint64_t now=split_millis();
@@ -547,6 +558,14 @@ void prey_fscommand(CPU *c) {
         atomic_fetch_and(&info_popups, ~1);
         c->rax = 0; c->rsp += 8; return;
     }
+    /* Mooncrash's ready room reports the end of its closing tween. */
+    if (!strcmp(cmd,"TutorialCloseComplete") && atomic_load(&tutorial_card_state) == 2) {
+        extern void prey_touch_instructions_menu(int active);
+        atomic_store(&tutorial_card_state, 0);
+        atomic_store(&tutorial_card_until, 0);
+        atomic_store(&tutorial_card_fence, 0);
+        prey_touch_instructions_menu(2);
+    }
     int popup = !strcmp(cmd,"TutorialOpen") || !strcmp(cmd,"TutorialClose") ? 1 :
                 !strcmp(cmd,"NoteOpen") || !strcmp(cmd,"NoteClose") ? 2 : 0;
     if (popup) {
@@ -591,7 +610,11 @@ void prey_fscommand(CPU *c) {
     }
     if (!strcmp(cmd,"UISoundPlay") && !strcmp(args,"Play_Transcribe_Abilities_Purchase"))
         prey_pt_event("neuromod_purchase","");
-    else if (!strcmp(cmd,"portLoad")) prey_pt_event("load_start","");
+    else if (!strcmp(cmd,"portLoad")) {
+        extern void prey_ui_load_started(void); /* a door opens no backdrop movie (prey_bink.c) */
+        prey_ui_load_started();
+        prey_pt_event("load_start","");
+    }
     else if (!strcmp(cmd,"portLoadEnd")) {
         prey_pt_event("load_end","loadingStop");
         c->rax = 0;

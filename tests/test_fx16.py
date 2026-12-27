@@ -222,6 +222,9 @@ def native_replay(tmp_path, trace, before, ui29=False):
     popup = bridge[start:end]
     if not before:
         popup = block(bridge, 'if (!strcmp(cmd,"portTutorialCardClosed")') + '\n' + popup
+        done = 'if (!strcmp(cmd,"TutorialCloseComplete")'
+        if done in bridge:
+            popup = block(bridge, done) + '\n' + popup
     rows = ',\n'.join('{%du,%du,%s,%s}' % (t, f, json.dumps(cmd), json.dumps(arg))
                      for t, f, cmd, arg in trace)
     freshness = 'tutorial_card_state' in bridge
@@ -238,16 +241,17 @@ static int prey_info_popups(void){return atomic_load(&info_popups);}
 #define JNIEXPORT
 #define JNICALL
 typedef void JNIEnv;typedef void *jclass;typedef int jint;
-static uint64_t now,ui_pause_until[6],ui_frame_serial;
+static uint64_t now,ui_pause_until[6],ui_closing_until,ui_frame_serial;
 static uint64_t touch_millis(void){return now;}
 static int32_t ui_cursor_count=-1;
-static int ui_world_hold=1,ui_play_seen=1,ui_modal;
+static int ui_world_hold=1,ui_play_seen=1,ui_modal;static uint32_t ui_load;
 static atomic_int info_popups;
 static atomic_int tutorial_card_state;
 static atomic_uint_fast64_t tutorial_card_until,tutorial_card_fence;
 static uint64_t split_millis(void){return now;}
 static uint64_t prey_touch_present_serial(void){return ui_frame_serial;}
 ''' + popup_query + r'''
+static int prey_reset_card(void){return 0;}
 static unsigned prey_any_key_prompts(void){return 0;}
 static int touch_context(void){return 0;}
 static void input_poll_ownership(void){}
@@ -321,6 +325,22 @@ def test_popup_freshness_and_close_are_bounded_by_one_present(tmp_path):
     native_replay(tmp_path, trace, False)
 
 
+def test_ready_room_card_ends_with_its_closing_tween(tmp_path):
+    """Mooncrash's ready room sends TutorialCloseComplete; the lease ran on for another second."""
+    native_replay(tmp_path, [
+        [10, 40, 'TutorialOpen', ''],
+        [5000, 200, 'TutorialClose', ''],
+        [5400, 210, '#check', '0'],
+        [5500, 212, 'TutorialOpen', ''],           # opened again: the old tween's end is not a close
+        [5500, 212, 'TutorialCloseComplete', ''],
+        [5510, 213, '#check', '0'],
+        [6000, 220, 'TutorialClose', ''],
+        [6500, 230, '#check', '0'],
+        [6510, 230, 'TutorialCloseComplete', ''],
+        [6530, 231, '#check', '1'],
+    ], False)
+
+
 @pytest.mark.parametrize('edition', ['base', 'whiplash'])
 @pytest.mark.parametrize('schedule', ['interrupted', 'suspended'])
 def test_ui28_rejected_by_interrupted_schedules(tmp_path, movies, edition, schedule):
@@ -343,7 +363,7 @@ def test_expiry_and_heartbeat_log_in_state_order(tmp_path):
 #include <atomic>
 #include <chrono>
 #include <thread>
-static uint64_t now,ui_pause_until[6],ui_frame_serial;
+static uint64_t now,ui_pause_until[6],ui_closing_until,ui_frame_serial;
 static uint64_t touch_millis(){return now;}
 static std::atomic<bool> logging(false),attempt(false),renewed(false);
 static std::atomic<int> sequence[8],count(0);
@@ -397,7 +417,7 @@ def test_hidden_list_cannot_clear_card_timeout_present_fence(tmp_path):
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
-static uint64_t now,ui_pause_until[6],ui_frame_serial;
+static uint64_t now,ui_pause_until[6],ui_closing_until,ui_frame_serial;
 static uint64_t touch_millis(void){return now;}
 ''' + funcs + r'''
 int main(void){
@@ -437,7 +457,7 @@ def test_renewal_preserves_other_movies_accepted_present(tmp_path, reverse, ui29
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
-static uint64_t now,ui_pause_until[6],ui_frame_serial=40;
+static uint64_t now,ui_pause_until[6],ui_closing_until,ui_frame_serial=40;
 static uint64_t touch_millis(void){return now;}
 ''' + funcs + '\n#define FIRST ' + str(2 if reverse else 0) + r'''
 int main(void){
@@ -480,7 +500,7 @@ def test_clear_racing_fence_retirement_cannot_resurrect_deadline(tmp_path):
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
-static uint64_t now,ui_pause_until[6],ui_frame_serial=40;
+static uint64_t now,ui_pause_until[6],ui_closing_until,ui_frame_serial=40;
 static uint64_t touch_millis(void){return now;}
 static int touch_pause_frame_pending(void);
 static int interrupt_clear;

@@ -79,3 +79,22 @@ def test_check_never_writes(tmp_path,monkeypatch):
     assert path.read_text()==text
     assert fix.repair_tree(tmp_path,'base')==(1,1)
     assert fix.repair_tree(tmp_path,'base',check=True)==(0,0)
+
+
+# Pointers that other threads read without the lock, and "limit, then pointer" reads of the lock-free lists.
+# Plain, they let a cull job take the old bytes of a node's data for a render object (freeze after a level change).
+ORDERED_POINTERS = {
+    'base': {'000180207253':'wr64', '0001801F9306':'wr64', '000180ED7FA1':'wr64', '000180EE4EE3':'wr64',
+             '000180EE31A0':'rd32', '000180EE36D2':'rd32', '000180EE91AC':'rd32', '000180DBD448':'rd32'},
+    'whiplash': {'0001802206A3':'wr64', '000180212706':'wr64', '000180EFB721':'wr64', '000180F08993':'wr64',
+                 '000180F06C50':'rd32', '000180F07182':'rd32', '000180F0CB6C':'rd32', '000180DDC168':'rd32'}}
+
+
+@pytest.mark.parametrize('edition', sorted(ORDERED_POINTERS))
+def test_shared_pointers_are_cataloged_and_ordered(edition):
+    sites = fix.catalog(edition)
+    for va, helper in ORDERED_POINTERS[edition].items():
+        assert sites[va]['helper'] == helper
+        code = 'wr64((c->r14), (uint64_t)(c->rbx));' if helper == 'wr64' else 'SET32(c->rax, rd32((c->rcx + 4)));'
+        out, n = fix.transform('#include "cpu64.h"\n' + line(va, code, sites[va]['asm']), {va: sites[va]})
+        assert n == 1 and helper + ('_rel(' if helper == 'wr64' else '_acq(') in out

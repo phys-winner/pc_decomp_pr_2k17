@@ -530,7 +530,9 @@ final class TouchControls extends View implements SensorEventListener {
             if (x >= 0 && x <= 1 && y >= 0 && y <= 1) { customX[i] = x; customY[i] = y; }
             else customX[i] = customY[i] = Float.NaN;
             customSize[i] = floatPref(l, "touchSize" + name, Float.NaN);
-            hidden[i] = l.getBoolean("touchHidden" + name, TouchLayout.HIDDEN[i]);
+            // Up to 0.2-dev the camera was shown by default and saved no flag for it: a player who had moved it keeps it.
+            boolean kept = i == TouchLayout.SCREENSHOT && !Float.isNaN(customX[i]);
+            hidden[i] = l.getBoolean("touchHidden" + name, TouchLayout.HIDDEN[i] && !kept);
         }
         if (output) Log.i("PreyPort", "PREY_TOUCH_ANCHORS pause=" + anchorSource(TouchLayout.PAUSE)
             + " tab=" + anchorSource(TouchLayout.TAB));
@@ -832,7 +834,9 @@ final class TouchControls extends View implements SensorEventListener {
             else e.putFloat("touchX" + name, customX[i]).putFloat("touchY" + name, customY[i]);
             if (Float.isFinite(customSize[i])) e.putFloat("touchSize" + name, customSize[i]);
             else e.remove("touchSize" + name);
-            if (hidden[i] == TouchLayout.HIDDEN[i]) e.remove("touchHidden" + name);
+            // A moved camera always gets its flag: without one it counts as moved in an older version, see reloadSettings().
+            boolean flag = i == TouchLayout.SCREENSHOT && !Float.isNaN(customX[i]);
+            if (hidden[i] == TouchLayout.HIDDEN[i] && !flag) e.remove("touchHidden" + name);
             else e.putBoolean("touchHidden" + name, hidden[i]);
         }
         e.apply();
@@ -1475,7 +1479,7 @@ final class TouchControls extends View implements SensorEventListener {
             return slots;
         }
         int[] items = {TouchInput.FLASHLIGHT, TouchInput.SCOPE, TouchInput.INVENTORY, TouchInput.MAP,
-            TouchInput.QUICKSAVE, TouchInput.QUICKLOAD, SETTINGS, EDITOR};
+            TouchInput.QUICKSAVE, TouchInput.QUICKLOAD, SETTINGS, EDITOR, SCREENSHOT};
         int count = 0;
         for (int item : items) if (actionAvailable(item)) items[count++] = item;
         return Arrays.copyOf(items, count);
@@ -1490,6 +1494,7 @@ final class TouchControls extends View implements SensorEventListener {
         case TouchInput.QUICKLOAD: return TouchIcons.LOAD;
         case SETTINGS: return TouchIcons.SETTINGS;
         case EDITOR: return TouchIcons.LAYOUT;
+        case SCREENSHOT: return TouchIcons.CAMERA;
         default: return 0;
         }
     }
@@ -1508,6 +1513,7 @@ final class TouchControls extends View implements SensorEventListener {
         case TouchInput.QUICKLOAD: return full ? text("Quick load", "Быстрая загрузка") : text("Load", "Загр.");
         case SETTINGS: return full ? text("Port settings", "Настройки порта") : text("Port", "Порт");
         case EDITOR: return full ? text("Touch layout", "Раскладка кнопок") : text("Layout", "Раскл.");
+        case SCREENSHOT: return full ? ScreenshotCapture.label() : text("Photo", "Снимок");
         default: return "";
         }
     }
@@ -1532,7 +1538,8 @@ final class TouchControls extends View implements SensorEventListener {
     /** Radius of the item icons: the middle of each sector's usable depth. */
     private float pieRing() { return pieR * .70f; }
     private float pieRadius(int count) {
-        return Math.min((count > 5 ? 128 : 118) * dp * Math.max(1, layoutScale), Math.min(height(), width()) * .45f);
+        // Nine captions at 140 have the room of eight at 128.
+        return Math.min((pieKind == PIE_ACTIONS && count > 8 ? 140 : count > 5 ? 128 : 118) * dp * Math.max(1, layoutScale), Math.min(height(), width()) * .45f);
     }
     /** Caption room in a sector: the chord at the inner edge of a caption under the top icon. */
     private float pieCaptionWidth(int count) {
@@ -1559,8 +1566,13 @@ final class TouchControls extends View implements SensorEventListener {
         if (pieSticky) next = TouchLayout.pieHit(x, y, pieX, pieY, pieR * .36f, pieR, pieItems.length);
         else {
             if (Math.hypot(x - pieStartX, y - pieStartY) > 12 * dp) pieDragged = true;
-            // Marking-menu direction from the finger, wherever the clamped pie is drawn.
-            next = pieDragged ? TouchLayout.sector(x - pieStartX, y - pieStartY, pieItems.length, 24 * dp) : -1;
+            // Marking-menu direction from the finger. An edge pushes the pie away from it (More always does):
+            // then the item drawn under the finger counts, and past the rim the direction from the pie's centre.
+            // Within 24 dp of its start the finger chooses nothing: a tap that slips, or a way back.
+            boolean pushed = Math.hypot(pieX - pieStartX, pieY - pieStartY) > 24 * dp;
+            next = Math.hypot(x - pieStartX, y - pieStartY) < 24 * dp ? -1 :
+                pushed ? TouchLayout.sector(x - pieX, y - pieY, pieItems.length, pieR * .36f) :
+                TouchLayout.sector(x - pieStartX, y - pieStartY, pieItems.length, 24 * dp);
         }
         if (next < 0) next = -1;
         if (next != pieSelected) {
@@ -1587,6 +1599,7 @@ final class TouchControls extends View implements SensorEventListener {
         haptic(HapticFeedbackConstants.VIRTUAL_KEY);
         if (item == SETTINGS) { release(); host.portSettings(); return; }
         if (item == EDITOR) { release(); host.editLayout(); return; }
+        if (item == SCREENSHOT) { ScreenshotCapture.request(); return; }
         if (item == TouchInput.SCOPE) {
             Log.i("PreyPort", "PREY_TOUCH_SCOPE toggle_scope key=" + scopeBinding);
             GameActivity.nativePulseBinding(scopeBinding, buttons, 0);

@@ -784,6 +784,12 @@ def lift(dll: Path, outdir: Path, split: int, edition="base", jobs=None) -> None
     # Audited polling loads/unlocks: preserve guest CFG and PGO function hashes.
     import fix_spin_acquire
     fix_spin_acquire.repair_tree(outdir, edition)
+    import fix_list_growth
+    fix_list_growth.repair_tree(outdir, edition)
+    import fix_view_lists
+    fix_view_lists.repair_tree(outdir, edition)
+    import fix_mesh_list_lock
+    fix_mesh_list_lock.repair_tree(outdir, edition)
     import fix_zero_stride_guard
     fix_zero_stride_guard.repair_tree(outdir, edition)
     import fix_pmaddwd

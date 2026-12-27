@@ -32,7 +32,9 @@
 #define LOAD(x) atomic_load_explicit(&(x), memory_order_relaxed)
 #define ADD(x,v) atomic_fetch_add_explicit(&(x), (v), memory_order_relaxed)
 
-typedef struct { uint64_t count[4], ns[4], bytes, cpu[2]; clockid_t clocks[2]; } Counters;
+static void token(char *text);
+#include "prey_pak_readers.inc"
+typedef struct { uint64_t count[4], ns[4], bytes, cpu[2]; clockid_t clocks[2]; PakReader readers[PAK_READERS]; } Counters;
 typedef struct { uint64_t ns, serial, event; int scene; int hitch_extra; uint32_t hitch_files;
     char hitch_f1[96], hitch_f2[96], hitch_bnk[96], hitch_world[96]; Counters totals; } Frame;
 typedef struct { uint64_t id, ns; int loading; char label[96]; } Event;
@@ -59,6 +61,7 @@ static uint64_t clock_ns(clockid_t clock) {
     return clock_gettime(clock,&t) == 0 ? (uint64_t)t.tv_sec * SECOND + t.tv_nsec : UNKNOWN;
 }
 uint64_t prey_pt_now(void) { return clock_ns(CLOCK_MONOTONIC); }
+void (*prey_pak_reporter)(const char *); /* set by prey_pak_fast.inc of the running edition */
 void prey_pt_role(unsigned role, pthread_t thread) {
     clockid_t id;
     if (role < 2 && !pthread_getcpuclockid(thread, &id))
@@ -73,6 +76,7 @@ void prey_pt_pak(uint64_t bytes, uint64_t ns) {
     ADD(pak_bytes, bytes);
     ADD(durations[3], ns);
     ADD(counts[3], 1);
+    pak_reader_add(0, bytes, ns);
 }
 
 /* debug.prey.hitchfiles=0 disables the extra PREY_HITCH fields. Default on.
@@ -96,7 +100,6 @@ static HitchSlot hitch_slots[HITCH_SLOTS];
 static char hitch_last[2][96], hitch_bnk[96], hitch_world[96];
 static uint32_t hitch_count, hitch_used;
 static uint64_t hitch_world_ns, hitch_window;
-static void token(char *text);
 static atomic_flag hitch_lock = ATOMIC_FLAG_INIT;
 static void hitch_acquire(void) {
     while (atomic_flag_test_and_set_explicit(&hitch_lock, memory_order_acquire)) {}
@@ -153,6 +156,13 @@ void prey_pt_note_file(const char *path, uint64_t dur_ns) {
     }
     if (hitch_is_bnk(stored)) hitch_bnk_name(hitch_bnk, sizeof hitch_bnk, stored);
     hitch_release();
+}
+/* fread on a pack: the game's own threads, mostly Main. Not in pak=, which
+ * stays the ReadFile total. */
+int prey_pt_fread_on(void) { return hitch_files_on(); }
+void prey_pt_fread(const char *pack, uint64_t bytes, uint64_t ns) {
+    pak_reader_add(1, bytes, ns);
+    prey_pt_note_file(pack, ns);
 }
 void prey_pt_world_label(const char *label) {
     /* This signal must also run when hitch-file diagnostics are disabled. */
@@ -321,6 +331,10 @@ void prey_pt_event(const char *kind, const char *detail) {
     pthread_mutex_unlock(&event_lock);
     if (!strcmp(kind,"load_start") || !strcmp(kind,"load_end")) memory_sample(kind);
     if (!strcmp(kind,"load_end")) {
+        extern void prey_pathcache_report(const char *) __attribute__((weak));
+        if (prey_pathcache_report) prey_pathcache_report("load_end");
+        void (*pak)(const char *) = __atomic_load_n(&prey_pak_reporter, __ATOMIC_ACQUIRE);
+        if (pak) pak("load_end");
         extern void prey_io_scan_report(void) __attribute__((weak));
         if (prey_io_scan_report) prey_io_scan_report();
     }
@@ -343,6 +357,7 @@ static Counters snapshot(void) {
         c.clocks[i]=id;
         c.cpu[i]=id ? clock_ns(id) : UNKNOWN;
     }
+    pak_readers_snapshot(c.readers);
     return c;
 }
 static Frame sample(uint64_t ns,uint64_t serial) {
@@ -473,6 +488,8 @@ static void row(const char *tag,const Frame *f,const Counters *base,double fps,
                 " files=%" PRIu32 " file1=%s file2=%s bnk=%s ev_world=%s",
                 f->hitch_files, f->hitch_f1[0]?f->hitch_f1:"-", f->hitch_f2[0]?f->hitch_f2:"-",
                 f->hitch_bnk[0]?f->hitch_bnk:"-", f->hitch_world[0]?f->hitch_world:"none");
+        used=strlen(line);
+        pak_readers_text(line+used, sizeof line-used, c->readers, base->readers);
     }
     write_row(line);
 }

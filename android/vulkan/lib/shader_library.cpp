@@ -86,6 +86,12 @@ class Library {
             || !r.raw || r.raw > 64 * 1024 * 1024) return {};
         auto& weak = decoded[key];
         if (auto live = weak.lock()) return live;
+        auto out = decode(r);
+        if (out) weak = out;
+        return out;
+    }
+
+    std::shared_ptr<const Compiled> decode(const Record& r) const {
         std::vector<uint8_t> raw(r.raw);
         uLongf nbytes = raw.size();
         if (uncompress(raw.data(), &nbytes, data + r.offset, r.compressed) != Z_OK || nbytes != raw.size()) return {};
@@ -100,7 +106,7 @@ class Library {
         uint32_t dxbc, n;
         uint64_t h;
         auto out = std::make_shared<Compiled>();
-        if (!take(&dxbc, 4) || dxbc != size || !take(&h, 8) || h != second ||
+        if (!take(&dxbc, 4) || dxbc != r.dxbc || !take(&h, 8) || h != r.second ||
             !take(&out->stage, 4) || !take(&out->input_mask, 4) || !take(&out->output_mask, 4) ||
             !take(&out->patch_vertices, 4) || !take(&n, 4) || n > 4096) return {};
         static_assert(sizeof(Compiled::Binding) == 12);
@@ -111,22 +117,58 @@ class Library {
         if (!take(&n, 4) || !n || size_t(end - p) != size_t(n) * 4) return {};
         out->spirv.resize(n);
         if (!take(out->spirv.data(), size_t(n) * 4) || out->spirv[0] != 0x07230203) return {};
-        weak = out;
         return out;
     }
 
 public:
     ~Library() { if (mapping != MAP_FAILED) munmap(mapping, mapped_length); }
+    /* Keys, sizes and places of all shaders this device reads. */
+    uint64_t id() {
+        ready();
+        if (!data) return 0;
+        uint64_t sum = 0xcbf29ce484222325ull, word;
+        for (const Index& index : {base, delta})
+            for (size_t at = 0; at < size_t(index.count) * sizeof(Record); at += 8) {
+                memcpy(&word, data + index.offset + at, 8);
+                sum = (sum ^ word) * 0x100000001b3ull;
+                sum ^= sum >> 32;
+            }
+        return sum;
+    }
+    std::shared_ptr<const Compiled> get(uint64_t key) {
+        ready();
+        Record r;
+        if (!data || (!find(delta, key, r) && !find(base, key, r)) || r.offset > length || r.compressed > length - r.offset
+            || !r.raw || r.raw > 64 * 1024 * 1024) return {};
+        {
+            std::lock_guard lock(mutex);
+            auto known = decoded.find(key);
+            if (known != decoded.end()) if (auto live = known->second.lock()) return live;
+        }
+        return decode(r);   /* a background worker: never hold up the game's own look-up for the time of an inflate */
+    }
     std::shared_ptr<const Compiled> get(uint64_t key, uint64_t second, size_t size) {
-        std::call_once(initialized, [&] {
-            if (!open()) { data = nullptr; log("RDVK_SHADER_LIBRARY unavailable"); }
-        });
+        ready();
         std::lock_guard lock(mutex);
         auto value = lookup(key, second, size);
         if (value) ++hits; else ++misses;
         if (!value || (hits + misses) % 50 == 0)
             log("RDVK_SPIRV_STATS hits=%llu misses=%llu", (unsigned long long)hits, (unsigned long long)misses);
         return value;
+    }
+
+private:
+    void ready() {
+        std::call_once(initialized, [&] {
+            if (!open()) {
+                data = nullptr;
+                log("RDVK_SHADER_LIBRARY unavailable");
+#ifndef PREY_SHADER_MODS
+                /* No compiler in this build: every shader would be missing and the picture black for good. */
+                stop("the shader library of this APK cannot be used (repacked or damaged APK?)");
+#endif
+            }
+        });
     }
 };
 }
@@ -147,8 +189,8 @@ std::vector<uint8_t> read_shader_asset(const char* name) {
     return result;
 }
 
-std::shared_ptr<const Compiled> lookup_shader(uint64_t key, uint64_t second, size_t size) {
-    static Library library;
-    return library.get(key, second, size);
-}
+static Library& shader_library() { static Library library; return library; }
+std::shared_ptr<const Compiled> lookup_shader(uint64_t key, uint64_t second, size_t size) { return shader_library().get(key, second, size); }
+std::shared_ptr<const Compiled> lookup_shader(uint64_t key) { return shader_library().get(key); }
+uint64_t shader_library_id() { return shader_library().id(); }
 }

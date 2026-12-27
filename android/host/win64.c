@@ -1494,20 +1494,21 @@ static unsigned import_flags(const char *dll) {
 }
 
 static int import_chain(CPU *c, const char *dll, const char *name, unsigned flags, unsigned start, unsigned *handled) {
-    if (!strcasecmp(dll,"GfeSDK.dll") && !strncmp(name,"NVGSDK_",7)) {
-        /* GFE is absent on Android. Never create a handle or queue callbacks.
-         * Negative NVGSDK return values take the caller's unavailable path. */
-        if (!strcmp(name,"NVGSDK_Create") && c->rcx) wr64(c->rcx,0);
-        c->rax=(uint32_t)(int32_t)-1022;
-        *handled=0; c->rsp+=8; return 1;
-    }
-    if (prey_platform_import(c, dll, name)) { *handled = 0; c->rsp += 8; return 1; }
     const int crt=(flags&IMPORT_CRT)!=0, kernel=(flags&IMPORT_KERNEL)!=0, user=(flags&IMPORT_USER)!=0;
     unsigned step=start;
 #define IMPORT_DONE do { *handled=step; c->rsp+=8; return 1; } while (0)
 #define IMPORT_STEP(n) /* fallthrough */ case n: step=n;
     switch (start) {
     IMPORT_STEP(0)
+    /* A later cached step means both providers declined this DLL/name. */
+    if (!strcasecmp(dll,"GfeSDK.dll") && !strncmp(name,"NVGSDK_",7)) {
+        /* GFE is absent on Android. Never create a handle or queue callbacks.
+         * Negative NVGSDK return values take the caller's unavailable path. */
+        if (!strcmp(name,"NVGSDK_Create") && c->rcx) wr64(c->rcx,0);
+        c->rax=(uint32_t)(int32_t)-1022;
+        IMPORT_DONE;
+    }
+    if (prey_platform_import(c, dll, name)) IMPORT_DONE;
     if (crt && !strcmp(name,"powf")) {
         if (!win64_stdio_call(c,name) && !win64_math_call(c,name)) return 0;
         IMPORT_DONE;
@@ -1696,50 +1697,57 @@ static const PreyEditionDesc base_sleep_edition = {
 #define prey_edition() (&base_sleep_edition)
 #define log_flush_wait log_flush_wait_base
 #define prey_kick_idle_render prey_kick_idle_render_base
-#define yield_sleep_on yield_sleep_on_base
-#define waitsleep_on waitsleep_on_base
-#define main_wait_sleep main_wait_sleep_base
 #define yieldprof_on yieldprof_on_base
 #define yield_sample yield_sample_base
 #define loading_wait_sleep loading_wait_sleep_base
 #define occlwait_on occlwait_on_base
-#define occlwait_yield_on occlwait_yield_on_base
 #define mono_ns mono_ns_base
 #define occlusion_wait occlusion_wait_base
 #define fast_sleep fast_sleep_base
-#define yield_streak yield_streak_base
-#define yield_last_ns yield_last_ns_base
 #define yield_sites yield_sites_base
 #define yield_sites_mutex yield_sites_mutex_base
 #define yield_sites_logged_ns yield_sites_logged_ns_base
 #include "prey_sleep.inc"
 #undef log_flush_wait
 #undef prey_kick_idle_render
-#undef yield_sleep_on
-#undef waitsleep_on
-#undef main_wait_sleep
 #undef yieldprof_on
 #undef yield_sample
 #undef loading_wait_sleep
 #undef occlwait_on
-#undef occlwait_yield_on
 #undef mono_ns
 #undef occlusion_wait
 #undef fast_sleep
-#undef yield_streak
-#undef yield_last_ns
 #undef yield_sites
 #undef yield_sites_mutex
 #undef yield_sites_logged_ns
 #undef prey_edition
 
 static int fast_thread_id(CPU *c) { c->rax=(uint32_t)gettid(); return 1; }   /* execute(), step 37 */
+static int more_fast_imports(void) {
+    static atomic_int state;    /* 1 = off, 2 = on */
+    int value=atomic_load_explicit(&state,memory_order_relaxed);
+    if (!value) {
+        char text[PROP_VALUE_MAX]={0};
+        __system_property_get("debug.prey.fastimports",text);
+        value=text[0]=='0'?1:2;
+        atomic_store_explicit(&state,value,memory_order_relaxed);
+        fprintf(stderr,"PREY_FAST_IMPORTS on=%d\n",value-1);
+    }
+    return value==2;
+}
 static fast_import_fn fast_import_for(const char *name,unsigned flags,unsigned step) {
     fast_import_fn f=NULL;
     /* The step is where the chain answered, so each handler below is that step's own body. */
     if ((flags&IMPORT_CRT) && step==25 && !strcmp(name,"tolower")) return win64_locale_fast_tolower;
     if ((flags&IMPORT_CRT) && step==25 && !strcmp(name,"toupper")) return win64_locale_fast_toupper;
     if ((flags&IMPORT_CRT) && step==26 && !strcmp(name,"_stricmp")) return win64_string_fast_stricmp;
+    /* debug.prey.fastimports=0: these four groups by name again, for comparisons. */
+    if (more_fast_imports()) {
+        if ((flags&IMPORT_CRT) && step==24 && (f=win64_stdio_fast_import(name))) return f;
+        if ((flags&IMPORT_CRT) && step==26 && (f=win64_string_fast_import(name))) return f;
+        if ((flags&IMPORT_CRT) && step==29 && (f=win64_math_fast_import(name))) return f;
+        if ((flags&IMPORT_KERNEL) && step==34 && (f=win64_sync_fast_import(name))) return f;
+    }
     if ((flags&IMPORT_USER) && step==32 && (!strcmp(name,"PeekMessageA") || !strcmp(name,"PeekMessageW")))
         return win64_window_fast_peek;
     if ((flags&IMPORT_KERNEL) && step==0 && !strcmp(name,"InterlockedPopEntrySList")) return prey_slist_fast_pop;
@@ -1816,14 +1824,16 @@ int win64_dispatch_import(CPU *c, const char *dll, const char *name) {
         return result;
     }
 #endif
-    if (e && atomic_load_explicit(&e->ready,memory_order_acquire)) {
+    if (e && atomic_load_explicit(&e->ready,memory_order_acquire)>0) {
         if (e->fast) { e->fast(c); c->rsp+=8; return 1; }
         unsigned handled;
         return import_chain(c,dll,name,e->flags,e->step,&handled);
     }
     unsigned flags=import_flags(dll),handled=0;
     int result=import_chain(c,dll,name,flags,0,&handled);
-    if (result && e && !atomic_load_explicit(&e->ready,memory_order_relaxed)) {
+    /* Several threads can make the first call at once: one of them (-1) fills the entry, the others only call. */
+    int empty=0;
+    if (result && e && atomic_compare_exchange_strong_explicit(&e->ready,&empty,-1,memory_order_relaxed,memory_order_relaxed)) {
         e->flags=flags; e->step=handled; e->fast=fast_import_for(name,flags,handled);
         atomic_store_explicit(&e->ready,1,memory_order_release);
     }
@@ -1835,7 +1845,7 @@ int win64_dispatch_import(CPU *c, const char *dll, const char *name) {
  * pops the return address exactly as win64_dispatch_import does. */
 fast_import_fn win64_import_fast(const char *dll, const char *name) {
     import_entry *e=import_slot(dll,name);
-    return e && atomic_load_explicit(&e->ready,memory_order_acquire) ? e->fast : NULL;
+    return e && atomic_load_explicit(&e->ready,memory_order_acquire)>0 ? e->fast : NULL;
 }
 
 int win64_dispatch_dynamic(CPU *c,uint64_t address) {

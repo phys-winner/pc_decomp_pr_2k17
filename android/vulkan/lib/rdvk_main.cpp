@@ -3,6 +3,7 @@
  *
  * The device is created once at the guest's first D3D11/DXGI call. */
 #include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -10,10 +11,12 @@
 #include <mutex>
 #include <strings.h>
 #include <utility>
+#include <dlfcn.h>
 #include <sys/system_properties.h>
 #include "context.h"
 #include "geometry.h"
 #include "pipeline.h"
+#include "prebuild_guard.h"
 #include "present.h"
 #include "rdvk.h"
 #include "stability.h"
@@ -51,10 +54,18 @@ void note_present() { presented_once.store(true, std::memory_order_relaxed); }
     fprintf(stderr, "STOP rdvk %s\n", line);
     fflush(stderr);
     guard_fatal();
+    /* Before the first frame the player saw only black: the launcher says why. It does not offer another renderer
+     * for it: what the driver refuses goes through renderer_failure (vk_check, ensure_device, present). */
+    auto report = reinterpret_cast<void (*)(const char*)>(dlsym(RTLD_DEFAULT, "prey_start_stopped"));
+    if (report && !any_present()) report(line);
     _Exit(73);
 }
 
 [[noreturn]] void renderer_failure(bool device_lost, const char* format, ...) {
+    /* A lost device can reach the render thread and the queue thread together: one report. The second
+     * thread leaves by itself only if the first one is stuck. */
+    static std::recursive_timed_mutex reporting;
+    (void)reporting.try_lock_for(std::chrono::seconds(10));
     char line[480];
     va_list args;
     va_start(args, format);
@@ -62,6 +73,7 @@ void note_present() { presented_once.store(true, std::memory_order_relaxed); }
     va_end(args);
     if (host && host->log) host->log(line);
     fprintf(stderr, "STOP rdvk renderer failure (%s): %s\n", device_lost ? "device lost" : "did not start", line);
+    if (device_lost) pipeline_cache_drop();
     fflush(stderr);
     guard_fatal();
     if (device_lost && !strstr(line, "TIMEOUT")) diag_failure(Diag::Lost, line, VK_ERROR_DEVICE_LOST);
@@ -124,6 +136,15 @@ void ensure_device() {
     std::call_once(once, [] {
         if (!gpu.init())
             renderer_failure(false, "Vulkan device initialisation failed: %s", last_gpu_line()[0] ? last_gpu_line() : "see the driver diagnostics");
+        /* The shader library has variants for these alignments of storage buffers only (tools/build_shaderlib.py).
+         * A GPU in between uses the next stricter one, here and in the views; without a variant nothing is drawn. */
+        for (VkDeviceSize variant : {4, 16, 64, 256})
+            if (gpu.caps.min_storage_offset <= variant) {
+                if (gpu.caps.min_storage_offset != variant)
+                    log("RDVK_STORAGE_ALIGNMENT device=%llu used=%llu", (unsigned long long)gpu.caps.min_storage_offset, (unsigned long long)variant);
+                gpu.caps.min_storage_offset = variant;
+                break;
+            }
         objects_init();
         g_ctx.init();
         pipeline_cache_init();
@@ -199,7 +220,7 @@ int import_entry(CPU* c, const char* dll, const char* name) {
     stop("unimplemented export %s!%s (return 0x%llx)", dll, name, (unsigned long long)rd64(c->rsp));
 }
 
-void clean_exit() { pipeline_cache_save(); guard_clean_exit(); }
+void clean_exit() { pipeline_cache_save(); prebuild_guard::leave(); guard_clean_exit(); }
 const rdvk_library library = {RDVK_ABI, sizeof(rdvk_library), init, com_dispatch, import_entry, clean_exit, screenshot_retire};
 }  // namespace
 

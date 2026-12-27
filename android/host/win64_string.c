@@ -321,6 +321,22 @@ static uint64_t duplicate(uint64_t source,unsigned width) {
 int win64_string_fast_stricmp(CPU *c) {
     c->rax=(uint32_t)compare(c->rcx,c->rdx,SIZE_MAX,1,1);return 1;
 }
+/* strstr of chain step 26.  An empty needle gives the haystack, as there. */
+static int fast_strstr(CPU *c) {
+    c->rax=(uint64_t)(uintptr_t)strstr(win64_string_a(c->rcx),win64_string_a(c->rdx));return 1;
+}
+static int fast_strchr(CPU *c) {
+    c->rax=(uint64_t)(uintptr_t)strchr(win64_string_a(c->rcx),(int)(c->rdx&255));return 1;
+}
+static int fast_strrchr(CPU *c) {
+    c->rax=(uint64_t)(uintptr_t)strrchr(win64_string_a(c->rcx),(int)(c->rdx&255));return 1;
+}
+int (*win64_string_fast_import(const char *name))(CPU *) {
+    if(!strcmp(name,"strstr"))return fast_strstr;
+    if(!strcmp(name,"strchr"))return fast_strchr;
+    if(!strcmp(name,"strrchr"))return fast_strrchr;
+    return NULL;
+}
 int win64_string_call(CPU *c,const char *name) {
     if(!strcmp(name,"_stricmp")||!strcmp(name,"_strnicmp")||!strcmp(name,"strncmp")||!strcmp(name,"wcscmp")||
        !strcmp(name,"_wcsicmp")||!strcmp(name,"_wcsnicmp")) {

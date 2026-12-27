@@ -52,12 +52,13 @@ layout(constant_id = 5) const bool s_preserve_alpha = false;
 
 layout(constant_id = 3) const uint s_output_width = 1;
 layout(constant_id = 4) const uint s_output_height = 1;
+#include "present_coord.glsl"
 layout(set = 0, binding = 0) uniform sampler2D ps0;
 layout(push_constant) uniform present_info_t { ivec2 src_offset; uvec2 src_extent; };
 layout(location=0) in vec2 source_uv;
 layout(location=0) out vec4 out_Target0;
 #define ViewportInfo vec4[](vec4(1.0 / vec2(src_extent), vec2(src_extent)))
-#define in_TEXCOORD0 vec4(source_uv, 0.0, 0.0)
+#define in_TEXCOORD0 vec4(logical_uv, 0.0, 0.0)
 
 SFloat fastLanczos2(SFloat x)
 {
@@ -105,6 +106,10 @@ SVec2 edgeDirection(SVec4 left, SVec4 right)
 
 void main()
 {
+	// Interpolation rounding varies by triangle orientation and can even
+	// change floor(imgCoord). Use identical centers for all four transforms.
+	vec2 logical_uv = s_transform == 0u ? source_uv :
+	    logicalCenter() * (1.0 / vec2(s_output_width, s_output_height));
 	vec4 center = textureLod(ps0,in_TEXCOORD0.xy,0.0);
 	SVec4 color;
 	if(OperationMode == 1)

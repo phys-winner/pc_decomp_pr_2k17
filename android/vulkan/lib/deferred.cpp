@@ -89,11 +89,17 @@ struct CommandStream {
         memcpy(p, reinterpret_cast<const void*>(guest), size);
         return reinterpret_cast<uint64_t>(p);
     }
+    Object* held[256] = {};   /* objects this list holds a reference to already (the last one per place) */
+    /* The object lives until the list dies.  One reference does for all calls that name it: a list binds the same
+     * buffers and textures over and over, and each reference is an atomic add here and an atomic subtract at the end. */
     void ref(uint64_t guest) {
         if (!guest) return;
+        Object*& place = held[(guest >> 4 ^ guest >> 12) & 255];
+        if (reinterpret_cast<uint64_t>(place) == guest) return;
         Object* o = object_of(guest);
         add_ref(o);
         refs.push_back(o);
+        place = o;
     }
     /* An array of `count` object pointers: copied, each one referenced. */
     uint64_t objects(uint64_t guest, uint32_t count) {
@@ -116,7 +122,11 @@ size_t quarantine_next = 0;
 }  // namespace
 void stream_delete(CommandStream* s) {
     if (!s) return;
-    for (Object* o : s->refs) release(o);
+    /* Hundreds of objects, most of them last touched by another core: fetch their counters ahead. */
+    for (size_t i = 0, n = s->refs.size(); i < n; ++i) {
+        if (i + 12 < n) __builtin_prefetch(&s->refs[i + 12]->refs, 1);
+        release(s->refs[i]);
+    }
     s->refs.clear();
     CommandStream* old = nullptr;
     {
@@ -351,6 +361,58 @@ bool deferred_call(CPU* c, DeferredContextObject* self, unsigned slot) {
     return true;
 }
 
+namespace {
+/* The frequent methods of a list, straight to the immediate context: the same calls as context_call_inner (com.cpp) makes,
+ * without a CPU frame for the arguments.  Every object was checked and referenced when it was recorded.  false: take
+ * the general way. */
+bool replay_direct(const Command& cmd) {
+    const uint64_t* a = cmd.args;
+    const uint32_t x = uint32_t(a[1]), y = uint32_t(a[2]);
+    switch (cmd.slot) {
+    case 7: g_ctx.bind_constant_buffers(VS, x, y, a[3]); return true;
+    case 16: g_ctx.bind_constant_buffers(PS, x, y, a[3]); return true;
+    case 22: g_ctx.bind_constant_buffers(GS, x, y, a[3]); return true;
+    case 62: g_ctx.bind_constant_buffers(HS, x, y, a[3]); return true;
+    case 66: g_ctx.bind_constant_buffers(DS, x, y, a[3]); return true;
+    case 8: g_ctx.bind_srvs(PS, x, y, a[3]); return true;
+    case 25: g_ctx.bind_srvs(VS, x, y, a[3]); return true;
+    case 31: g_ctx.bind_srvs(GS, x, y, a[3]); return true;
+    case 59: g_ctx.bind_srvs(HS, x, y, a[3]); return true;
+    case 63: g_ctx.bind_srvs(DS, x, y, a[3]); return true;
+    case 10: g_ctx.bind_samplers(PS, x, y, a[3]); return true;
+    case 26: g_ctx.bind_samplers(VS, x, y, a[3]); return true;
+    case 9: g_ctx.set_shader(PS, as<Shader>(a[1])); return true;
+    case 11: g_ctx.set_shader(VS, as<Shader>(a[1])); return true;
+    case 23: g_ctx.set_shader(GS, as<Shader>(a[1])); return true;
+    case 60: g_ctx.set_shader(HS, as<Shader>(a[1])); return true;
+    case 64: g_ctx.set_shader(DS, as<Shader>(a[1])); return true;
+    case 12: g_ctx.draw_indexed(x, y, int32_t(a[3])); return true;
+    case 13: g_ctx.draw(x, y); return true;
+    case 20: g_ctx.draw_indexed(x, uint32_t(a[3]), int32_t(a[4]), y, uint32_t(a[5]), true); return true;
+    case 21: g_ctx.draw(x, uint32_t(a[3]), y, uint32_t(a[4])); return true;
+    case 17: g_ctx.set_input_layout(as<InputLayout>(a[1])); return true;
+    case 18: {
+        auto* buffers = reinterpret_cast<const uint64_t*>(a[3]);
+        auto *strides = reinterpret_cast<const uint32_t*>(a[4]), *offsets = reinterpret_cast<const uint32_t*>(a[5]);
+        for (uint32_t i = 0; i < y; ++i)
+            g_ctx.set_vertex_buffer(x + i, buffers ? as<Buffer>(buffers[i]) : nullptr, offsets ? offsets[i] : 0, strides ? strides[i] : 0);
+        return true;
+    }
+    case 19: g_ctx.set_index_buffer(as<Buffer>(a[1]), y, uint32_t(a[3])); return true;
+    case 24: g_ctx.set_topology(x); return true;
+    case 35:
+        if (!gpu.statecache) return false;
+        g_ctx.set_blend(as<BlendState>(a[1]), reinterpret_cast<const float*>(a[2]), uint32_t(a[3])); return true;
+    case 36: g_ctx.set_depth(as<DepthState>(a[1]), y); return true;
+    case 43: g_ctx.set_raster(as<RasterState>(a[1])); return true;
+    case 44: if (x && a[2]) g_ctx.set_viewport(*reinterpret_cast<const d3d::VIEWPORT*>(a[2])); return true;
+    case 45: if (x && a[2]) g_ctx.set_scissor(*reinterpret_cast<const d3d::RECT*>(a[2])); return true;
+    default: return false;
+    }
+}
+
+}  // namespace
+
 /* ExecuteCommandList(list, restore) of the immediate context. */
 void execute_list(CommandListObject* list, bool restore) {
     if (!list || !list->stream) return;
@@ -362,11 +424,13 @@ void execute_list(CommandListObject* list, bool restore) {
     const bool replay_ui = ui_enabled.load(std::memory_order_relaxed);
     if (replay_ui) list_scope.emplace(PreyUiScope{});
     size_t index = 0, change = 0;
+    const bool direct = g_ctx.direct_lists();
     for (const Command& cmd : list->stream->commands) {
         while (replay_ui && change < list->stream->scopes.size() && list->stream->scopes[change].command == index)
             ui_scope_set(list->stream->scopes[change++].scope);
         ++index;
         if (cmd.slot == UPLOAD) { replay_upload(cmd); continue; }
+        if (direct && replay_direct(cmd)) continue;
         if (cmd.slot == 58) {   /* a command list executed inside a command list */
             execute_list(static_cast<CommandListObject*>(object_of(cmd.args[1])), cmd.args[2] != 0);
             continue;

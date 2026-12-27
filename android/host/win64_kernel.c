@@ -60,10 +60,11 @@ struct object {
          * in futex_wait on it, multi = registered waiters of the locked path that include it. */
         struct { _Atomic int32_t count; int32_t maximum; _Atomic int32_t sleepers, multi, spinners; } semaphore;
         struct { pthread_t owner; int32_t recursion; } mutex;
-        struct { int fd, readable, writable, delete_access, zipped, overlapped, pak; uint32_t share; dev_t dev; ino_t ino; fp_data_file data; uint64_t position, pak_size, previous_end, advised_end; } file;
+        struct { int fd, readable, writable, delete_access, zipped, cached, overlapped, pak; uint32_t share; dev_t dev; ino_t ino; fp_data_file data; uint64_t position, pak_size, previous_end, advised_end; } file;
         struct { int fd; uint64_t bytes; uint32_t protection; object *file; } mapping;
         struct {void *payload;void (*destroy)(void *);int completed;uint32_t exit_code;} thread;
-        struct {DIR *directory;char *pattern,*archive_folder;int all,directories,sensitive,parent,physical_done;size_t zip_cursor;} find;
+        struct {DIR *directory;char *pattern,*archive_folder;int all,directories,sensitive,parent,physical_done;size_t zip_cursor;
+                struct pc_dir *cached;struct pc_entry *cursor;pthread_mutex_t cursor_lock;} find;
         struct { iocp_packet *head, *tail; pthread_cond_t wake; int closed, waiters; } iocp;
     } u;
 };
@@ -111,9 +112,12 @@ int win64_quiet_file_traces(void) {
     pthread_once(&bio_once, init_bio_options);
     return bo_quiet;
 }
+static void pc_init(void);
+static void pc_release(struct pc_dir *d);
 static void initialize(void) {
     pthread_once(&bio_once, init_bio_options);
     pthread_mutex_lock(&kernel_mutex);kernel_started=1;pthread_mutex_unlock(&kernel_mutex);
+    pc_init();
     pthread_condattr_init(&wait_clock);
     pthread_condattr_setclock(&wait_clock,CLOCK_MONOTONIC);
 }
@@ -334,7 +338,9 @@ static void release_object(object *o) {
     if(o->type==OBJ_FILE){if(o->u.file.zipped)fp_data_close(&o->u.file.data);else close(o->u.file.fd);}
     if(o->type==OBJ_MAPPING) {close(o->u.mapping.fd);if(o->u.mapping.file)release_object(o->u.mapping.file);}
     if(o->type==OBJ_THREAD && o->u.thread.destroy)o->u.thread.destroy(o->u.thread.payload);
-    if(o->type==OBJ_FIND){if(o->u.find.directory)closedir(o->u.find.directory);free(o->u.find.pattern);free(o->u.find.archive_folder);}
+    if(o->type==OBJ_FIND){
+        if(o->u.find.cached){pthread_mutex_destroy(&o->u.find.cursor_lock);pc_release(o->u.find.cached);}
+        if(o->u.find.directory)closedir(o->u.find.directory);free(o->u.find.pattern);free(o->u.find.archive_folder);}
     if(o->type==OBJ_SEMAPHORE){   /* see fast_handle_get and sem_quarantine */
         free(o->name);o->name=NULL;
         if(sem_q_count<SEM_QUARANTINE){sem_quarantine[(sem_q_head+sem_q_count)%SEM_QUARANTINE]=o;++sem_q_count;}
@@ -645,6 +651,9 @@ int win64_kernel_configure_roots(const char *game,const char *profile) {
     pthread_mutex_unlock(&kernel_mutex);
     if(!accepted){free(game_path);free(profile_path);}return accepted;
 }
+static uint64_t io_clock(void);
+#include "prey_path_cache.inc"
+
 static int translate_path(const char *input,path_info *out,int writing) {
     if(!input || !*input){win64_set_error(ERROR_PATH_NOT_FOUND);return 0;}
     size_t length=strlen(input);if(length>=PATH_MAX){win64_set_error(ERROR_FILENAME_EXCED_RANGE);return 0;}
@@ -684,7 +693,7 @@ static int translate_path(const char *input,path_info *out,int writing) {
     }
     out->relative[used]=0;
     if(!out->profile && (prefix(out->relative,"user",1)||!strcasecmp(out->relative,"Game.log"))
-       && fp_data_root_matches(game_root))out->profile=1;
+       && game_mounted())out->profile=1;
     if (diagnostics_root) {
         const char *rel = out->relative;
         if (!strcasecmp(rel, "Saved Games/Arkane Studios/Prey/Game.log")) {
@@ -823,14 +832,53 @@ static int guest_path(uint64_t address,int wide,int writing,path_info *path) {
     }
     int ok=translate_path(text,path,writing);free(text);return ok;
 }
+/* The caller holds kernel_mutex. The translated path lives on this thread's
+ * stack. Shared mutation/overlay state is only consulted on the old path. */
+static int content_lookup(const path_info *path,pc_match *m,struct stat *st,int *fd,int mode) {
+    *m=(pc_match){0};
+    if(!pc_enabled||path->profile)return 0;
+    pthread_mutex_unlock(&kernel_mutex);
+    int ok=pc_lookup(path,st==NULL,m);
+    if(ok&&st&&m->dir){
+        /* Unexpected types, stat/open failures and permission races use the
+         * old error and share-check ordering. Never open a special file here. */
+        ok=!pc_stat(m->dir,m->entry,st)&&(S_ISREG(st->st_mode)||S_ISDIR(st->st_mode));
+        if(ok&&fd){
+            if((mode&O_NONBLOCK)&&!S_ISREG(st->st_mode))ok=0;
+            else {
+                /* The name may now refer to a replacement. Check sharing against the opened inode. */
+                *fd=openat(m->dir->fd,m->entry->name,mode|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW);
+                ok=*fd>=0&&!fstat(*fd,st)&&(S_ISREG(st->st_mode)||S_ISDIR(st->st_mode));
+                if(ok){
+                    pc_save_stat(m->entry,st,1);
+                    if((mode&O_NONBLOCK)&&!S_ISREG(st->st_mode))ok=0;
+                }
+                if(!ok&&*fd>=0){close(*fd);*fd=-1;}
+            }
+        }
+        pc_release(m->dir);
+        m->dir=NULL;
+        m->entry=NULL;
+        if(!ok)++pc_fallback;
+    }
+    pthread_mutex_lock(&kernel_mutex);
+    if(m->missing==ERROR_PATH_NOT_FOUND)win64_set_error(m->missing);
+    return ok;
+}
 static int stat_path(const path_info *path,struct stat *st) {
+    pc_match m;
+    if(content_lookup(path,&m,st,NULL,0)){
+        if(!m.missing)return 1;
+        if(game_mounted()&&fp_data_stat(path->relative,st))return 1;
+        return error_value(m.missing,0);
+    }
     char name[NAME_MAX+1];int dir=path_parent(path,name);
     int status=dir<0?-1:fstatat(dir,name,st,AT_SYMLINK_NOFOLLOW);
     int saved=errno;
     if(dir>=0)close(dir);
     if(status){
         int missing=dir<0?win64_get_error()==ERROR_PATH_NOT_FOUND:saved==ENOENT;
-        if(missing&&!path->profile&&fp_data_root_matches(game_root)&&fp_data_stat(path->relative,st))return 1;
+        if(missing&&!path->profile&&game_mounted()&&fp_data_stat(path->relative,st))return 1;
         if(dir>=0)win64_set_error(posix_error(saved));
         return 0;
     }
@@ -896,7 +944,7 @@ static int readonly_set(int fd,const char *name,int enabled) {
     return 1;
 }
 static int readonly_path(const path_info *path) {
-    if(!readonly_overlay)return 0;
+    if(!readonly_overlay||pc_content(path))return 0;
     char name[NAME_MAX+1];int fd=path_parent(path,name);if(fd<0)return 0;
     int found=readonly_at(fd,name);close(fd);return found;
 }
@@ -928,12 +976,25 @@ static uint64_t create_file(CPU *c,int wide,int regular_only) {
     if(!path.profile&&!changing&&skip_intro_video(path.relative))return error_value(ERROR_FILE_NOT_FOUND,INVALID_HANDLE);
     int retail_asset = !bo_quiet && !path.profile && (!strncasecmp(path.relative,"Localization/",13) ||
         !strcasecmp(path.relative,"GameSDK/Precache/patch.pak"));
-    char name[NAME_MAX+1];int dir=path_parent(&path,name);
-    struct stat old;
-    int existed=dir>=0&&!fstatat(dir,name,&old,AT_SYMLINK_NOFOLLOW);
-    int missing=dir<0?win64_get_error()==ERROR_PATH_NOT_FOUND:!existed&&errno==ENOENT;
+    /* Only OPEN_EXISTING and read-only OPEN_ALWAYS reach the content cache.
+     * Do the blocking work before committing a handle. Check sharing under
+     * kernel_mutex after reacquiring it, including concurrent guest opens. */
+    pc_match match;
+    char name[NAME_MAX+1];int ready=-1;
+    struct stat old={0};
+    int read_mode=O_RDONLY|(regular_only?O_NONBLOCK:0)|((flags&0x80000000u)?O_SYNC:0);
+    int cached=content_lookup(&path,&match,&old,&ready,read_mode);
+    int dir=cached?-1:path_parent(&path,name);
+    int existed=cached?ready>=0:dir>=0&&!fstatat(dir,name,&old,AT_SYMLINK_NOFOLLOW);
+    int missing=cached?match.missing!=0:dir<0?win64_get_error()==ERROR_PATH_NOT_FOUND:!existed&&errno==ENOENT;
     fp_data_file archived;
-    if(missing&&!path.profile&&!changing&&fp_data_root_matches(game_root)&&fp_data_open(path.relative,&archived)) {
+    int zipped=0;
+    if(missing&&!path.profile&&!changing&&game_mounted()){
+        pthread_mutex_unlock(&kernel_mutex);
+        zipped=fp_data_open(path.relative,&archived);
+        pthread_mutex_lock(&kernel_mutex);
+    }
+    if(zipped) {
         if(dir>=0)close(dir);
         struct stat *st=&archived.stat;
         for(object *other=objects;other;other=other->next)if(other->type==OBJ_FILE&&other->u.file.dev==st->st_dev&&other->u.file.ino==st->st_ino) {
@@ -948,7 +1009,9 @@ static uint64_t create_file(CPU *c,int wide,int regular_only) {
         if(retail_asset)fprintf(stderr,"PREY_ASSET_OPEN %s zip-size=%lld\n",path.relative,(long long)st->st_size);
         if(disposition==4)win64_set_error(ERROR_ALREADY_EXISTS);return id;
     }
-    if(dir<0)return INVALID_HANDLE;
+    if(cached&&missing)return error_value(disposition==4&&match.missing==ERROR_FILE_NOT_FOUND?
+        ERROR_ACCESS_DENIED:match.missing,INVALID_HANDLE);
+    if(!cached&&dir<0)return INVALID_HANDLE;
     if(disposition==4 && !path.profile && !existed){close(dir);return error_value(ERROR_ACCESS_DENIED,INVALID_HANDLE);}
     if(existed && S_ISLNK(old.st_mode)){close(dir);return error_value(ERROR_ACCESS_DENIED,INVALID_HANDLE);}
     if(regular_only&&existed&&!S_ISREG(old.st_mode)){close(dir);return error_value(ERROR_ACCESS_DENIED,INVALID_HANDLE);}
@@ -956,31 +1019,38 @@ static uint64_t create_file(CPU *c,int wide,int regular_only) {
     if(existed)for(object *o=objects;o;o=o->next)if(o->type==OBJ_FILE && o->u.file.dev==old.st_dev && o->u.file.ino==old.st_ino) {
         if((readable&&!(o->u.file.share&1))||(writable&&!(o->u.file.share&2))||(delete_access&&!(o->u.file.share&4))||
            (o->u.file.readable&&!(share&1))||(o->u.file.writable&&!(share&2))||(o->u.file.delete_access&&!(share&4))) {
-            close(dir);return error_value(ERROR_SHARING_VIOLATION,INVALID_HANDLE);
+            close(cached?ready:dir);return error_value(ERROR_SHARING_VIOLATION,INVALID_HANDLE);
         }
     }
-    int mode=writable?(readable?O_RDWR:O_WRONLY):O_RDONLY;
-    if(regular_only)mode|=O_NONBLOCK; /* A raced-in FIFO must not hold kernel_mutex waiting for a peer. */
-    if((desired&4)&&!(desired&(GENERIC_WRITE|GENERIC_ALL|2)))mode|=O_APPEND;
-    if(disposition==1)mode|=O_CREAT|O_EXCL;else if(disposition==2)mode|=O_CREAT|O_TRUNC;
-    else if(disposition==4 && path.profile)mode|=O_CREAT;else if(disposition==5)mode|=O_TRUNC;
-    if(flags&0x80000000u)mode|=O_SYNC;
-    if(existed && S_ISDIR(old.st_mode) && !(flags&0x02000000u)){close(dir);return error_value(ERROR_ACCESS_DENIED,INVALID_HANDLE);}
-    /* Android 16 external app storage keeps mode bits: game logs must be g+r for adb's ext_data_rw
-     * group (same as native.log in app.c); the app umask drops group bits, hence the fchmod. */
-    size_t name_len=strlen(name);
-    int game_log=name_len>4 && !strcasecmp(name+name_len-4,".log");
-    int fd=openat(dir,name,mode|O_CLOEXEC|O_NOFOLLOW,game_log?0660:0600),saved=errno;close(dir);
-    if(fd>=0 && game_log && writable)fchmod(fd,0660); /* also fixes a 0600 Game.log left by older builds */
-    if(fd<0){if(retail_asset)fprintf(stderr,"PREY_ASSET_OPEN %s errno=%d\n",path.relative,saved);
-        return error_value(regular_only&&saved==ENXIO?ERROR_ACCESS_DENIED:posix_error(saved),INVALID_HANDLE);}
-    if (!existed && (mode & O_CREAT)) ++directory_generation;
-    struct stat st;if(fstat(fd,&st)){saved=errno;close(fd);return error_value(posix_error(saved),INVALID_HANDLE);}
-    if(regular_only&&!S_ISREG(st.st_mode)){close(fd);return error_value(ERROR_ACCESS_DENIED,INVALID_HANDLE);}
+    if(existed && S_ISDIR(old.st_mode) && !(flags&0x02000000u)){
+        close(cached?ready:dir);return error_value(ERROR_ACCESS_DENIED,INVALID_HANDLE);
+    }
+    int fd=ready;
+    struct stat st=old;
+    if(!cached){
+        int mode=writable?(readable?O_RDWR:O_WRONLY):O_RDONLY;
+        if(regular_only)mode|=O_NONBLOCK; /* A raced-in FIFO must not hold kernel_mutex waiting for a peer. */
+        if((desired&4)&&!(desired&(GENERIC_WRITE|GENERIC_ALL|2)))mode|=O_APPEND;
+        if(disposition==1)mode|=O_CREAT|O_EXCL;else if(disposition==2)mode|=O_CREAT|O_TRUNC;
+        else if(disposition==4 && path.profile)mode|=O_CREAT;else if(disposition==5)mode|=O_TRUNC;
+        if(flags&0x80000000u)mode|=O_SYNC;
+        /* Android 16 external app storage keeps mode bits: game logs must be g+r for adb's ext_data_rw
+         * group (same as native.log in app.c); the app umask drops group bits, hence the fchmod. */
+        size_t name_len=strlen(name);
+        int game_log=name_len>4 && !strcasecmp(name+name_len-4,".log");
+        fd=openat(dir,name,mode|O_CLOEXEC|O_NOFOLLOW,game_log?0660:0600);int saved=errno;close(dir);
+        if(fd>=0 && game_log && writable)fchmod(fd,0660); /* also fixes a 0600 Game.log left by older builds */
+        if(fd<0){if(retail_asset)fprintf(stderr,"PREY_ASSET_OPEN %s errno=%d\n",path.relative,saved);
+            return error_value(regular_only&&saved==ENXIO?ERROR_ACCESS_DENIED:posix_error(saved),INVALID_HANDLE);}
+        if (!existed && (mode & O_CREAT)){++directory_generation;pc_changed(&path);}
+        if(fstat(fd,&st)){saved=errno;close(fd);return error_value(posix_error(saved),INVALID_HANDLE);}
+        if(regular_only&&!S_ISREG(st.st_mode)){close(fd);return error_value(ERROR_ACCESS_DENIED,INVALID_HANDLE);}
+    }
     if(retail_asset)fprintf(stderr,"PREY_ASSET_OPEN %s size=%lld\n",path.relative,(long long)st.st_size);
     object *o=new_object(OBJ_FILE,path.relative);if(!o){close(fd);return error_value(ERROR_NOT_ENOUGH_MEMORY,INVALID_HANDLE);}
     if(path.relative[0] && (strstr(path.relative,"save.meta") || strstr(path.relative,".level"))) prey_note_opened_file(fd, path.relative);
     o->u.file.fd=fd;o->u.file.readable=readable;o->u.file.writable=writable;o->u.file.delete_access=delete_access;
+    if(cached){o->u.file.cached=1;o->u.file.data.stat=st;}
     if (S_ISREG(st.st_mode)) o->u.file.pak_size = st.st_size;
     o->u.file.share=share;o->u.file.dev=st.st_dev;o->u.file.ino=st.st_ino;o->u.file.overlapped=(flags&0x40000000u)!=0;
     uint64_t id=new_handle(o,desired,inherit);if(!id){o->refs=1;release_object(o);return INVALID_HANDLE;}
@@ -991,7 +1061,7 @@ static object *file_object(uint64_t id) {
     handle *h=find_handle(id);if(!h||h->obj->type!=OBJ_FILE){win64_set_error(ERROR_INVALID_HANDLE);return NULL;}return h->obj;
 }
 static int file_stat(object *o,struct stat *st) {
-    if(o->u.file.zipped){*st=o->u.file.data.stat;return 0;}return fstat(o->u.file.fd,st);
+    if(o->u.file.zipped||o->u.file.cached){*st=o->u.file.data.stat;return 0;}return fstat(o->u.file.fd,st);
 }
 int win64_kernel_crt_stat(uint64_t path,int wide,uint64_t buffer,int size32,int *crt_error) {
     struct stat st;path_info info;memset(&info,0,sizeof(info));memset(&st,0,sizeof(st));
@@ -1027,7 +1097,7 @@ int win64_kernel_stream_zip_fd(void *token) {
 }
 int win64_kernel_fd_stat(int fd,struct stat *st) {
     pthread_mutex_lock(&kernel_mutex);
-    for(object *o=objects;o;o=o->next)if(o->type==OBJ_FILE&&o->u.file.zipped&&o->u.file.fd==fd){
+    for(object *o=objects;o;o=o->next)if(o->type==OBJ_FILE&&(o->u.file.zipped||o->u.file.cached)&&o->u.file.fd==fd){
         *st=o->u.file.data.stat;pthread_mutex_unlock(&kernel_mutex);return 0;
     }
     pthread_mutex_unlock(&kernel_mutex);
@@ -1146,25 +1216,31 @@ static int find_name_ok(object *o,const char *name) {
     if(!strpbrk(pat,"*?"))return o->u.find.sensitive?strcmp(name,pat)==0:strcasecmp(name,pat)==0;
     return glob_match(pat,name,o->u.find.sensitive);
 }
-static int find_next(object *o,uint64_t output,int wide,int first,int crt) {
+static int find_step(object *o,uint64_t output,int wide,int first,int crt) {
     struct dirent *entry;char archive_name[NAME_MAX+1];
     for(;;) {
         struct stat st;const char *name;int archived=0;
-        errno=0;entry=o->u.find.physical_done?NULL:readdir(o->u.find.directory);
-        if(!entry){if(errno){win64_set_error(posix_error(errno));return 0;}o->u.find.physical_done=1;
+        pc_entry *item=o->u.find.cursor;
+        errno=0;entry=o->u.find.physical_done||item?NULL:readdir(o->u.find.directory);
+        if(item){
+            name=item->name;
+            o->u.find.cursor=item->next;
+            o->u.find.physical_done=!item->next;
+        }else if(!entry){if(errno){win64_set_error(posix_error(errno));return 0;}o->u.find.physical_done=1;
             if(!o->u.find.archive_folder||!fp_data_next(o->u.find.archive_folder,&o->u.find.zip_cursor,archive_name,sizeof(archive_name),&st)){win64_set_error(first?ERROR_FILE_NOT_FOUND:18);return 0;}
             char actual[NAME_MAX+1];
+            if(o->u.find.cached&&pc_find(o->u.find.cached,archive_name))continue;
             if(o->u.find.directory&&resolve_component(dirfd(o->u.find.directory),archive_name,actual))continue;
             name=archive_name;archived=1;
         }else name=entry->d_name;
         if(!strcmp(name,"..")&&!o->u.find.parent)continue;
         if(!o->u.find.all && !find_name_ok(o,name))continue;
-        if(!archived&&fstatat(dirfd(o->u.find.directory),name,&st,AT_SYMLINK_NOFOLLOW)) {
+        if(!archived&&(item?pc_stat(o->u.find.cached,item,&st):fstatat(dirfd(o->u.find.directory),name,&st,AT_SYMLINK_NOFOLLOW))) {
             if(errno==ENOENT)continue;win64_set_error(posix_error(errno));return 0;
         }
         if(S_ISLNK(st.st_mode)){win64_set_error(ERROR_NOT_SUPPORTED);return 0;}
         if(o->u.find.directories&&!S_ISDIR(st.st_mode))continue;
-        int overlay=!archived&&readonly_at(dirfd(o->u.find.directory),name);
+        int overlay=!archived&&!item&&readonly_at(dirfd(o->u.find.directory),name);
         if(crt){if(!write_crt_find(output,name,&st,wide,overlay))return 0;return 1;}
         unsigned char data[592]={0};put32(data,0,file_attributes(&st,overlay));stat_times(data,4,&st);
         uint64_t bytes=S_ISDIR(st.st_mode)?0:(uint64_t)st.st_size;
@@ -1172,6 +1248,18 @@ static int find_next(object *o,uint64_t output,int wide,int first,int crt) {
         if(!encode_find_name(data+44,name,wide))return 0;
         memcpy(win64_pointer(output,wide?sizeof(find_data_w):sizeof(find_data_a),1),data,wide?sizeof(find_data_w):sizeof(find_data_a));return 1;
     }
+}
+static int find_next(object *o,uint64_t output,int wide,int first,int crt) {
+    if(!o->u.find.cached)return find_step(o,output,wide,first,crt);
+    /* FindClose may race the unlocked stat. The first call precedes publication. */
+    if(!first)++o->refs;
+    pthread_mutex_unlock(&kernel_mutex);
+    pthread_mutex_lock(&o->u.find.cursor_lock);
+    int ok=find_step(o,output,wide,first,crt);
+    pthread_mutex_unlock(&o->u.find.cursor_lock);
+    pthread_mutex_lock(&kernel_mutex);
+    if(!first)release_object(o);
+    return ok;
 }
 static uint64_t find_first(CPU *c,int wide,int extended,int crt) {
     uint64_t output=extended?c->r8:c->rdx;uint32_t info=extended?(uint32_t)c->rdx:0;
@@ -1189,7 +1277,9 @@ static uint64_t find_first(CPU *c,int wide,int extended,int crt) {
     path_info path;int translated=translate_path(slash?text:".",&path,0);free(text);
     if(!translated){free(saved_pattern);return INVALID_HANDLE;}
     if(strpbrk(path.relative,"*?<>\"")){free(saved_pattern);return error_value(ERROR_NOT_SUPPORTED,INVALID_HANDLE);}
-    char basename[NAME_MAX+1];int parent=path_parent(&path,basename);
+    pc_match match;
+    int cached=content_lookup(&path,&match,NULL,NULL,0);
+    char basename[NAME_MAX+1];int parent=cached?-1:path_parent(&path,basename);
     int fd=-1;
     if(parent>=0){
         fd=openat(parent,basename,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
@@ -1197,13 +1287,18 @@ static uint64_t find_first(CPU *c,int wide,int extended,int crt) {
         if(fd<0)win64_set_error(saved==ENOENT?ERROR_PATH_NOT_FOUND:posix_error(saved));
     }
     struct stat virtual_dir;
-    int archived=!path.profile&&fp_data_root_matches(game_root)&&fp_data_stat(path.relative,&virtual_dir)&&S_ISDIR(virtual_dir.st_mode);
-    if(fd<0&&(!archived||win64_get_error()!=ERROR_PATH_NOT_FOUND)){free(saved_pattern);return INVALID_HANDLE;}
+    int archived=!path.profile&&game_mounted()&&fp_data_stat(path.relative,&virtual_dir)&&S_ISDIR(virtual_dir.st_mode);
+    if(!match.dir&&fd<0&&(!archived||win64_get_error()!=ERROR_PATH_NOT_FOUND)){free(saved_pattern);return INVALID_HANDLE;}
     DIR *directory=fd>=0?fdopendir(fd):NULL;
     if(fd>=0&&!directory){int saved=errno;close(fd);free(saved_pattern);return error_value(posix_error(saved),INVALID_HANDLE);}
     object *o=new_object(OBJ_FIND,NULL);
-    if(!o){if(directory)closedir(directory);free(saved_pattern);return error_value(ERROR_NOT_ENOUGH_MEMORY,INVALID_HANDLE);}
-    o->u.find.physical_done=directory==NULL;
+    if(!o){pc_release(match.dir);if(directory)closedir(directory);free(saved_pattern);return error_value(ERROR_NOT_ENOUGH_MEMORY,INVALID_HANDLE);}
+    if(match.dir){
+        pthread_mutex_init(&o->u.find.cursor_lock,NULL);
+        o->u.find.cached=match.dir;
+        o->u.find.cursor=match.dir->first;
+    }
+    o->u.find.physical_done=!directory&&!o->u.find.cursor;
     o->u.find.directory=directory;o->u.find.pattern=saved_pattern;o->u.find.all=all;o->u.find.directories=search==1;
     o->u.find.sensitive=(flags&1)!=0;o->u.find.parent=*path.relative!=0;
     if(archived && !(o->u.find.archive_folder=strdup(path.relative))){
@@ -1265,7 +1360,7 @@ static uint64_t move_file(uint64_t source,uint64_t destination,int wide) {
     char old_host[PATH_MAX],new_host[PATH_MAX];
     int overlay_paths=host_path_at(old_parent,old_name,old_host)&&host_path_at(new_parent,new_name,new_host);
     status=(int)syscall(SYS_renameat2,old_parent,old_name,new_parent,new_name,1u);saved=errno;
-    if (!status){++directory_generation;if(overlay_paths)readonly_move(old_host,new_host);}
+    if (!status){++directory_generation;pc_changed(&from);pc_changed(&to);if(overlay_paths)readonly_move(old_host,new_host);}
     close(old_parent);close(new_parent);
     if(status)return error_value(saved==EEXIST?ERROR_ALREADY_EXISTS:saved==EXDEV||saved==ENOSYS?ERROR_NOT_SUPPORTED:posix_error(saved),0);return 1;
 }
@@ -1302,21 +1397,25 @@ static uint64_t copy_file(uint64_t existing,uint64_t new_name,int fail_if_exists
     if(!*from.relative||!*to.relative){win64_set_error(ERROR_ACCESS_DENIED);goto logged;}
     char src_name[NAME_MAX+1],dst_name[NAME_MAX+1];
     struct stat src,dst;
-    if(!stat_path(&from,&src))goto logged;
+    pc_match match;
+    int cached=content_lookup(&from,&match,&src,&in_fd,O_RDONLY|O_NONBLOCK);
+    if(cached&&match.missing){
+        if(!game_mounted()||!fp_data_stat(from.relative,&src)){win64_set_error(match.missing);goto logged;}
+    }else if(!cached&&!stat_path(&from,&src))goto logged;
     if(!S_ISREG(src.st_mode)){win64_set_error(ERROR_ACCESS_DENIED);goto logged;}
-    int src_parent=path_parent(&from,src_name);
+    int src_parent=cached?-1:path_parent(&from,src_name);
     if(src_parent>=0){
         in_fd=openat(src_parent,src_name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
         saved=errno;close(src_parent);
         if(in_fd<0&&saved!=ENOENT){win64_set_error(posix_error(saved));goto logged;}
-    } else if(win64_get_error()!=ERROR_PATH_NOT_FOUND)goto logged;
+    } else if(!cached&&win64_get_error()!=ERROR_PATH_NOT_FOUND)goto logged;
     if(in_fd<0){
         fp_data_file entry;
-        if(from.profile||!fp_data_root_matches(game_root)||!fp_data_open(from.relative,&entry)){
+        if(from.profile||!game_mounted()||!fp_data_open(from.relative,&entry)){
             win64_set_error(ERROR_FILE_NOT_FOUND);goto logged;
         }
         in_fd=entry.fd;offset=(off_t)entry.offset;src=entry.stat;
-    } else if(fstat(in_fd,&src)||!S_ISREG(src.st_mode)){win64_set_error(ERROR_ACCESS_DENIED);goto logged;}
+    } else if(!cached&&(fstat(in_fd,&src)||!S_ISREG(src.st_mode))){win64_set_error(ERROR_ACCESS_DENIED);goto logged;}
     if(copy_sharing_denied(src.st_dev,src.st_ino,1,0,1)){win64_set_error(ERROR_SHARING_VIOLATION);goto logged;}
     dst_parent=path_parent(&to,dst_name);if(dst_parent<0)goto logged;
     int dst_exists=!fstatat(dst_parent,dst_name,&dst,AT_SYMLINK_NOFOLLOW);
@@ -1330,6 +1429,7 @@ static uint64_t copy_file(uint64_t existing,uint64_t new_name,int fail_if_exists
     int out_fd=openat(dst_parent,dst_name,out_flags,0600);saved=errno;
     if(out_fd<0){win64_set_error(posix_error(saved));goto logged;}
     if (!dst_exists) ++directory_generation;
+    pc_changed(&to);
     pthread_mutex_unlock(&kernel_mutex);
     int copied=copy_bytes(in_fd,out_fd,offset,src.st_size);saved=errno;
     pthread_mutex_lock(&kernel_mutex);
@@ -1363,7 +1463,9 @@ static uint64_t create_mapping(CPU *c,int wide) {
     } else {
         file=file_object(c->rcx);if(!file){free(name);return 0;}
         if(!file->u.file.readable || (base==4&&!file->u.file.writable)){free(name);return error_value(ERROR_ACCESS_DENIED,0);}
-        struct stat st;if(file_stat(file,&st)){free(name);return error_value(posix_error(errno),0);}
+        struct stat st;
+        if(file->u.file.zipped)st=file->u.file.data.stat;
+        else if(fstat(file->u.file.fd,&st)){free(name);return error_value(posix_error(errno),0);}
         if(!bytes)bytes=(uint64_t)st.st_size;
         if(!bytes){free(name);return error_value(1006,0);}
         if(bytes>(uint64_t)st.st_size && (!file->u.file.writable || ftruncate(file->u.file.fd,(off_t)bytes))) {
@@ -2048,7 +2150,7 @@ int win64_kernel_call(CPU *c,const char *name) {
     if(!strcmp(name,"GetFileType")){object *o=file_object(c->rcx);if(!o)RETURN(0);struct stat st;if(file_stat(o,&st))RETURN(error_value(posix_error(errno),0));RETURN(S_ISREG(st.st_mode)||S_ISDIR(st.st_mode)?1:0);}
     if(!strcmp(name,"GetFileInformationByHandle")) {
         object *o=file_object(c->rcx);if(!o)RETURN(0);struct stat st;if(file_stat(o,&st))RETURN(error_value(posix_error(errno),0));
-        unsigned char *out=win64_pointer(c->rdx,52,1);memset(out,0,52);put32(out,0,file_attributes(&st,!o->u.file.zipped&&readonly_at(o->u.file.fd,NULL)));stat_times(out,4,&st);
+        unsigned char *out=win64_pointer(c->rdx,52,1);memset(out,0,52);put32(out,0,file_attributes(&st,!o->u.file.zipped&&!o->u.file.cached&&readonly_at(o->u.file.fd,NULL)));stat_times(out,4,&st);
         put32(out,28,(uint32_t)st.st_dev);put32(out,32,(uint32_t)((uint64_t)st.st_size>>32));put32(out,36,(uint32_t)st.st_size);
         put32(out,40,(uint32_t)st.st_nlink);put32(out,44,(uint32_t)((uint64_t)st.st_ino>>32));put32(out,48,(uint32_t)st.st_ino);RETURN(1);
     }
@@ -2126,7 +2228,7 @@ int win64_kernel_call(CPU *c,const char *name) {
                 close(parent);RETURN(error_value(ERROR_SHARING_VIOLATION,0));
             }
         int status=creating?mkdirat(parent,basename,0700):unlinkat(parent,basename,!strncmp(name,"RemoveDirectory",15)?AT_REMOVEDIR:0),saved=errno;
-        if (!status){++directory_generation;if(!creating)readonly_set(parent,basename,0);}
+        if (!status){++directory_generation;pc_changed(&path);if(!creating)readonly_set(parent,basename,0);}
         close(parent);RETURN(status?error_value(creating&&saved==EEXIST?ERROR_ALREADY_EXISTS:posix_error(saved),0):1);
     }
     pthread_mutex_unlock(&kernel_mutex);return 0;

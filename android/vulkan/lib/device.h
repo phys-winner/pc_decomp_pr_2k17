@@ -114,6 +114,11 @@ struct Features {
     bool etc2 = false, astc_hdr = false;   /* textureCompressionETC2 (EAC included), textureCompressionASTC_HDR: the texture cache's formats */
     bool depth_clamp = false, sampler_anisotropy = false, independent_blend = false, index_uint8 = false;
     bool depth_bias_clamp = false, dual_src_blend = false, depth_clip = false;
+    bool tile_color = false;
+    int nodual = 0; // boot mode, also used by background pipeline warmup
+    bool use_tile(int mode) const {
+        return tile_color && (mode == 3 || (!dual_src_blend && mode != 1 && mode != 2));
+    }
     bool host_query_reset = false, occlusion_precise = false;
     bool timeline_semaphore = false;   /* enabled on the device (Vulkan 1.2 timelineSemaphore) */
     bool reset_dynamic_per_pass = false;   /* re-set all dynamic state after each vkCmdBeginRendering (Mali) */
@@ -125,11 +130,6 @@ struct Features {
     uint32_t max_push_descriptors = 0, max_texel_elements = 0, max_storage_range = 0;
     uint32_t max_stage_storage_buffers = 0;
     uint32_t max_r32_uint_uav_elements = 0;
-    /* debug.prey.rdvk_dyncb (PERF-PLAN 4.6): constant buffers in descriptor set 1 as dynamic uniform
-     * buffers, cached by buffer, so a draw that only changed constants binds new offsets instead of
-     * pushing the whole set again (Turnip copies every pushed set into command memory). */
-    bool dyncb = false;
-    uint32_t max_dynamic_ubo = 0;
     VkDeviceSize min_uniform_offset = 256, min_storage_offset = 256, non_coherent_atom = 64;
     VkDeviceSize min_texel_offset = 1;
     float timestamp_period = 1.0f, max_anisotropy = 1.0f;
@@ -174,6 +174,7 @@ public:
     void submit(VkSemaphore wait = VK_NULL_HANDLE, VkPipelineStageFlags wait_stage = 0, VkSemaphore signal = VK_NULL_HANDLE,
                 std::function<void()> present = {});
     void wait_idle();
+    void queue_handed_over();   /* the queue thread has given every submission and present to the driver */
     void retire_completed(); /* Shutdown drain: prove fences and release work without slot reuse. */
     void wait_serial(uint64_t serial);       /* CPU wait until that submission completed */
     /* Bounded wait for one submitted serial (the GPU-hang hunt): VK_SUCCESS, VK_TIMEOUT or the error. */
@@ -274,6 +275,12 @@ private:
     std::mutex submissions_mutex_;
     std::condition_variable submissions_ready_;
     bool submitting_ = false, submission_stop_ = false;
+    /* Newest serial whose vkQueueSubmit returned. A fence of a later one is the queue thread's. */
+    std::atomic<uint64_t> handed_{0};
+    bool handed_over(uint64_t serial) const {
+        return !submit_thread_.joinable() || serial <= handed_.load(std::memory_order_acquire);
+    }
+    uint64_t handover_waits_ = 0, handover_wait_ns_ = 0;   /* render thread waited for the queue thread */
     uint64_t serial_ = 1;
     std::atomic<uint64_t> completed_{0};
     /* debug.prey.rdvk_fencegate, read once in init. When on, marker updates of completed_ cannot pass
@@ -331,10 +338,6 @@ private:
 
 extern Gpu gpu;
 uint32_t dxgi_frame_latency();
-/* debug.prey.rdvk_dyncb: a VkBuffer that a cached constant buffer set may name is about to be destroyed
- * (stream chunk, dynamic home allocation, constant buffer, immediate constant buffer): Context drops
- * the sets that name it before it records the next draw (context.cpp). Any thread. */
-void cb_forget(VkBuffer buffer);
 const char* vk_result(VkResult result);
 void vk_check(VkResult result, const char* what);
 /* Called once before a STOP for VK_ERROR_DEVICE_LOST (the GPU-hang hunt prints its pending operations). */

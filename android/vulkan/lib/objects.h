@@ -5,12 +5,14 @@
 #pragma once
 #include <atomic>
 #include <functional>
+#include <map>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <string>
 #include <vector>
+#include "bc_tiles.h"
 #include "d3d.h"
 #include "device.h"
 #include "shader_library.h"
@@ -21,7 +23,9 @@ namespace rdvk {
 void dump_texture_memory();
 
 /* texcache.h: the block layout of a translated BC texture's image. */
-const Format& bc_storage(uint32_t dxgi);
+const Format& bc_storage(uint32_t dxgi, bool atlas);
+bool six_texel_blocks(uint32_t dxgi);
+void atlas_release(uint32_t w, uint32_t h);
 
 enum class Kind : uint32_t {
     None, Device, DxgiDevice, Adapter, Factory, Context, SwapChain,
@@ -76,6 +80,7 @@ struct Buffer : Resource {
     int32_t chunk = -1;                 /* dynamic: stream chunk retained for the current contents */
     bool dynamic = false, staging = false, map_open = false;
     uint64_t queued_write = 0;  /* upload command buffer, before the primary for this serial */
+    uint64_t copied = 0;        /* serial of the last GPU copy into it: until then `mapped` shows older contents */
     std::vector<uint8_t> shadow;        /* staging buffers: contents for CPU reads */
     void* geometry = nullptr;           /* mobile geometry: pool shadow or CPU upload source (geometry.cpp) */
     /* Dynamic contents that outlived their stream chunk move to an allocation of their own until
@@ -99,12 +104,14 @@ struct Texture : Resource {
     uint32_t dimension = 2, width = 1, height = 1, depth = 1, mips = 1, layers = 1, samples = 1;
     uint32_t dxgi = 0, usage = 0, bind = 0, cpu = 0, misc = 0;
     bool cube = false, ui_attachment = false;
+    bool geometry_hidden = false;   /* debug.prey.rdvk_fragbarrier: written since the last barrier the geometry stages saw */
     VkFormat vk_format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkImage image = VK_NULL_HANDLE;
     uint64_t ui_transfer_serial = UINT64_MAX; /* UI blit writes needing same-layout upload ordering */
     Allocation memory;
     std::vector<VkImageLayout> layouts; /* per subresource: layer * mips + mip */
+    bool mixed_layouts = false;         /* they may differ */
     /* STAGING and DYNAMIC: linear host copy of every subresource */
     VkBuffer linear = VK_NULL_HANDLE;
     Allocation linear_memory;
@@ -113,6 +120,7 @@ struct Texture : Resource {
     uint32_t mapped_count = 0;
     ReadbackRing* readback = nullptr;   /* tiny staging readback target: its private copies */
     bool readback_slot = false;         /* one of those copies */
+    uint8_t cached_read = 0;            /* STAGING copy in cached memory that is not coherent: cached_read_sync(); 2 = checked */
     /* debug.prey.rdvk_foldclear (PERF-PLAN 4.1): a ClearRenderTargetView / ClearDepthStencilView of a view
      * that is not bound waits here until the next render pass binds the same subresources as a target (the
      * clear becomes that pass's load op CLEAR) or anything else uses the texture (Context::settle records
@@ -129,8 +137,15 @@ struct Texture : Resource {
      * decode); every upload goes through rdvk::translate.  STAGING copies keep the guest's blocks. */
     uint8_t xlat = 0;
     bool decoded_bc() const { return xlat != 0; }
+    /* ASTC 6x6 images only (bc_tiles.h): the guest's blocks of the subresources that got a tile, and which subresources
+     * have content. Render thread only. */
+    std::map<uint32_t, BcTiles> tiles;
+    BcTiles::Written written;
     /* Blocks of the image: what uploads and copies size by. */
-    const Format& upload_format() const { return xlat ? bc_storage(dxgi) : format(dxgi); }
+    const Format& upload_format() const { return xlat ? bc_storage(dxgi, atlas) : format(dxgi); }
+    bool atlas = false;   /* texcache.h, atlas_shape: RGBA8 instead of ASTC 6x6 */
+    bool six() const { return xlat && !atlas && six_texel_blocks(dxgi); }
+    ~Texture() { if (atlas) atlas_release(width, height); }
     VkImageLayout layout(uint32_t mip, uint32_t layer) const { return layouts[layer * mips + mip]; }
     uint32_t sub_width(uint32_t mip) const { return std::max(1u, width >> mip); }
     uint32_t sub_height(uint32_t mip) const { return std::max(1u, height >> mip); }
@@ -175,13 +190,15 @@ struct View : Object {
 VkImageView view_of_type(View* v, VkImageViewType type);
 
 /* ------------------------------------------------------------------ states and shaders */
-uint64_t blend_attachment_key(VkPipelineColorBlendAttachmentState (&attachments)[8], uint32_t alpha_to_coverage);
+uint64_t blend_attachment_key(VkPipelineColorBlendAttachmentState (&attachments)[8], uint32_t alpha_to_coverage, bool has_split = false);
 
 struct BlendState : Object {
     BlendState() : Object(Kind::BlendState) {}
     d3d::BLEND_DESC desc{};
     VkPipelineColorBlendAttachmentState attachments[8]{};
     uint64_t key = 0;   /* hash for pipeline keys */
+    std::unique_ptr<BlendState> tile;
+    std::unique_ptr<BlendState> split[2];   /* no dualSrcBlend: the two draws of a dual-source state (dual_source.h) */
 };
 struct DepthState : Object {
     DepthState() : Object(Kind::DepthState) {}

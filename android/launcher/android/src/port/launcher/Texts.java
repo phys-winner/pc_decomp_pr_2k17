@@ -80,7 +80,8 @@ public final class Texts {
     static final int RECOVERY_KEPT = 274;
     static final int DRIVER_DAMAGED = 275;
     static final int HIDE = 276;
-    static final int LAST = HIDE;
+    static final int WRONG_VERSION = 277;
+    static final int LAST = WRONG_VERSION;
 
     public static String editionPlay(Context context, String edition) {
         return ("whiplash".equals(edition) ? "☾  " : "▶  ") + fmt(context, PLAY_EDITION, editionName(edition));
@@ -868,6 +869,14 @@ public final class Texts {
          "El archivo del controlador está dañado o incompleto y no se ha guardado.",
          "Soubor ovladače je poškozený nebo neúplný a nebyl uložen."},
         {"Hide", "Скрыть", "Ausblenden", "Ukryj", "Masquer", "Nascondi", "Ocultar", "Skrýt"},
+        {"This copy of the game is a different version. The port runs only with the Steam version: %s does not match.",
+         "Это другая версия игры. Порт работает только с версией из Steam: файл %s не совпадает.",
+         "Diese Kopie des Spiels ist eine andere Version. Der Port läuft nur mit der Steam-Version: %s stimmt nicht überein.",
+         "Ta kopia gry to inna wersja. Port działa tylko z wersją ze Steam: plik %s się nie zgadza.",
+         "Cette copie du jeu est une autre version. Le portage ne fonctionne qu’avec la version Steam : %s ne correspond pas.",
+         "Questa copia del gioco è una versione diversa. Il port funziona solo con la versione Steam: %s non corrisponde.",
+         "Esta copia del juego es otra versión. El port solo funciona con la versión de Steam: %s no coincide.",
+         "Tato kopie hry je jiná verze. Port funguje jen s verzí ze služby Steam: soubor %s nesouhlasí."},
     };
 
     private static final int UNREAD = -2;
@@ -961,6 +970,7 @@ public final class Texts {
         case Failure.REMOTE: return t(context, E_REMOTE);
         case Failure.CHANGED: return t(context, E_CHANGED);
         case Failure.MD5_MISMATCH: return fmt(context, E_MD5_MISMATCH, f.detail);
+        case Failure.WRONG_VERSION: return fmt(context, WRONG_VERSION, f.detail);
         default: return fmt(context, E_IO, f.detail);
         }
     }

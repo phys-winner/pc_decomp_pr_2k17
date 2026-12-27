@@ -54,6 +54,7 @@ uint64_t win64_kernel_sem_objects(void);
 static pthread_once_t sched_once = PTHREAD_ONCE_INIT;
 static int policy;                 /* debug.prey.affinity */
 static int adpf_wanted;            /* debug.prey.adpf */
+static int adpf_workers;           /* debug.prey.adpf_workers */
 static _Atomic int64_t adpf_target_ns;
 static int64_t adpf_override_ns;
 static uint64_t mask_android;
@@ -100,6 +101,7 @@ static void init_once(void) {
     /* Only an explicit "1"/"true" turns the session on; unset or anything else leaves ADPF off. */
     const char *option = getenv("PORT_OPTION_ADPF");
     adpf_wanted = option && (!strcmp(option, "1") || !strcasecmp(option, "true")) && prop_int("debug.prey.adpf", 1);
+    adpf_workers = prop_int("debug.prey.adpf_workers", 0) == 1;
     fprintf(stderr, "PREY_ADPF_OPTION value=%s wanted=%d\n", option ? option : "(unset)", adpf_wanted);
     double ms = prop_double("debug.prey.adpf_ms", 0);
     if (ms >= 4 && ms <= 100) adpf_override_ns = (int64_t)(ms * 1e6);
@@ -140,11 +142,11 @@ static int apply_mask(pid_t tid, uint64_t mask) {
     return status;
 }
 
-__attribute__((visibility("default"))) void prey_sched_native_worker(const char *name, int foreground) {
+__attribute__((visibility("default"))) void prey_sched_native_worker(const char *name, int cores) {
     init();
     if (!policy) return;
     int saved = errno;
-    uint64_t wanted = foreground ? mask_render : (mask_little ? mask_little : mask_default);
+    uint64_t wanted = cores == 1 ? mask_render : cores == 2 || !mask_little ? mask_default : mask_little;
     int status = apply_mask(0, wanted);
     cpu_set_t got;
     uint64_t actual = 0;
@@ -180,14 +182,66 @@ static APerformanceHintSession *(*hint_create)(APerformanceHintManager *, const 
 static int (*hint_report)(APerformanceHintSession *, int64_t);
 static int (*hint_update)(APerformanceHintSession *, int64_t);
 static int (*hint_power_efficiency)(APerformanceHintSession *, bool);
+static int (*hint_set_threads)(APerformanceHintSession *, const pid_t *, size_t);
 static APerformanceHintSession *_Atomic hint_session;
 static pthread_mutex_t hint_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int hint_failed;
 static _Atomic uint64_t hint_reports, hint_report_errors;
+#define ADPF_MAX_WORKERS 128
+static pthread_mutex_t adpf_workers_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pid_t adpf_worker_tids[ADPF_MAX_WORKERS];
+static size_t adpf_worker_count;
+static _Atomic unsigned adpf_workers_generation;
+static _Atomic int adpf_workers_update_busy, adpf_workers_update_failed;
 static _Atomic int64_t hint_last_actual;
+
+static size_t adpf_workers_snapshot(pid_t *out) {
+    size_t count;
+    pthread_mutex_lock(&adpf_workers_mutex);
+    count = adpf_worker_count;
+    if (count) memcpy(out, adpf_worker_tids, count * sizeof(*out));
+    pthread_mutex_unlock(&adpf_workers_mutex);
+    return count;
+}
+
+/* setThreads runs with no host mutex held. Workers are the game's persistent JobSystem pool;
+ * the guest does not tear these threads down while gameplay is running. */
+static void adpf_update_workers(void) {
+    if (!adpf_workers || !atomic_load_explicit(&hint_session, memory_order_acquire) ||
+        atomic_load(&adpf_workers_update_failed)) return;
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&adpf_workers_update_busy, &expected, 1)) return;
+    for (;;) {
+        unsigned generation;
+        do {
+            generation = atomic_load_explicit(&adpf_workers_generation, memory_order_acquire);
+            pid_t workers[ADPF_MAX_WORKERS], tids[ADPF_MAX_WORKERS + 2];
+            size_t count = adpf_workers_snapshot(workers);
+            pid_t m = atomic_load(&main_tid), r = atomic_load(&render_tid);
+            size_t n = 0;
+            if (m) tids[n++] = m;
+            if (r && r != m) tids[n++] = r;
+            for (size_t i = 0; i < count; ++i)
+                if (workers[i] != m && workers[i] != r) tids[n++] = workers[i];
+            APerformanceHintSession *session = atomic_load_explicit(&hint_session, memory_order_acquire);
+            int status = (!hint_set_threads || !session || !n) ? -1 : hint_set_threads(session, tids, n);
+            if (status) {
+                if (!atomic_exchange(&adpf_workers_update_failed, 1))
+                    fprintf(stderr, "PREY_ADPF_WORKERS error=%d workers=%zu\n", status, count);
+                break;
+            }
+        } while (generation != atomic_load_explicit(&adpf_workers_generation, memory_order_acquire));
+        atomic_store_explicit(&adpf_workers_update_busy, 0, memory_order_release);
+        if (atomic_load(&adpf_workers_update_failed) ||
+            generation == atomic_load_explicit(&adpf_workers_generation, memory_order_acquire)) return;
+        expected = 0;
+        if (!atomic_compare_exchange_strong(&adpf_workers_update_busy, &expected, 1)) return;
+    }
+}
 
 static void adpf_try_create(void) {
     if (!adpf_wanted || atomic_load(&hint_session)) return;
+    int created = 0;
     pid_t m = atomic_load(&main_tid), r = atomic_load(&render_tid);
     if (!m || !r) return;
     pthread_mutex_lock(&hint_mutex);
@@ -200,6 +254,7 @@ static void adpf_try_create(void) {
             hint_report = (int (*)(APerformanceHintSession *, int64_t))dlsym(lib, "APerformanceHint_reportActualWorkDuration");
             hint_update = (int (*)(APerformanceHintSession *, int64_t))dlsym(lib, "APerformanceHint_updateTargetWorkDuration");
             hint_power_efficiency = (int (*)(APerformanceHintSession *, bool))dlsym(lib, "APerformanceHint_setPreferPowerEfficiency");
+            hint_set_threads = (int (*)(APerformanceHintSession *, const pid_t *, size_t))dlsym(lib, "APerformanceHint_setThreads");
         }
         APerformanceHintManager *manager = hint_manager ? hint_manager() : NULL;
         int32_t tids[2] = {m, r};
@@ -207,14 +262,21 @@ static void adpf_try_create(void) {
         if (session) {
             if (hint_power_efficiency) hint_power_efficiency(session, false);
             atomic_store(&hint_session, session);
+            created = 1;
         } else {
             hint_failed = 1;
         }
-        fprintf(stderr, "PREY_ADPF session=%d main=%d render=%d target_ms=%.2f manager=%d create=%d power_eff=%d\n",
-                session != NULL, (int)m, (int)r, adpf_target_ns / 1e6, manager != NULL, hint_create != NULL,
-                hint_power_efficiency != NULL);
+        pid_t workers[ADPF_MAX_WORKERS];
+        size_t worker_count = adpf_workers_snapshot(workers);
+        fprintf(stderr, "PREY_ADPF session=%d main=%d render=%d workers=%zu target_ms=%.2f manager=%d create=%d power_eff=%d set_threads=%d\n",
+                session != NULL, (int)m, (int)r, worker_count, adpf_target_ns / 1e6, manager != NULL, hint_create != NULL,
+                hint_power_efficiency != NULL, hint_set_threads != NULL);
     }
     pthread_mutex_unlock(&hint_mutex);
+    if (created) {
+        atomic_fetch_add_explicit(&adpf_workers_generation, 1, memory_order_release);
+        adpf_update_workers();
+    }
 }
 
 /* Called by the actual renderer limiter; zero cap uses the display rate. */
@@ -252,7 +314,21 @@ void prey_sched_role(int role) {
  * JobSystem workers on the mid tier: the CheckOcclusion job the main thread waits for runs there. */
 void prey_sched_named(pid_t tid, const char *name) {
     init();
-    if (policy != 3 || !name || strncmp(name, "JobSystem_Worker", 16)) return;
+    if (!name || strncmp(name, "JobSystem_Worker", 16)) return;
+    if (adpf_wanted && adpf_workers && tid > 0) {
+        int added = 0;
+        pthread_mutex_lock(&adpf_workers_mutex);
+        size_t i;
+        for (i = 0; i < adpf_worker_count; ++i) if (adpf_worker_tids[i] == tid) break;
+        if (i == adpf_worker_count && adpf_worker_count < ADPF_MAX_WORKERS) {
+            adpf_worker_tids[adpf_worker_count++] = tid;
+            atomic_fetch_add_explicit(&adpf_workers_generation, 1, memory_order_release);
+            added = 1;
+        }
+        pthread_mutex_unlock(&adpf_workers_mutex);
+        if (added) adpf_update_workers();
+    }
+    if (policy != 3) return;
     apply_mask(tid, mask_mid);
     static _Atomic int logged;
     if (atomic_fetch_add(&logged, 1) < 12) fprintf(stderr, "PREY_SCHED_WORKER tid=%d name=%s mask=mid\n", (int)tid, name);
@@ -412,6 +488,10 @@ void prey_sched_present(int64_t ns) {
     static int builds_logged;
     if (!builds_logged) { builds_logged = 1; dl_iterate_phdr(log_build_id, NULL); }
     init();
+    /* Short-lived threads (loading screens) take the render role too; the one that presents is the render thread. */
+    static _Thread_local pid_t self;
+    if (!self) self = (pid_t)syscall(SYS_gettid);
+    if (atomic_load_explicit(&render_tid, memory_order_relaxed) != self) atomic_store(&render_tid, self);
     int64_t interval = last_ns ? ns - last_ns : 0;
     last_ns = ns;
     int64_t waited = atomic_exchange_explicit(&main_wait_ns_pending, 0, memory_order_relaxed);

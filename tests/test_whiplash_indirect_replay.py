@@ -1,11 +1,15 @@
-"""Control-flow regressions for the incremental indirect-target replay."""
+"""Control-flow regressions for the incremental indirect-target replay, and its place beside tools/lift_orphans.py."""
+import json
 import sys
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import direct_calls
+import discover_prey_orphans
 import lift_one_whiplash as replay
+from prey_editions import edition
 
 
 def fixture(code):
@@ -79,3 +83,68 @@ def test_dispatch_replay_sorts_deduplicates_and_counts():
     assert replay.ROW.findall(result) == ['10', '20', '30']
     assert 'recomp_dispatch_count = 3;' in result
     assert replay.update_dispatch(result, {0x20}) == result
+
+
+def test_a_prototype_is_no_definition(tmp_path):
+    """A unit of tools/lift_orphans.py starts with its prototypes; the replay took them for a second definition and stopped."""
+    unit = tmp_path / 'recomp_funcs_0676.c'
+    unit.write_text('void L_000180E78260(CPU *c);\nvoid L_000180E7B0CF(CPU *c);\n\n'
+                    'void L_000180E78260(CPU *c)\n{\n    old();\n}\n\nvoid L_000180E7B0CF(CPU *c)\n{\n    keep();\n}\n')
+    owners, replayed = replay.source_owners(tmp_path)
+    assert owners == {0x180E78260: unit, 0x180E7B0CF: unit} and not replayed
+    text = replay.plan_sources(tmp_path, owners, {0x180E78260: 'void L_000180E78260(CPU *c)\n{\n    fixed();\n}'})[unit]
+    assert text.startswith('void L_000180E78260(CPU *c);\nvoid L_000180E7B0CF(CPU *c);\n')
+    assert 'fixed();' in text and 'keep();' in text and 'old();' not in text
+
+
+def test_replay_accepts_the_lifted_tree():
+    """What the replay checks before it writes, on the real tree (read only)."""
+    generated = edition('whiplash')['generated']
+    if not (generated / 'recomp_dispatch.c').is_file():
+        pytest.skip('no lifted sources')
+    owners, _ = replay.source_owners(generated)
+    rows = replay.ROW.findall((generated / 'recomp_dispatch.c').read_text(encoding='utf-8'))
+    assert owners.keys() == {int(va, 16) for va in rows}
+
+
+def test_direct_calls_only_to_declared_functions(tmp_path, monkeypatch):
+    """Without a prototype in recomp_funcs.h the unit does not compile, so such a target stays with dispatch()."""
+    monkeypatch.setattr(direct_calls, 'GEN', tmp_path)
+    (tmp_path / 'recomp_dispatch.c').write_text('    { 0x180E78095ull, L_000180E78095 },\n    { 0x180E78260ull, L_000180E78260 },\n')
+    (tmp_path / 'recomp_funcs.h').write_text('#pragma once\nvoid L_000180E78095(CPU *c);  /* 0x180e78095 sub_180E78095 */\n')
+    assert direct_calls.entries() == {0x180E78095}
+    declared = direct_calls.entries() | set(range(100000))      # transform() refuses a short table
+    monkeypatch.setattr(direct_calls, 'entries', lambda: declared)
+    monkeypatch.setattr(direct_calls, 'host_addresses', set)
+    unit = tmp_path / 'recomp_funcs_0674.c'
+    unit.write_text('    if (c->zf) { dispatch(c, 0x180E78260ull); return; }\n    dispatch(c, 0x180E78095ull); return;\n')
+    direct_calls.transform(paths=[unit])
+    assert unit.read_text() == '    if (c->zf) { dispatch(c, 0x180E78260ull); return; }\n    L_000180E78095(c); return;\n'
+
+
+def test_replay_keeps_the_hosted_header(tmp_path, monkeypatch, capsys):
+    """recomp_hosted.h is part of every object's stamp: a replay of two units must not make all of them stale."""
+    header, seen = tmp_path / 'recomp_hosted.h', []
+    header.write_text('old\n')
+    monkeypatch.setattr(direct_calls, 'configure', seen.append)
+    monkeypatch.setattr(direct_calls, 'transform', lambda paths: (seen.append(paths), header.write_text('new\n')))
+    replay.direct_calls_in(tmp_path, ['unit'])
+    assert seen == ['whiplash', ['unit']] and header.read_text() == 'old\n' and 'HOSTED_HEADER' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('name', ['base', 'whiplash'])
+def test_discovery_never_writes_the_lists(tmp_path, monkeypatch, name):
+    """The search finds 247 of the listed Mooncrash entries not at all; it used to write its result over the list."""
+    listed = tmp_path / 'list.txt'
+    listed.write_text('# reviewed\n0x180001000 0x180002000\n0x180001010 0x180002010\n')
+    monkeypatch.setattr(discover_prey_orphans, 'ROOT', tmp_path)
+    monkeypatch.setattr(discover_prey_orphans, 'edition', lambda which: {'orphans': listed, 'dll': None})
+    monkeypatch.setattr(discover_prey_orphans, 'discover', lambda dll: {0x180001000: [0x180002000], 0x180003000: [0x180002020]})
+    monkeypatch.setattr(sys, 'argv', ['discover_prey_orphans.py', '--edition', name])
+    before = listed.read_bytes()
+    discover_prey_orphans.main()
+    assert listed.read_bytes() == before
+    out = tmp_path / 'build/whiplash-lift'
+    assert '0x180003000 0x180002020' in (out / f'{name}-heuristic.orphan_entries.txt').read_text()
+    report = json.loads((out / 'orphan-discovery.json').read_text())
+    assert (report['not_in_config_list'], report['config_list_only']) == (1, 1)

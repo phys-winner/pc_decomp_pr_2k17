@@ -1,9 +1,13 @@
 #include "stability.h"
 #include "context.h"
+#include "box_area.h"
+#include "dual_source.h"
+#include "lever.h"
 #include "present.h"
 #include <sys/stat.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <deque>
 #include <cstring>
@@ -115,6 +119,54 @@ enum Dirty : uint64_t {
     D_TOPOLOGY = 256, D_DESCRIPTORS = 512, D_LAYOUT = 1024, D_ALL = ~0ull
 };
 
+/* Tiler levers, each behind its own switch; lever.h says which are on without one.  debug.prey.rdvk_live=1 (read
+ * once) re-reads them during play, twice a second between frames, so one session compares both arms of a frozen view. */
+struct Levers {
+    bool fragbarrier = false;   /* debug.prey.rdvk_fragbarrier: barriers stop at the fragment and compute stages */
+    bool carryclear = false;    /* debug.prey.rdvk_carryclear: a clear without draws waits for the next pass of its target */
+    int decalmerge = 0;         /* debug.prey.rdvk_decalmerge: 1 = decals that only read the normals stay in the pass that writes them, 2 = count */
+    int drawstate = 1;          /* debug.prey.rdvk_drawstate, a sum: 1 = vertex and index buffers that are bound already are not bound
+                                 * again, 2 = strides that did not change are not given again (on for Mali), 4 = a new descriptor set
+                                 * is written as a whole instead of copying its unchanged part from the last one, 8 = for measuring:
+                                 * the longer ways of before (every binding looked at for every draw, lists through com.cpp) */
+    int nodual = -1;            /* debug.prey.rdvk_nodual: 1 = two draws per dual-source draw; 2 = the single draw of 0.2 (wrong: it
+                                 * reads the first output), for timing; 3 = tile reads although the driver has the feature */
+    bool operator==(const Levers& o) const { return !memcmp(this, &o, sizeof o); }
+} levers;
+Levers read_levers() {
+    const bool mali = lever::mali(gpu.caps.vendor);
+    Levers l;
+    l.fragbarrier = lever::on(property("debug.prey.rdvk_fragbarrier"), mali);
+    l.carryclear = lever::on(property("debug.prey.rdvk_carryclear"), mali);
+    l.decalmerge = lever::number(property("debug.prey.rdvk_decalmerge"), mali ? 1 : 0);
+    l.nodual = atoi(property("debug.prey.rdvk_nodual").c_str());
+    l.drawstate = lever::number(property("debug.prey.rdvk_drawstate"), mali ? 7 : 1);
+    return l;
+}
+void poll_levers() {
+    static const bool live = property("debug.prey.rdvk_live") == "1";
+    static bool first = true;
+    static std::chrono::steady_clock::time_point next{};
+    if (!first && !live) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (!first && now < next) return;
+    next = now + std::chrono::milliseconds(500);
+    const Levers l = read_levers();
+    if (first || !(l == levers))
+        log("RDVK_LEVERS live=%d vendor=0x%x fragbarrier=%d carryclear=%d nodual=%d decalmerge=%d drawstate=%d", int(live), gpu.caps.vendor,
+            int(l.fragbarrier), int(l.carryclear), l.nodual, l.decalmerge, l.drawstate);
+    levers = l;
+    first = false;
+}
+
+/* Stage bits of a disabled feature may not stand in a barrier. */
+VkPipelineStageFlags on_device(VkPipelineStageFlags stages) {
+    if (!gpu.caps.geometry) stages &= ~VkPipelineStageFlags(VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT);
+    if (!gpu.caps.tessellation)
+        stages &= ~VkPipelineStageFlags(VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT);
+    return stages;
+}
+
 /* Pending barriers, flushed as one vkCmdPipelineBarrier. */
 struct Barriers {
     std::vector<VkImageMemoryBarrier> images;
@@ -125,6 +177,7 @@ struct Barriers {
         VkMemoryBarrier mem{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mem.srcAccessMask = memory_src; mem.dstAccessMask = memory_dst;
         rdvk_diag_barrier();
+        src = on_device(src); dst = on_device(dst);
         vk.vkCmdPipelineBarrier(cmd, src ? src : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dst ? dst : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
                                 memory_src ? 1 : 0, &mem, 0, nullptr, uint32_t(images.size()), images.data());
         images.clear(); src = dst = 0; memory_src = memory_dst = 0;
@@ -132,8 +185,11 @@ struct Barriers {
 };
 Barriers barriers;
 
-constexpr VkPipelineStageFlags SHADERS = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
-    VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+/* Stages before rasterization.  On a tiler the vertex and tiling work of later passes runs while earlier passes
+ * are still being shaded, unless a barrier makes it wait for them. */
+constexpr VkPipelineStageFlags GEOMETRY_SHADERS = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
+    VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+constexpr VkPipelineStageFlags SHADERS = GEOMETRY_SHADERS | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 constexpr VkPipelineStageFlags DEPTH_STAGES = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 
 void layout_access(VkImageLayout layout, bool source, VkPipelineStageFlags& stage, VkAccessFlags& access) {
@@ -141,6 +197,9 @@ void layout_access(VkImageLayout layout, bool source, VkPipelineStageFlags& stag
     case VK_IMAGE_LAYOUT_UNDEFINED: stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT; access = 0; break;
     case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
         stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        /* Shaders that read the target from the tile (dual_source.h) do so in the fragment stage.  As a source the output
+         * stage covers it: it is the later one.  Between the draws of a pass these reads keep the raster order by themselves. */
+        if (gpu.caps.tile_color && !source) stage |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         access = source ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
         break;
     case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
@@ -195,16 +254,46 @@ VkStencilOp stencil_op(uint32_t op) {
 }
 bool is_depth_texture(const Texture* t) { return t->aspect != VK_IMAGE_ASPECT_COLOR_BIT; }
 
-bool srv_layout_matches(const View& view, VkImageLayout layout) {
+/* An sRGB view of an image that was made as UNORM (formats.cpp makes all of them so). */
+bool srgb_view(VkFormat view, VkFormat image) {
+    return (view == VK_FORMAT_R8G8B8A8_SRGB && image == VK_FORMAT_R8G8B8A8_UNORM) || (view == VK_FORMAT_B8G8R8A8_SRGB && image == VK_FORMAT_B8G8R8A8_UNORM);
+}
+/* D3D11 clears through a view, vkCmdClearColorImage in the format of the image: what to write so that both are the same. */
+VkClearColorValue image_clear_value(VkClearColorValue c, VkFormat view, VkFormat image) {
+    if (srgb_view(view, image))
+        for (int i = 0; i < 3; ++i) {
+            const float x = c.float32[i] > 0 ? std::min(c.float32[i], 1.0f) : 0.0f;
+            c.float32[i] = x <= 0.0031308f ? x * 12.92f : 1.055f * std::pow(x, 1 / 2.4f) - 0.055f;
+        }
+    return c;
+}
+
+/* One past the last mip or layer of a range: counts can be VK_REMAINING_*, and Texture::layouts ends here (c1-144). */
+uint32_t mip_end(const Texture* t, const VkImageSubresourceRange& r) {
+    return r.baseMipLevel + std::min(r.levelCount, t->mips > r.baseMipLevel ? t->mips - r.baseMipLevel : 0u);
+}
+uint32_t layer_end(const Texture* t, const VkImageSubresourceRange& r) {
+    return r.baseArrayLayer + std::min(r.layerCount, t->layers > r.baseArrayLayer ? t->layers - r.baseArrayLayer : 0u);
+}
+/* Is everything the view shows in `layout`?  What `attached` shows as well may be in `attached_layout` instead. */
+bool srv_layout_matches(const View& view, VkImageLayout layout, const View* attached = nullptr, VkImageLayout attached_layout = VK_IMAGE_LAYOUT_UNDEFINED) {
     const Texture* t = view.texture;
     const auto& range = view.range;
-    if (t->layout(range.baseMipLevel, range.baseArrayLayer) != layout) return false;
-    if ((range.levelCount == 1 && range.layerCount == 1) || !gpu.caps.defer_attachment_transitions ||
-        !(t->bind & (d3d::BIND_RENDER_TARGET | d3d::BIND_DEPTH_STENCIL))) return true;
-    /* A render pass may have written a later mip or array layer of this SRV. */
-    for (uint32_t layer = range.baseArrayLayer; layer < range.baseArrayLayer + range.layerCount; ++layer)
-        for (uint32_t mip = range.baseMipLevel; mip < range.baseMipLevel + range.levelCount; ++mip)
-            if (t->layout(mip, layer) != layout) return false;
+    if (!attached) {
+        if (t->layout(range.baseMipLevel, range.baseArrayLayer) != layout) return false;
+        if (!t->mixed_layouts || (range.levelCount == 1 && range.layerCount == 1)) return true;
+    }
+    /* A render pass, a clear or a copy may have written a later mip or array layer of this view. */
+    const uint32_t mips = mip_end(t, range), layers = layer_end(t, range);
+    for (uint32_t layer = range.baseArrayLayer; layer < layers; ++layer)
+        for (uint32_t mip = range.baseMipLevel; mip < mips; ++mip) {
+            const VkImageLayout now = t->layout(mip, layer);
+            if (now == layout) continue;
+            if (!attached || now != attached_layout) return false;
+            const auto& a = attached->range;
+            if (mip < a.baseMipLevel || mip >= mip_end(t, a) || layer < a.baseArrayLayer || layer >= layer_end(t, a)) return false;
+        }
+    if (!attached && !range.baseMipLevel && !range.baseArrayLayer && mips == t->mips && layers == t->layers) view.texture->mixed_layouts = false;
     return true;
 }
 
@@ -218,8 +307,15 @@ struct DynamicCache {
     float blend[4] = {-1, -1, -1, -1};
     VkViewport viewport{}; VkRect2D scissor{};
     bool viewport_valid = false, scissor_valid = false;
+    uint32_t stride_count = 0; VkDeviceSize strides[MAX_VB];   /* of the bindings below stride_count */
 };
 DynamicCache dyn;
+/* The vertex and index buffers of the current command buffer.  Not dynamic state: a new pass keeps them. */
+struct BoundBuffers {
+    uint32_t count = 0; VkBuffer vertex[MAX_VB]; VkDeviceSize offset[MAX_VB];   /* of the bindings below count */
+    VkBuffer index = VK_NULL_HANDLE; VkDeviceSize index_offset = 0; VkIndexType index_type = VK_INDEX_TYPE_UINT16;
+};
+BoundBuffers bound_buffers;
 
 /* Descriptors pushed in the current command buffer (per layout entry). */
 struct PushedEntry { uint64_t a = 0, b = 0, c = 0, generation = 0; };
@@ -236,118 +332,13 @@ uint32_t changed_spaces = ~0u;
 std::atomic<uint64_t> uploaded_layout_epoch{0};
 uint64_t last_upload_epoch = 0;
 PushedEntry pushed[64];
+/* The writes that filled last_set0, by layout entry: a set of its own takes them over from here (render thread). */
+union DescriptorInfo { VkDescriptorBufferInfo buffer; VkDescriptorImageInfo image; VkBufferView texel; };
+std::vector<VkWriteDescriptorSet> set_writes;
+std::vector<DescriptorInfo> set_infos;
+std::vector<VkCopyDescriptorSet> set_copies;
 std::vector<PushedEntry> wide_pushed;
 VkDescriptorSet last_set0 = VK_NULL_HANDLE;
-
-/* debug.prey.rdvk_dyncb (PERF-PLAN 4.6): constant buffer sets (set 1) cached by set layout, buffers
- * and ranges; a draw passes the places of its constants as dynamic offsets.  Turnip copies the whole
- * pushed set into command memory at every vkCmdPushDescriptorSetKHR, and almost every draw of the
- * engine maps new constants (a DISCARD moves the buffer to a new stream slice), so the push set
- * used to change for nearly every draw.  A buffer about to be destroyed (cb_forget) takes the sets
- * that name it out of the cache; they are freed once the GPU passed the frames that used them. */
-struct CbKey {
-    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
-    uint32_t n = 0;
-    VkBuffer buffer[16] = {};
-    uint32_t range[16] = {};
-    bool operator==(const CbKey& o) const {
-        return layout == o.layout && n == o.n && !memcmp(buffer, o.buffer, sizeof(VkBuffer) * n) && !memcmp(range, o.range, 4 * n);
-    }
-};
-struct CbKeyHash {
-    size_t operator()(const CbKey& k) const {
-        uint64_t h = 1469598103934665603ull;
-        h = (h ^ uint64_t(k.layout)) * 1099511628211ull;
-        for (uint32_t i = 0; i < k.n; ++i) { h = (h ^ uint64_t(k.buffer[i])) * 1099511628211ull; h = (h ^ k.range[i]) * 1099511628211ull; }
-        return size_t(h);
-    }
-};
-struct CbBound { const PipelineLayout* layout = nullptr; VkDescriptorSet set = VK_NULL_HANDLE; CbKey key; uint32_t offset[16] = {}; uint64_t generation[16] = {}; };
-CbBound cb_bound[2];   /* graphics, compute: what the current command buffer has in set 1 */
-struct CbSet { VkDescriptorSet set; VkDescriptorPool pool; };
-std::unordered_map<CbKey, CbSet, CbKeyHash> cb_sets;
-std::unordered_map<VkBuffer, std::vector<CbKey>> cb_by_buffer;   /* keys may be stale (already evicted) */
-std::vector<VkDescriptorPool> cb_pools, cb_free_pools;
-std::vector<std::pair<uint64_t, VkDescriptorPool>> cb_retired;   /* (serial, pool): reset once completed */
-struct CbLater { uint64_t serial; CbSet set; };
-std::vector<CbLater> cb_free_later;                              /* evicted sets, freed once completed */
-std::mutex cb_forget_mutex;
-std::vector<VkBuffer> cb_forget_list;
-std::atomic<bool> cb_forget_pending{false};
-uint64_t cb_stat_hits = 0, cb_stat_new = 0, cb_stat_offsets = 0, cb_stat_flushes = 0, cb_stat_evicted = 0;
-
-void cb_reclaim(bool pressure = false) {
-    for (size_t i = 0; i < cb_free_later.size();) {
-        if (gpu.can_retire(cb_free_later[i].serial, pressure && cb_free_pools.empty())) {
-            vk.vkFreeDescriptorSets(gpu.device, cb_free_later[i].set.pool, 1, &cb_free_later[i].set.set);
-            cb_free_later[i] = cb_free_later.back();
-            cb_free_later.pop_back();
-        } else ++i;
-    }
-    for (size_t i = 0; i < cb_retired.size();) {
-        if (gpu.can_retire(cb_retired[i].first, pressure && cb_free_pools.empty())) {
-            vk.vkResetDescriptorPool(gpu.device, cb_retired[i].second, 0);
-            cb_free_pools.push_back(cb_retired[i].second);
-            cb_retired.erase(cb_retired.begin() + long(i));
-        } else ++i;
-    }
-}
-void cb_flush() {
-    for (VkDescriptorPool p : cb_pools) cb_retired.emplace_back(gpu.serial(), p);
-    cb_pools.clear();
-    cb_sets.clear();
-    cb_by_buffer.clear();
-    cb_free_later.clear();   /* their pools are reset as a whole */
-    for (CbBound& b : cb_bound) b = CbBound{};
-    ++cb_stat_flushes;
-    cb_reclaim();
-}
-CbSet cb_allocate(VkDescriptorSetLayout layout) {
-    for (int attempt = 0; attempt < 4; ++attempt) {
-        if (!cb_pools.empty()) {
-            VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-            info.descriptorPool = cb_pools.back(); info.descriptorSetCount = 1; info.pSetLayouts = &layout;
-            VkDescriptorSet set;
-            if (vk.vkAllocateDescriptorSets(gpu.device, &info, &set) == VK_SUCCESS) return CbSet{set, cb_pools.back()};
-        }
-        cb_reclaim(true);
-        if (!cb_free_pools.empty()) { cb_pools.push_back(cb_free_pools.back()); cb_free_pools.pop_back(); continue; }
-        VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 16384}};
-        VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        info.maxSets = 2048; info.poolSizeCount = 1; info.pPoolSizes = sizes;
-        VkDescriptorPool pool;
-        vk_check(vk.vkCreateDescriptorPool(gpu.device, &info, nullptr, &pool), "vkCreateDescriptorPool(cb)");
-        cb_pools.push_back(pool);
-    }
-    stop("rdvk: constant buffer descriptor set allocation failed");
-    return CbSet{};
-}
-/* The sets naming buffers that cb_forget() reported leave the cache (render thread, before a bind). */
-void cb_evict() {
-    std::vector<VkBuffer> list;
-    {
-        std::lock_guard<std::mutex> lock(cb_forget_mutex);
-        list.swap(cb_forget_list);
-        cb_forget_pending.store(false, std::memory_order_relaxed);
-    }
-    for (VkBuffer buffer : list) {
-        auto it = cb_by_buffer.find(buffer);
-        if (it == cb_by_buffer.end()) continue;
-        for (const CbKey& key : it->second) {
-            auto s = cb_sets.find(key);
-            if (s == cb_sets.end()) continue;
-            cb_free_later.push_back(CbLater{gpu.serial(), s->second});
-            cb_sets.erase(s);
-            ++cb_stat_evicted;
-        }
-        cb_by_buffer.erase(it);
-        for (CbBound& b : cb_bound)
-            for (uint32_t k = 0; k < b.key.n; ++k)
-                if (b.key.buffer[k] == buffer) { b = CbBound{}; break; }
-    }
-    cb_reclaim();
-}
 
 /* Descriptor pools for layouts above the push limit, one per frame slot. */
 struct PoolSlot { std::vector<VkDescriptorPool> pools; size_t next = 0; uint64_t serial = 0; };
@@ -496,6 +487,7 @@ void clamp_viewport(VkViewport& vp, VkRect2D pass) {
 }  // namespace
 
 void Context::init() {
+    poll_levers();   /* the first frame already; later ones after every Present */
     VkSamplerCreateInfo s{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     s.magFilter = s.minFilter = VK_FILTER_LINEAR; s.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     s.addressModeU = s.addressModeV = s.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -600,6 +592,25 @@ void Context::set_srv(Stage stage, uint32_t slot, View* v) {
     old = v;
     dirty_ |= D_DESCRIPTORS;
 }
+/* *SetConstantBuffers, *SetShaderResources, *SetSamplers with the caller's array of pointers.  The game binds mostly
+ * what is bound already; such an object is not even read (its check would load a cache line of its own). */
+template <class T, class Set> static void bind_changed(T* const* bound, uint32_t limit, uint32_t start, uint32_t n, uint64_t list, Set&& set) {
+    if (start >= limit) return;
+    n = std::min(n, limit - start);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint64_t raw = list ? rd64(list + 8 * uint64_t(i)) : 0;
+        if (raw != reinterpret_cast<uint64_t>(bound[start + i])) set(start + i, as<T>(raw));
+    }
+}
+void Context::bind_constant_buffers(Stage stage, uint32_t start, uint32_t n, uint64_t list) {
+    bind_changed(stage_[stage].cb, MAX_CB, start, n, list, [&](uint32_t slot, Buffer* b) { set_constant_buffer(stage, slot, b); });
+}
+void Context::bind_srvs(Stage stage, uint32_t start, uint32_t n, uint64_t list) {
+    bind_changed(stage_[stage].srv, MAX_SRV, start, n, list, [&](uint32_t slot, View* v) { set_srv(stage, slot, v); });
+}
+void Context::bind_samplers(Stage stage, uint32_t start, uint32_t n, uint64_t list) {
+    bind_changed(stage_[stage].sampler, MAX_SAMPLER, start, n, list, [&](uint32_t slot, Sampler* s) { set_sampler(stage, slot, s); });
+}
 void Context::set_sampler(Stage stage, uint32_t slot, Sampler* s) {
     if (slot < MAX_SAMPLER && stage_[stage].sampler[slot] != s) {
         changed_spaces |= descriptor_bit(stage, 1);
@@ -629,7 +640,10 @@ void Context::set_vertex_buffer(uint32_t slot, Buffer* b, uint32_t offset, uint3
     vb_[slot] = VertexBinding{b, offset, stride};
     dirty_ |= D_VB;
 }
-void Context::set_index_buffer(Buffer* b, uint32_t dxgi, uint32_t offset) { ib_ = b; ib_format_ = dxgi; ib_offset_ = offset; dirty_ |= D_IB; }
+void Context::set_index_buffer(Buffer* b, uint32_t dxgi, uint32_t offset) {
+    if (gpu.statecache && ib_ == b && ib_format_ == dxgi && ib_offset_ == offset) return;
+    ib_ = b; ib_format_ = dxgi; ib_offset_ = offset; dirty_ |= D_IB;
+}
 void Context::set_input_layout(InputLayout* l) {
     if (layout_ == l) return;
     layout_ = l;
@@ -676,7 +690,11 @@ void Context::set_targets(uint32_t count, View* const* rtvs, View* dsv) {
     bool same = dsv == dsv_ && used == rt_count_;
     for (uint32_t i = 0; same && i < used; ++i) same = next[i] == rtv_[i];
     if (same) return;
-    end_pass(PE_TARGETS);
+    /* debug.prey.rdvk_decalmerge: a decal pass stays open until the next command shows whether it needs another one
+     * (decal_join, sync_pass). */
+    const bool wait = levers.decalmerge == 1 && decal_draws_ && equal_.active();
+    if (wait && in_pass_ && !ui_enabled.load(std::memory_order_relaxed)) pass_stale_ = true;
+    else if (!(levers.carryclear && !in_pass_ && carry_clears())) end_pass(PE_TARGETS);
     for (uint32_t i = 0; i < MAX_RT; ++i) rtv_[i] = i < used ? next[i] : nullptr;
     rt_count_ = used;
     // A repeated OMSetDepthStencilState may now be elided. Attachment presence,
@@ -686,16 +704,64 @@ void Context::set_targets(uint32_t count, View* const* rtvs, View* dsv) {
     dirty_ |= D_PIPELINE | D_SCISSOR | D_VIEWPORT;
 }
 
+static bool fold_clears_on();
+
+/* The bound targets changed while a decal pass was open.  Goes on with that pass when the same targets are bound
+ * again, else ends it. */
+void Context::sync_pass() {
+    pass_stale_ = false;
+    if (!in_pass_) return;
+    bool same = dsv_ == ui_pass_ds_ && rt_count_ == pass_rt_count_;
+    for (uint32_t i = 0; same && i < rt_count_; ++i) same = rtv_[i] == ui_pass_rt_[i];
+    if (!same) end_pass(PE_TARGETS);
+}
+
+/* debug.prey.rdvk_carryclear: the targets change before anything was drawn into them.  Their pending clears
+ * become held clears, which the next pass of each target turns into its load op, instead of a pass of their
+ * own that loads and stores every other target.  False: a view cannot hold one, nothing was changed. */
+bool Context::carry_clears() {
+    bool pending = false;
+    for (const PendingClear& c : clear_) pending |= c.color || c.depth || c.stencil;
+    if (!pending) return false;
+    auto holds = [](const View* v) {
+        return v && v->texture && v->texture->image && (v->texture->kind == Kind::Texture2D || v->texture->kind == Kind::Texture1D) &&
+               !v->texture->ui_attachment && v->width && v->height && v->range.layerCount == 1 && v->range.levelCount == 1;
+    };
+    /* settle() may have to clear the image itself.  Through an sRGB view the last bit of that can differ from a load op
+     * CLEAR (image_clear_value), except for 0 and 1; other formats are not converted. */
+    auto same_value = [](const View* v, const VkClearColorValue& c) {
+        if (v->format == v->texture->vk_format) return true;
+        return srgb_view(v->format, v->texture->vk_format) && std::all_of(c.float32, c.float32 + 3, [](float x) { return x == 0.0f || x == 1.0f; });
+    };
+    if (!fold_clears_on()) return false;
+    for (uint32_t i = 0; i < MAX_RT; ++i)
+        if (clear_[i].color && !(i < rt_count_ && holds(rtv_[i]) && same_value(rtv_[i], clear_[i].value.color))) return false;
+    const PendingClear ds = clear_[MAX_RT];
+    if ((ds.depth || ds.stencil) && (!holds(dsv_) || dsv_->read_only_depth || dsv_->read_only_stencil)) return false;
+    View* rtv[MAX_RT]; PendingClear color[MAX_RT];
+    std::copy(rtv_, rtv_ + MAX_RT, rtv); std::copy(clear_, clear_ + MAX_RT, color);
+    View* dsv = dsv_;
+    const uint32_t count = rt_count_;
+    for (PendingClear& c : clear_) c = PendingClear{};
+    rt_count_ = 0; dsv_ = nullptr;   /* hold_clear refuses a bound target */
+    for (uint32_t i = 0; i < count; ++i)
+        if (color[i].color) hold_clear(rtv[i], true, false, false, color[i].value);
+    if (ds.depth || ds.stencil) hold_clear(dsv, false, ds.depth, ds.stencil, ds.value);
+    rt_count_ = count; dsv_ = dsv;   /* the caller replaces them */
+    ++carried_clears;
+    return true;
+}
+
 /* ------------------------------------------------------------------ transitions */
 void Context::transition(Texture* t, const VkImageSubresourceRange& range, VkImageLayout layout, bool rebind) {
-    uint32_t mip_end = range.baseMipLevel + (range.levelCount == VK_REMAINING_MIP_LEVELS ? t->mips - range.baseMipLevel : range.levelCount);
-    uint32_t layer_end = range.baseArrayLayer + (range.layerCount == VK_REMAINING_ARRAY_LAYERS ? t->layers - range.baseArrayLayer : range.layerCount);
-    mip_end = std::min(mip_end, t->mips);         /* never past the layouts vector (c1-144) */
-    layer_end = std::min(layer_end, t->layers);
-    for (uint32_t layer = range.baseArrayLayer; layer < layer_end; ++layer)
-        for (uint32_t mip = range.baseMipLevel; mip < mip_end; ++mip) {
+    if (layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL || layout == VK_IMAGE_LAYOUT_GENERAL) equal_lost(t);   /* a write follows */
+    const uint32_t mips = mip_end(t, range), layers = layer_end(t, range);
+    t->mixed_layouts = range.baseMipLevel || range.baseArrayLayer || mips != t->mips || layers != t->layers;
+    for (uint32_t layer = range.baseArrayLayer; layer < layers; ++layer)
+        for (uint32_t mip = range.baseMipLevel; mip < mips; ++mip) {
             VkImageLayout& current = t->layouts[layer * t->mips + mip];
-            if (current == layout && !rebind) continue;
+            /* Two transfers into one subresource (a settled clear, then an upload) need a barrier in the same layout. */
+            if (current == layout && !rebind && layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) continue;
             VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             VkPipelineStageFlags src, dst;
             layout_access(current, true, src, b.srcAccessMask);
@@ -706,6 +772,12 @@ void Context::transition(Texture* t, const VkImageSubresourceRange& range, VkIma
                 b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
             }
             layout_access(layout, false, dst, b.dstAccessMask);
+            if (levers.fragbarrier && (dst & GEOMETRY_SHADERS)) {
+                /* Pixel and compute shaders read nearly every render target.  A geometry-stage read
+                 * gets a barrier of its own (geometry_visible, before the draw). */
+                dst &= ~GEOMETRY_SHADERS;
+                t->geometry_hidden = true;
+            }
             b.oldLayout = current; b.newLayout = layout;
             b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             b.image = t->image;
@@ -778,6 +850,7 @@ static VkImageLayout depth_attachment_layout(const View* view) {
 
 void Context::begin_pass(bool clear_only) {
     std::copy(rtv_,rtv_+MAX_RT,ui_pass_rt_); ui_pass_ds_ = dsv_;
+    pass_rt_count_ = rt_count_; pass_stale_ = false;
     cmd_ = gpu.cmd();
     uint64_t fold_before = held_folded_;
     if (!held_.empty()) {
@@ -822,6 +895,7 @@ void Context::begin_pass(bool clear_only) {
         a.loadOp = clear_[i].color ? VK_ATTACHMENT_LOAD_OP_CLEAR : clear_[i].discard ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
         a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         a.clearValue = clear_[i].value;
+        if (a.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD) equal_lost(rtv_[i]->texture);
         width = std::min(width, rtv_[i]->width); height = std::min(height, rtv_[i]->height);
     }
     VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -993,6 +1067,24 @@ void retire(std::vector<uint32_t>& slots, uint64_t serial) {
 }  // namespace
 
 void Context::trace_poll() {
+    poll_levers();
+    equal_.reset();
+    merge_stats_.frames += levers.decalmerge != 0;
+    if (frames % 600 == 300) {
+        if (const MergeStats& m = merge_stats_; m.frames) {
+            const double n = double(m.frames), all = double(std::max<uint64_t>(m.draws, 1));
+            log("RDVK_DECAL_MERGE frames=%llu per frame: passes=%.2f draws=%.2f merged=%.2f breaks_overlap=%.2f breaks_unknown_box=%.2f breaks_other=%.2f whole_share=%.3f",
+                (unsigned long long)m.frames, double(m.passes) / n, double(m.draws) / n, double(m.merged) / n, double(m.overlap) / n,
+                double(m.unknown) / n, double(m.other) / n, double(m.whole) / all);
+        }
+        merge_stats_ = MergeStats{};
+        if (levers.fragbarrier || levers.carryclear)
+            log("RDVK_LEVER_STATS per frame: carried_clears=%.2f geometry_barriers=%.2f", double(carried_clears) / 600, double(geometry_barriers) / 600);
+        carried_clears = geometry_barriers = 0;
+        if (dual_draws_ || tile_draws_) log("RDVK_DUAL_SOURCE second_draws_per_frame=%.2f tile_draws_per_frame=%.2f",
+            double(dual_draws_) / 600, double(tile_draws_) / 600);
+        dual_draws_ = tile_draws_ = 0;
+    }
     static std::string last = property("debug.fp.rdvk_trace");
     if (tracing) { tracing = false; log("RDVK_TRACE end frame=%llu", (unsigned long long)frames); }
     if (Texture* t = dump_pending) {
@@ -1451,6 +1543,7 @@ bool Context::hold_clear(View* v, bool color, bool depth, bool stencil, const Vk
         h.range = v->range; h.width = v->width; h.height = v->height; h.format = v->format;
         held_.push_back(t);
     }
+    changed_spaces |= all_stage_cb << 2;   /* a draw that samples it settles it first */
     if (color) { h.color = true; h.value.color = value.color; }
     if (depth) { h.depth = true; h.value.depthStencil.depth = value.depthStencil.depth; }
     if (stencil) { h.stencil = true; h.value.depthStencil.stencil = value.depthStencil.stencil; }
@@ -1475,7 +1568,8 @@ void Context::settle(Texture* t) {
     barriers.flush(cmd_);
     uint32_t q0 = transfer_begin(cmd_);
     if (h.color) {
-        vk.vkCmdClearColorImage(cmd_, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &h.value.color, 1, &h.range);
+        const VkClearColorValue value = image_clear_value(h.value.color, h.format, t->vk_format);
+        vk.vkCmdClearColorImage(cmd_, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &h.range);
     } else {
         VkImageSubresourceRange range = h.range;
         range.aspectMask = (h.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (h.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
@@ -1517,7 +1611,7 @@ void Context::fold_held_clears(uint32_t width, uint32_t height) {
         const Texture::HeldClear& h = t->held;
         bool fits = !h.color && same_range(h.range, dsv_->range) && h.format == dsv_->format && h.width == dsv_->width && h.height == dsv_->height &&
                     dsv_->width <= width && dsv_->height <= height && !(h.depth && dsv_->read_only_depth) &&
-                    !(h.stencil && dsv_->read_only_stencil);
+                    !(h.stencil && (dsv_->read_only_stencil || depth_attachment_layout(dsv_) == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL));
         if (fits) {
             PendingClear& c = clear_[MAX_RT];
             if (h.depth && !c.depth) { c.depth = true; c.value.depthStencil.depth = h.value.depthStencil.depth; }
@@ -1531,8 +1625,225 @@ void Context::fold_held_clears(uint32_t width, uint32_t height) {
     }
 }
 
+/* CryEngine draws each deferred decal as a cube around it.  box_area.h gives the rectangle a cube can touch. */
+constexpr uint64_t DECAL_BOX_VS = 0xf4ef9689fbf3b691ull;
+
+/* The extent of the cube, read back once from the buffers the engine draws it with. */
+bool Context::decal_corners(uint32_t first, int32_t base) {
+    const VertexBinding& v = vb_[0];
+    if (!v.buffer || !v.stride || !ib_ || !layout_) return false;
+    const InputLayout::Attribute* position = nullptr;
+    for (const auto& a : layout_->attributes) if (a.location == 0 && a.binding == 0) position = &a;
+    if (!position || (position->format_dxgi != 2 && position->format_dxgi != 6)) return false;   /* RGBA32F, RGB32F */
+    if ((v.buffer->desc.BindFlags | ib_->desc.BindFlags) & d3d::BIND_UNORDERED_ACCESS) return false;   /* a shader can change it */
+    const DecalMesh::Key key{v.buffer, ib_, v.buffer->backing_generation, ib_->backing_generation, v.offset, v.stride, position->offset,
+                             position->format_dxgi, ib_offset_, ib_format_, first, base};
+    if (decal_mesh_.key == key) return decal_mesh_.ok;
+    /* A cube that keeps moving is not worth a wait for the GPU: four, then one in ten seconds. */
+    if (decal_reads_ >= 4 && frames < decal_read_frame_ + 600) return false;
+    ++decal_reads_;
+    decal_read_frame_ = frames;
+    decal_mesh_ = DecalMesh{};
+    auto read = [&](Buffer* from, uint64_t at, uint32_t bytes, std::vector<uint8_t>& out) {
+        if (at + bytes > from->desc.ByteWidth) return false;
+        Buffer* copy = nullptr;
+        d3d::BUFFER_DESC desc{};
+        desc.ByteWidth = bytes; desc.Usage = 3; desc.CPUAccessFlags = 0x20000;   /* STAGING, CPU read */
+        if (create_buffer(desc, nullptr, &copy, false) != d3d::HR_S_OK) return false;
+        const d3d::BOX box{uint32_t(at), 0, 0, uint32_t(at) + bytes, 1, 1};
+        copy_region(copy, 0, 0, 0, 0, from, 0, &box);
+        d3d::MAPPED_SUBRESOURCE m{};
+        const bool ok = map(copy, 0, 1, 0, &m) == d3d::HR_S_OK && m.pData;
+        if (ok) { out.resize(bytes); memcpy(out.data(), reinterpret_cast<const void*>(m.pData), bytes); unmap(copy, 0); }
+        release(copy);
+        return ok;
+    };
+    const uint32_t index_bytes = ib_format_ == 42 ? 4 : 2;
+    std::vector<uint8_t> raw;
+    /* The buffers may lie in pools that the engine keeps writing to: only a write into the bytes read here counts. */
+    decal_mesh_.key = key;
+    decal_mesh_.index_at = uint64_t(ib_offset_) + uint64_t(first) * index_bytes;
+    decal_mesh_.index_bytes = 36 * index_bytes;
+    if (!read(ib_, decal_mesh_.index_at, decal_mesh_.index_bytes, raw)) return false;
+    int64_t low = INT64_MAX, high = -1;
+    for (uint32_t i = 0; i < 36; ++i) {
+        uint32_t index = 0;
+        memcpy(&index, raw.data() + i * index_bytes, index_bytes);
+        low = std::min(low, int64_t(index) + base); high = std::max(high, int64_t(index) + base);
+    }
+    if (low < 0 || high - low >= 36) return false;
+    const uint32_t position_bytes = position->format_dxgi == 2 ? 16 : 12;
+    decal_mesh_.vertex_at = v.offset + uint64_t(low) * v.stride + position->offset;
+    decal_mesh_.vertex_bytes = uint32_t(high - low) * v.stride + position_bytes;
+    if (!read(v.buffer, decal_mesh_.vertex_at, decal_mesh_.vertex_bytes, raw)) return false;
+    bool ok = true;
+    for (int64_t i = 0; i <= high - low; ++i) {
+        float p[4] = {0, 0, 0, 1};
+        memcpy(p, raw.data() + size_t(i) * v.stride, position_bytes);
+        ok &= p[3] == 1.0f;
+        for (int k = 0; k < 3; ++k) {
+            ok &= std::isfinite(p[k]);
+            decal_mesh_.lo[k] = i ? std::min(decal_mesh_.lo[k], p[k]) : p[k];
+            decal_mesh_.hi[k] = i ? std::max(decal_mesh_.hi[k], p[k]) : p[k];
+        }
+    }
+    decal_mesh_.ok = ok;
+    log("RDVK_DECAL_CUBE ok=%d vertices=%lld lo=%g,%g,%g hi=%g,%g,%g stride=%u", int(ok), (long long)(high - low + 1), double(decal_mesh_.lo[0]),
+        double(decal_mesh_.lo[1]), double(decal_mesh_.lo[2]), double(decal_mesh_.hi[0]), double(decal_mesh_.hi[1]), double(decal_mesh_.hi[2]), v.stride);
+    return ok;
+}
+
+/* The bytes [at, at + size) of a buffer change. */
+void Context::decal_mesh_written(const Buffer* b, uint64_t at, uint64_t size) {
+    const DecalMesh& m = decal_mesh_;
+    auto hit = [&](const Buffer* mine, uint64_t from, uint64_t bytes) { return b == mine && at < from + bytes && from < at + size; };
+    if (hit(m.key.vertices, m.vertex_at, m.vertex_bytes) || hit(m.key.indices, m.index_at, m.index_bytes)) decal_mesh_ = DecalMesh{};
+}
+
+/* True: draw_box_ is the rectangle of this decal box (empty = off the screen). */
+bool Context::decal_box(uint32_t count, uint32_t first, int32_t base, uint32_t instances) {
+    if (count != 36 || instances != 1 || !viewport_set_ || !dsv_) return false;
+    if (shader_[HS] || shader_[GS]) return false;
+    /* The constants this draw will read: the slice of a dynamic buffer, or the last update of a default one (its
+     * mapped memory shows them only after the GPU has copied them). */
+    auto bytes_of = [](const Buffer* b) -> const uint8_t* {
+        if (!b) return nullptr;
+        if (b->dynamic) return std::max(b->last_write, b->copied) > gpu.proven() ? nullptr : b->mapped;   /* a GPU copy writes it */
+        return b->shadow.size() == b->desc.ByteWidth ? b->shadow.data() : nullptr;
+    };
+    const Buffer *world = stage_[VS].cb[0], *view = stage_[VS].cb[13];
+    const uint8_t *world_bytes = bytes_of(world), *view_bytes = bytes_of(view);
+    if (!world_bytes || !view_bytes || !decal_corners(first, base)) {
+        static unsigned noted = 0;
+        if (noted < 4 && ++noted)
+            log("RDVK_DECAL_BOX unknown cb0=%d:%d cb13=%d:%d mesh=%d reads=%u", world ? int(world->dynamic) : -1, int(world_bytes != nullptr),
+                view ? int(view->dynamic) : -1, int(view_bytes != nullptr), int(decal_mesh_.ok), decal_reads_);
+        return false;
+    }
+    uint32_t width = dsv_->width, height = dsv_->height;
+    for (uint32_t i = 0; i < rt_count_; ++i) if (rtv_[i]) { width = std::min(width, rtv_[i]->width); height = std::min(height, rtv_[i]->height); }
+    const auto area = box_area::of_decal(world_bytes, world->desc.ByteWidth, view_bytes, view->desc.ByteWidth, decal_mesh_.lo, decal_mesh_.hi,
+        box_area::Viewport{viewport_.TopLeftX, viewport_.TopLeftY, viewport_.Width, viewport_.Height}, width, height);
+    if (area.kind == box_area::Kind::Whole) return false;
+    draw_box_ = equal_images::Rect{area.x, area.y, area.x + int32_t(area.width), area.y + int32_t(area.height)};
+    return true;
+}
+
+bool Context::decal_draw(uint32_t count, uint32_t first, int32_t base, uint32_t instances) {
+    if (__builtin_expect(!levers.decalmerge, 1) || shader_[VS]->hash != DECAL_BOX_VS) return false;
+    draw_box_on_ = decal_box(count, first, base, instances);
+    decal_current_ = true;
+    return true;
+}
+void Context::decal_drawn() {
+    decal_current_ = false;
+    if (joined_) decal_leave();
+    ++decal_draws_;
+    ++merge_stats_.draws;
+    merge_stats_.whole += !draw_box_on_;
+    draw_box_on_ = false;
+}
+
+/* debug.prey.rdvk_decalmerge.  The decals blend into the normals (A) and read their old value from a copy (B) made
+ * before the first one.  A decal that does not write the normals has them masked, so the engine attaches the copy
+ * instead and reads A: the normals target changes places 16 times in 48 draws, and a tiler stores and loads three
+ * targets and the depth buffer each time.  B is never written, so it equals A in every pixel no decal has changed since
+ * the copy.  A masked draw whose box holds no such pixel reads B and stays in the pass that has A attached.  The result
+ * is the same because this pixel shader reads t1 only with an integer load at its own pixel, mip 0 (checked in its
+ * code); any other shader draws as before. */
+constexpr uint64_t DECAL_NORMALS_PS = 0x75668b51173dea97ull;
+constexpr uint32_t DECAL_NORMALS_SLOT = 1;
+
+static const void* image_id(const Object* o) { return o; }
+
+/* copy_resource has recorded a copy of every pixel. */
+void Context::equal_copied(Texture* d, Texture* s) {
+    auto fits = [](const Texture* t) {
+        constexpr uint32_t bind = d3d::BIND_RENDER_TARGET | d3d::BIND_SHADER_RESOURCE;
+        return t->kind == Kind::Texture2D && t->image && t->usage == d3d::USAGE_DEFAULT && t->mips == 1 && t->layers == 1 && t->samples == 1 &&
+               t->aspect == VK_IMAGE_ASPECT_COLOR_BIT && (t->bind & bind) == bind && !t->xlat && !t->ui_attachment;
+    };
+    if (!levers.decalmerge || !fits(d) || !fits(s) || d->width != s->width || d->height != s->height || d->vk_format != s->vk_format) return;
+    equal_.copied(image_id(d), image_id(s));
+}
+
+/* The bound targets this draw may write (prepare_draw, before anything replaces them again). */
+void Context::equal_draw() {
+    for (uint32_t i = 0; i < rt_count_; ++i) {
+        View* v = rtv_[i];
+        if (!v || !equal_.has(image_id(v->texture)) || (blend_ && !blend_->attachments[i].colorWriteMask)) continue;
+        const void* image = image_id(v->texture);
+        if (!draw_box_on_) { equal_.wrote(image); return; }
+        equal_.wrote(image, draw_box_);
+        if (i == 0) equal_rtv_[image == equal_.first() ? 0 : 1] = v;
+    }
+    View* read = shader_[PS] && shader_[PS]->hash == DECAL_NORMALS_PS ? stage_[PS].srv[DECAL_NORMALS_SLOT] : nullptr;
+    if (read && equal_.has(image_id(read->texture))) equal_srv_[image_id(read->texture) == equal_.first() ? 0 : 1] = read;
+}
+
+/* A masked decal: attach the image it reads and read the one it has attached, when both are equal in its box. */
+void Context::decal_join() {
+    if (levers.decalmerge != 1 || !decal_current_ || !shader_[PS] || shader_[PS]->hash != DECAL_NORMALS_PS) return;
+    View *bound = rt_count_ ? rtv_[0] : nullptr, *read = stage_[PS].srv[DECAL_NORMALS_SLOT];
+    if (!bound || !read || !blend_ || blend_->attachments[0].colorWriteMask || !equal_.has(image_id(bound->texture)) ||
+        image_id(read->texture) != equal_.other(image_id(bound->texture)))
+        return;
+    if (in_pass_ && (!pass_stale_ || ui_pass_rt_[0] == bound)) return;   /* its own pass is open */
+    const bool open = in_pass_ && ui_pass_rt_[0] && ui_pass_rt_[0]->texture == read->texture;
+    /* A pass of its own is only opened with the other target while everything is still equal: later a draw that needs
+     * the engine's target could follow and cost one pass more than before. */
+    if (!open && equal_.changed()) return;
+    auto keep = [&](uint64_t& reason, const char* why) {
+        if (!open) return;   /* nothing breaks */
+        ++reason;
+        static unsigned noted = 0;
+        if (&reason == &merge_stats_.other && noted < 8 && ++noted) log("RDVK_DECAL_MERGE_BREAK why=%s", why);
+    };
+    if (!equal_.equal_in(draw_box_on_ ? draw_box_ : equal_images::Rect{0, 0, INT32_MAX, INT32_MAX}))
+        return draw_box_on_ ? keep(merge_stats_.overlap, "overlap") : keep(merge_stats_.unknown, "box");
+    const uint32_t other = image_id(read->texture) == equal_.first() ? 0 : 1;   /* the index of the image the draw reads */
+    View *target = open ? ui_pass_rt_[0] : equal_rtv_[other], *same = equal_srv_[1 - other];
+    if (!target || target->texture != read->texture || !same || same->texture != bound->texture) return keep(merge_stats_.other, "no view yet");
+    if (target->format != bound->format || target->width != bound->width || target->height != bound->height || same->format != read->format ||
+        same->dxgi != read->dxgi || same->view_type != read->view_type)
+        return keep(merge_stats_.other, "view");
+    if (bound->texture->holds_clear() || read->texture->holds_clear() || ui_enabled.load(std::memory_order_relaxed)) return keep(merge_stats_.other, "clear or ui");
+    if (in_pass_ && open && !srv_layout_matches(*same, srv_layout(same))) return keep(merge_stats_.other, "layout");
+    /* Nothing else may read or write either image in this draw. */
+    for (uint32_t s = 0; s < 5; ++s) {
+        if (!shader_[s]) continue;
+        for (const Shader::BindingInfo& b : shader_[s]->bindings) {
+            const View* v = b.space == 2 && b.slot < MAX_SRV ? stage_[s].srv[b.slot] : b.space == 3 && b.slot < MAX_UAV ? uav_gfx_[b.slot] : nullptr;
+            if (v && v->texture && equal_.has(image_id(v->texture)) && !(s == PS && b.space == 2 && b.slot == DECAL_NORMALS_SLOT))
+                return keep(merge_stats_.other, "second use");
+        }
+    }
+    for (uint32_t i = 1; i < rt_count_; ++i)
+        if (rtv_[i] && equal_.has(image_id(rtv_[i]->texture))) return keep(merge_stats_.other, "second target");
+    joined_rtv_ = bound; joined_srv_ = read; joined_ = true;
+    rtv_[0] = target;
+    stage_[PS].srv[DECAL_NORMALS_SLOT] = same;
+    changed_spaces |= descriptor_bit(PS, 2);
+    dirty_ |= D_DESCRIPTORS;
+    ++merge_stats_.merged;
+}
+
+/* The draw's state is recorded: the guest's bindings again.  The open pass is not theirs. */
+void Context::decal_leave() {
+    rtv_[0] = joined_rtv_;
+    stage_[PS].srv[DECAL_NORMALS_SLOT] = joined_srv_;
+    joined_ = false;
+    changed_spaces |= descriptor_bit(PS, 2);
+    dirty_ |= D_DESCRIPTORS;
+    pass_stale_ = in_pass_;
+}
+
 void Context::end_pass(uint8_t why) {
-    if (in_pass_) ++pass_ends[why < PE_COUNT ? why : PE_OTHER];
+    if (in_pass_) {
+        ++pass_ends[why < PE_COUNT ? why : PE_OTHER];
+        merge_stats_.passes += decal_draws_ != 0;
+        decal_draws_ = 0;
+    }
     if (!in_pass_) {
         bool pending = false;
         for (const PendingClear& c : clear_) pending |= c.color || c.depth || c.stencil;
@@ -1550,6 +1861,7 @@ void Context::end_pass(uint8_t why) {
         for (uint32_t i = pass_vk_draws_; i < bigpad; ++i) vk.vkCmdDraw(cmd_, 0, 1, 0, 0);
     vk.vkCmdEndRendering(cmd_);
     in_pass_ = false;
+    pass_stale_ = false;
     pass_area_limited_ = false;
     if (gpu.gputime && pass_q0_ != UINT32_MAX) {
         gpu.timing_note(pass_q0_, gpu.timestamp(cmd_), pass_key_, pass_label_, uint32_t(draws - pass_draws0_));
@@ -1559,6 +1871,8 @@ void Context::end_pass(uint8_t why) {
 
 void Context::clear_rtv(View* v, const float color[4]) {
     if (!v) return;
+    equal_lost(v->texture);
+    if (pass_stale_) sync_pass();
     with_ui("clear",&v,[&] {
         if (tracing)
             log("RDVK_TRACE clear_rtv tex=%p dxgi=%u current=%d in_pass=%d color=%g,%g,%g,%g", static_cast<void*>(v->texture), v->texture->dxgi,
@@ -1591,6 +1905,7 @@ void Context::clear_rtv(View* v, const float color[4]) {
         barriers.flush(cmd_);
         VkClearColorValue value;
         memcpy(value.float32, color, 16);
+        value = image_clear_value(value, v->format, v->texture->vk_format);
         uint32_t q0 = transfer_begin(cmd_);
         vk.vkCmdClearColorImage(cmd_, v->texture->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &v->range);
         transfer_end(q0, cmd_, "clear_rt", v->texture);
@@ -1604,6 +1919,7 @@ void Context::clear_dsv(View* v, uint32_t flags, float depth, uint8_t stencil) {
     flags &= ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? 1u : 0u) |
              ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? 2u : 0u);
     if (!flags) return;
+    if (pass_stale_) sync_pass();
     ui_clear_depth_alias(v,flags,depth,stencil);
     with_ui("clear_depth",&v,[&] {
         bool clear_depth = flags & 1, clear_stencil = (flags & 2) && (v->texture->aspect & VK_IMAGE_ASPECT_STENCIL_BIT);
@@ -1676,7 +1992,6 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
     (void)shaders; (void)count;
     const bool layout_changed = pushed_layout != layout || pushed_point != point;
     if (gpu.descskip && layout_changed) {
-        cb_bound[point == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0] = CbBound{};
         last_set0 = VK_NULL_HANDLE;
     }
     if (layout->entries.empty()) {
@@ -1685,24 +2000,31 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
         return;
     }
     const size_t limit = layout->entries.size();
+    const bool push = layout->push;
+    const bool reset = layout_changed || (!push && (!gpu.descskip || !last_set0));
+    /* changed_spaces names everything the descriptors can depend on, except layouts that an upload set on its own thread. */
+    uint32_t dirty_spaces = ~0u;
+    if (gpu.descskip) {
+        const uint64_t epoch = uploaded_layout_epoch.load(std::memory_order_acquire);
+        if (epoch != last_upload_epoch) changed_spaces |= all_stage_cb << 2;
+        last_upload_epoch = epoch;
+        if (!push && (levers.drawstate & 8)) changed_spaces = ~0u;
+        dirty_spaces = changed_spaces;
+        if (!reset && !(dirty_spaces & layout->spaces)) {
+            descriptor_writes_skipped_ += limit;
+            return;
+        }
+        changed_spaces = 0;
+    }
+    /* Pushed: the changed writes in a row.  A set: every write in its own place, because a changed set is a new one. */
     VkWriteDescriptorSet local_writes[64], *writes = local_writes;
-    VkDescriptorBufferInfo local_buffers[64], *buffers = local_buffers;
-    VkDescriptorImageInfo local_images[64], *images = local_images;
-    VkBufferView local_texels[64], *texels = local_texels;
-    if (limit > 64) {
-        // Additional physical pages of very large storage views can exceed the
-        // inline descriptor cache. Keep the ordinary draw path allocation-free.
-        thread_local std::vector<VkWriteDescriptorSet> wide_writes;
-        thread_local std::vector<VkDescriptorBufferInfo> wide_buffers;
-        thread_local std::vector<VkDescriptorImageInfo> wide_images;
-        thread_local std::vector<VkBufferView> wide_texels;
-        wide_writes.resize(limit); writes = wide_writes.data();
-        wide_buffers.resize(limit); buffers = wide_buffers.data();
-        wide_images.resize(limit); images = wide_images.data();
-        wide_texels.resize(limit); texels = wide_texels.data();
+    DescriptorInfo local_infos[64], *infos = local_infos;
+    if (!push || limit > 64) {   /* more than 64: additional physical pages of very large storage views */
+        if (set_writes.size() < limit) { set_writes.resize(limit); set_infos.resize(limit); }
+        writes = set_writes.data();
+        infos = set_infos.data();
     }
     uint32_t n = 0;
-    bool reset = layout_changed || (!layout->push && (!gpu.descskip || !last_set0));
     PushedEntry* previous = pushed;
     size_t cached = 64;
     if (gpu.descskip && limit > cached) {
@@ -1710,28 +2032,18 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
         previous = wide_pushed.data();
         cached = limit;
     }
-    // A changed ordinary set is immutable once recorded. Copy its unchanged bindings
-    // into the new set. If every entry matches, leave the original set bound.
-    thread_local std::vector<VkCopyDescriptorSet> unchanged;
-    unchanged.clear();
     pushed_layout = layout; pushed_point = point;
-    const bool fast_push = gpu.descskip && layout->push;
-    uint32_t dirty_spaces = changed_spaces;
-    if (fast_push) {
-        uint64_t epoch = uploaded_layout_epoch.load(std::memory_order_acquire);
-        if (epoch != last_upload_epoch) dirty_spaces |= all_stage_cb << 2;
-        last_upload_epoch = epoch;
-        changed_spaces = 0;
-    }
-    const bool dyncb = gpu.caps.dyncb;
+    static std::vector<uint8_t> written;   /* the entries that differ from last_set0 */
+    if (!push && written.size() < limit) written.resize(limit);
     for (size_t i = 0; i < limit; ++i) {
         const LayoutEntry& e = layout->entries[i];
-        if (dyncb && e.space == 0) continue;   /* set 1: bind_cb_set */
-        if (fast_push && !reset && !(dirty_spaces & descriptor_bit(e.stage, e.space))) {
+        if (!push) written[i] = 0;
+        if (!reset && !(dirty_spaces & descriptor_bit(e.stage, e.space))) {
             ++descriptor_writes_skipped_;
             continue;
         }
-        VkWriteDescriptorSet& w = writes[n];
+        const size_t at = push ? n : i;
+        VkWriteDescriptorSet& w = writes[at];
         w = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstBinding = e.binding; w.descriptorCount = 1; w.descriptorType = e.type;
         PushedEntry value{};
@@ -1742,7 +2054,7 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
         };
         switch (e.space) {
         case 0: {  /* constant buffer */
-            VkDescriptorBufferInfo& bi = buffers[n];
+            VkDescriptorBufferInfo& bi = infos[at].buffer;
             if (e.icb) bi = VkDescriptorBufferInfo{e.icb->uniform, 0, VkDeviceSize((e.icb->uniform_data.size() + 15) & ~size_t(15))};
             else if (Buffer* b = e.slot < MAX_CB ? sb.cb[e.slot] : nullptr) {
                 bi = VkDescriptorBufferInfo{b->buffer, b->offset, std::min<VkDeviceSize>(b->desc.ByteWidth, 65536)};
@@ -1754,7 +2066,7 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
             break;
         }
         case 1: {  /* sampler */
-            VkDescriptorImageInfo& ii = images[n];
+            VkDescriptorImageInfo& ii = infos[at].image;
             Sampler* s = e.slot < MAX_SAMPLER ? sb.sampler[e.slot] : nullptr;
             if (!s) dummy();
             ii = VkDescriptorImageInfo{s ? s->sampler : default_sampler_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
@@ -1767,10 +2079,10 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
             View* v = e.space == 2 ? (e.slot < MAX_SRV ? sb.srv[e.slot] : nullptr) : (e.slot < MAX_UAV ? uavs[e.slot] : nullptr);
             if (v && v->buffer) generation = v->buffer->backing_generation;
             if (e.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || e.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
-                VkDescriptorImageInfo& ii = images[n];
+                VkDescriptorImageInfo& ii = infos[at].image;
                 VkImageView typed = v && v->texture && v->view ? view_of_type(v, e.view) : VK_NULL_HANDLE;
                 bool ok = typed != VK_NULL_HANDLE;
-                if (fast_push && !ok && v && v->texture && v->view)
+                if (gpu.descskip && !ok && v && v->texture && v->view)
                     changed_spaces |= descriptor_bit(e.stage, e.space);
                 if (!ok) dummy();
                 VkImageView none = ok ? VK_NULL_HANDLE : dummy_view(e.view);
@@ -1782,12 +2094,12 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
                 value = PushedEntry{uint64_t(ii.imageView), uint64_t(ii.imageLayout), 0};
             } else if (e.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || e.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
                 if (!v || !v->texel) dummy();
-                texels[n] = v && v->texel ? v->texel : dummy_texel();
+                infos[at].texel = v && v->texel ? v->texel : dummy_texel();
                 if (v && v->buffer) use(v->buffer);
-                w.pTexelBufferView = &texels[n];
-                value = PushedEntry{uint64_t(texels[n]), 0, 0};
+                w.pTexelBufferView = &infos[at].texel;
+                value = PushedEntry{uint64_t(infos[at].texel), 0, 0};
             } else {  /* raw / structured buffer */
-                VkDescriptorBufferInfo& bi = buffers[n];
+                VkDescriptorBufferInfo& bi = infos[at].buffer;
                 if (v && v->buffer) {
                     Buffer* b = v->buffer;
                     bi = VkDescriptorBufferInfo{b->buffer, b->offset + v->buffer_offset, v->buffer_size};
@@ -1807,7 +2119,7 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
             break;
         }
         default: {  /* UAV counters: not used by the engine */
-            VkDescriptorBufferInfo& bi = buffers[n];
+            VkDescriptorBufferInfo& bi = infos[at].buffer;
             bi = VkDescriptorBufferInfo{dummy_buffer, 0, 256};
             w.pBufferInfo = &bi;
             value = PushedEntry{uint64_t(dummy_buffer), 0, 256};
@@ -1816,122 +2128,36 @@ void Context::bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* 
         }
         value.generation = gpu.descskip ? generation : 0;
         if (i < cached && !reset && !memcmp(&previous[i], &value, sizeof(value))) {
-            if (!layout->push) {
-                VkCopyDescriptorSet copy{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
-                copy.srcSet = last_set0;
-                copy.srcBinding = copy.dstBinding = e.binding;
-                copy.descriptorCount = 1;
-                unchanged.push_back(copy);
-            }
             ++descriptor_writes_skipped_;
             continue;
         }
         if (i < cached) previous[i] = value;
+        if (!push) written[i] = 1;
         ++n;
     }
     if (n) {
-        if (layout->push) {
+        if (push) {
             vk.vkCmdPushDescriptorSetKHR(cmd_, point, layout->layout, 0, n, writes);
         } else {
+            /* A set is immutable once recorded: the changed entries go into a new one, with the others from the last. */
             VkDescriptorSet set = allocate_set(layout->set_layout);
-            for (uint32_t i = 0; i < n; ++i) writes[i].dstSet = set;
-            for (auto& copy : unchanged) copy.dstSet = set;
-            vk.vkUpdateDescriptorSets(gpu.device, n, writes, uint32_t(unchanged.size()), unchanged.data());
+            const bool whole = reset || (levers.drawstate & 4);
+            static std::vector<VkWriteDescriptorSet> row;
+            row.clear(); set_copies.clear();
+            for (size_t i = 0; i < limit; ++i) {
+                const LayoutEntry& e = layout->entries[i];
+                if (whole || written[i]) { row.push_back(writes[i]); row.back().dstSet = set; continue; }
+                VkCopyDescriptorSet copy{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
+                copy.srcSet = last_set0; copy.dstSet = set;
+                copy.srcBinding = copy.dstBinding = e.binding;
+                copy.descriptorCount = 1;
+                set_copies.push_back(copy);
+            }
+            vk.vkUpdateDescriptorSets(gpu.device, uint32_t(row.size()), row.data(), uint32_t(set_copies.size()), set_copies.data());
             last_set0 = set;
             vk.vkCmdBindDescriptorSets(cmd_, point, layout->layout, 0, 1, &set, 0, nullptr);
         }
     }
-    if (dyncb && !layout->cb_index.empty()) bind_cb_set(point, layout);
-}
-
-void cb_forget(VkBuffer buffer) {
-    if (!gpu.caps.dyncb || !buffer) return;
-    std::lock_guard<std::mutex> lock(cb_forget_mutex);
-    cb_forget_list.push_back(buffer);
-    cb_forget_pending.store(true, std::memory_order_relaxed);
-}
-
-void Context::log_dyncb() {
-    log("RDVK_DYNCB per frame: offsets=%.1f hits=%.1f new=%.1f evicted=%.1f flushes=%llu sets=%zu pools=%zu later=%zu",
-        double(cb_stat_offsets) / 600.0, double(cb_stat_hits) / 600.0, double(cb_stat_new) / 600.0, double(cb_stat_evicted) / 600.0,
-        (unsigned long long)cb_stat_flushes, cb_sets.size(), cb_pools.size() + cb_free_pools.size(), cb_free_later.size());
-    cb_stat_offsets = cb_stat_hits = cb_stat_new = cb_stat_evicted = 0;
-}
-
-void Context::bind_cb_set(VkPipelineBindPoint point, const PipelineLayout* layout) {
-    CbBound& bound = cb_bound[point == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0];
-    CbKey key;
-    key.layout = layout->cb_set_layout;
-    key.n = uint32_t(std::min<size_t>(layout->cb_index.size(), 16));
-    uint32_t offset[16];
-    uint64_t generation[16] = {};
-    for (uint32_t k = 0; k < key.n; ++k) {
-        const LayoutEntry& e = layout->entries[layout->cb_index[k]];
-        const StageBindings& sb = stage_[e.stage];
-        VkBuffer buffer = dummy_buffer;
-        VkDeviceSize off = 0, range = 65536;
-        if (e.icb) { buffer = e.icb->uniform; range = VkDeviceSize((e.icb->uniform_data.size() + 15) & ~size_t(15)); }
-        else if (Buffer* b = e.slot < MAX_CB ? sb.cb[e.slot] : nullptr) {
-            buffer = b->buffer; off = b->offset; range = std::min<VkDeviceSize>(b->desc.ByteWidth, 65536);
-            generation[k] = b->backing_generation;
-            use(b);
-        }
-        if (buffer == dummy_buffer && ++diag_dummy_binds <= 3)
-            diag_example(Diag::Dummy, diag_dummy_binds, "dynamic_cb stage=%u slot=%u", unsigned(e.stage), unsigned(e.slot));
-        key.buffer[k] = buffer; key.range[k] = uint32_t(range); offset[k] = uint32_t(off);
-    }
-    const bool same_generation = !gpu.descskip || !memcmp(bound.generation, generation, sizeof(uint64_t) * key.n);
-    if (!same_generation) memcpy(bound.generation, generation, sizeof(uint64_t) * key.n);
-    if (!layout->cb_dynamic) {   /* more constant buffers than dynamic descriptors: a set per change */
-        if (same_generation && bound.layout == layout && bound.key == key && !memcmp(bound.offset, offset, 4 * key.n)) return;
-        VkDescriptorSet set = allocate_set(layout->cb_set_layout);
-        VkWriteDescriptorSet writes[16];
-        VkDescriptorBufferInfo infos[16];
-        for (uint32_t k = 0; k < key.n; ++k) {
-            infos[k] = VkDescriptorBufferInfo{key.buffer[k], offset[k], key.range[k]};
-            writes[k] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            writes[k].dstSet = set; writes[k].dstBinding = layout->entries[layout->cb_index[k]].binding;
-            writes[k].descriptorCount = 1; writes[k].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; writes[k].pBufferInfo = &infos[k];
-        }
-        vk.vkUpdateDescriptorSets(gpu.device, key.n, writes, 0, nullptr);
-        vk.vkCmdBindDescriptorSets(cmd_, point, layout->layout, 1, 1, &set, 0, nullptr);
-        bound.layout = layout; bound.set = set; bound.key = key; memcpy(bound.offset, offset, 4 * key.n);
-        return;
-    }
-    if (cb_forget_pending.load(std::memory_order_relaxed)) cb_evict();
-    if (cb_sets.size() > 16384) cb_flush();
-    if (bound.layout == layout && bound.set && bound.key == key) {
-        if (same_generation && !memcmp(bound.offset, offset, 4 * key.n)) return;
-        vk.vkCmdBindDescriptorSets(cmd_, point, layout->layout, 1, 1, &bound.set, key.n, offset);
-        memcpy(bound.offset, offset, 4 * key.n);
-        ++cb_stat_offsets;
-        return;
-    }
-    VkDescriptorSet set;
-    auto it = cb_sets.find(key);
-    if (it != cb_sets.end()) { set = it->second.set; ++cb_stat_hits; }
-    else {
-        CbSet made = cb_allocate(key.layout);
-        set = made.set;
-        VkWriteDescriptorSet writes[16];
-        VkDescriptorBufferInfo infos[16];
-        for (uint32_t k = 0; k < key.n; ++k) {
-            infos[k] = VkDescriptorBufferInfo{key.buffer[k], 0, key.range[k]};
-            writes[k] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            writes[k].dstSet = set; writes[k].dstBinding = layout->entries[layout->cb_index[k]].binding;
-            writes[k].descriptorCount = 1; writes[k].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; writes[k].pBufferInfo = &infos[k];
-        }
-        vk.vkUpdateDescriptorSets(gpu.device, key.n, writes, 0, nullptr);
-        cb_sets.emplace(key, made);
-        for (uint32_t k = 0; k < key.n; ++k) {
-            bool seen = false;
-            for (uint32_t j = 0; j < k; ++j) seen = seen || key.buffer[j] == key.buffer[k];
-            if (!seen) cb_by_buffer[key.buffer[k]].push_back(key);
-        }
-        ++cb_stat_new;
-    }
-    vk.vkCmdBindDescriptorSets(cmd_, point, layout->layout, 1, 1, &set, key.n, offset);
-    bound.layout = layout; bound.set = set; bound.key = key; memcpy(bound.offset, offset, 4 * key.n);
 }
 
 Shader* Context::shader_for_views(Stage st) {
@@ -2012,23 +2238,87 @@ void Context::maybe_split_submit() {
     }
 }
 
+/* debug.prey.rdvk_fragbarrier: the vertex, tessellation and input stages of this draw read something whose last
+ * barrier covered only the later stages. */
+void Context::geometry_visible() {
+    if (in_pass_) { end_pass(PE_SPLIT); dirty_ |= D_ALL; }
+    barriers.src |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    barriers.dst |= GEOMETRY_SHADERS | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+    barriers.memory_src |= VK_ACCESS_MEMORY_WRITE_BIT;
+    barriers.memory_dst |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                           VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    compute_hidden_ = compute_reads_ = false;
+    ++geometry_barriers;
+}
+
+/* Buffers a compute shader may have written (debug.prey.rdvk_fragbarrier): does this draw read one before the
+ * fragment stage? */
+bool Context::reads_compute_buffers() const {
+    auto uav = [](const Buffer* b) { return b && (b->desc.BindFlags & d3d::BIND_UNORDERED_ACCESS); };
+    for (const VertexBinding& v : vb_) if (uav(v.buffer)) return true;
+    if (uav(ib_)) return true;
+    for (uint32_t s = 0; s < 5; ++s) {
+        if (s == PS || !shader_[s]) continue;
+        for (const Shader::BindingInfo& b : shader_[s]->bindings)
+            if ((b.space == 2 && b.slot < MAX_SRV && stage_[s].srv[b.slot] && uav(stage_[s].srv[b.slot]->buffer)) ||
+                (b.space == 3 && b.slot < MAX_UAV && uav_gfx_[b.slot] && uav(uav_gfx_[b.slot]->buffer))) return true;
+    }
+    return false;
+}
+
+/* Does this draw write a buffer before the fragment stage? */
+bool Context::geometry_writes_buffers() const {
+    if (std::none_of(uav_gfx_, uav_gfx_ + MAX_UAV, [](const View* v) { return v && v->buffer; })) return false;
+    for (uint32_t s = 0; s < 5; ++s) {
+        if (s == PS || !shader_[s]) continue;
+        for (const Shader::BindingInfo& b : shader_[s]->bindings)
+            if (b.space == 3 && b.slot < MAX_UAV && uav_gfx_[b.slot] && uav_gfx_[b.slot]->buffer) return true;
+    }
+    return false;
+}
+
+/* Does the interface composition follow this resource (ui_read, ui_write)? */
+static bool ui_tracked(const Resource* r) { return r->ui_depth_owner || r->ui_owner.load(std::memory_order_acquire); }
+
+/* Can the next draw sample this view without a transition? */
+bool Context::srv_ready(const View& v, VkImageLayout want) const {
+    if (srv_layout_matches(v, want)) return true;
+    /* Depth that the open pass tests and the shader samples: the attached part keeps the layout of the attachment. */
+    return in_pass_ && !gpu.caps.defer_attachment_transitions && dsv_ && dsv_->texture == v.texture && dsv_->read_only_depth &&
+           srv_layout_matches(v, want, dsv_, depth_attachment_layout(dsv_));
+}
+
 void Context::prepare_draw() {
+    if (__builtin_expect(equal_.active(), 0)) { decal_join(); if (equal_.active()) equal_draw(); }
+    if (pass_stale_) sync_pass();
     if (!in_pass_) maybe_split_submit();
     cmd_ = gpu.cmd();
+    if ((compute_hidden_ && reads_compute_buffers()) || (compute_reads_ && geometry_writes_buffers())) geometry_visible();
     /* Shader resources reach their sampling layout before the pass (or split it). */
-    for (uint32_t s = 0; s < 5; ++s) {
+    /* The last draw of this open pass found all of them ready, and nothing that the answer depends on has changed since:
+     * the shaders, the bindings, a layout (transition and an upload mark the textures), a held clear. */
+    const uint64_t uploads = uploaded_layout_epoch.load(std::memory_order_acquire);
+    const bool unchanged = in_pass_ && reads_checked_ == passes && reads_uploads_ == uploads && !(dirty_ & D_LAYOUT) && gpu.descskip && gpu.statecache &&
+                           pushed_layout && pushed_layout == graphics_layout_ && pushed_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+                           !(changed_spaces & (all_stage_cb << 2 | all_stage_cb << 3)) &&
+                           !equal_.active() && !(levers.drawstate & 8);
+    bool followed = false;   /* a texture whose content has to be looked at for every draw */
+    skipped_checks_ += unchanged;
+    for (uint32_t s = 0; s < 5 && !unchanged; ++s) {
         if (!shader_[s]) continue;
         const StageBindings& sb = stage_[s];
         for (const Shader::BindingInfo& b : shader_[s]->bindings) {
             if (b.space != 2 || b.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || b.slot >= MAX_SRV) continue;
             View* v = sb.srv[b.slot];
             if (!v || !v->texture) continue;
-            ui_read(v->texture);
+            if (__builtin_expect(ui_tracked(v->texture), 0)) { followed = true; ui_read(v->texture); }
             if (v->texture->holds_clear()) settle(v->texture);   /* ends an open pass */
             VkImageLayout want = srv_layout(v);
-            if (srv_layout_matches(*v, want)) continue;
+            if (srv_ready(*v, want)) {
+                if (s != PS && v->texture->geometry_hidden) { geometry_visible(); v->texture->geometry_hidden = false; }
+                continue;
+            }
             if (in_pass_) {
-                if (!gpu.caps.defer_attachment_transitions && dsv_ && dsv_->texture == v->texture && dsv_->read_only_depth) continue;
                 static unsigned noted = 0;
                 if (noted < 24 && ++noted)
                     log("RDVK_SPLIT_CAUSE stage=%u slot=%u tex=%p dxgi=%u %ux%u mips=%u layers=%u bind=0x%x layout=%d want=%d is_rt=%d is_ds=%d ps=%s",
@@ -2040,15 +2330,20 @@ void Context::prepare_draw() {
                 dirty_ |= D_ALL;
             }
             transition_view(v, want);
+            if (s != PS && v->texture->geometry_hidden) { geometry_visible(); v->texture->geometry_hidden = false; }
         }
         for (const Shader::BindingInfo& b : shader_[s]->bindings) {
             if (b.space != 3 || b.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || b.slot >= MAX_UAV) continue;
             View* v = uav_gfx_[b.slot];
+            followed = true;
             if (v) if (auto* chain = ui_chain(v->resource)) ui_fallback(chain,"graphics_uav");
             if (v && v->texture && v->texture->holds_clear()) settle(v->texture);
-            if (!v || !v->texture || srv_layout_matches(*v, VK_IMAGE_LAYOUT_GENERAL)) continue;
-            if (in_pass_) { end_pass(PE_SPLIT); dirty_ |= D_ALL; }
-            transition_view(v, VK_IMAGE_LAYOUT_GENERAL);
+            if (!v || !v->texture) continue;
+            if (!srv_layout_matches(*v, VK_IMAGE_LAYOUT_GENERAL)) {
+                if (in_pass_) { end_pass(PE_SPLIT); dirty_ |= D_ALL; }
+                transition_view(v, VK_IMAGE_LAYOUT_GENERAL);
+            }
+            if (s != PS && v->texture->geometry_hidden) { geometry_visible(); v->texture->geometry_hidden = false; }
         }
     }
     if (in_pass_ && pass_area_limited_) {
@@ -2060,8 +2355,9 @@ void Context::prepare_draw() {
                       vp.offset.y + int64_t(vp.extent.height) <= pass_area_.offset.y + int64_t(pass_area_.extent.height);
         if (!inside) { end_pass(PE_SPLIT); dirty_ |= D_ALL; }
     }
-    if (!in_pass_) begin_pass();
-    else barriers.flush(cmd_);
+    /* Beginning a pass changes the layouts of its targets, so only a draw that found the pass open counts. */
+    if (!unchanged) { reads_checked_ = in_pass_ && !followed ? passes : ~0ull; reads_uploads_ = uploads; }
+    if (!in_pass_) begin_pass(); else barriers.flush(cmd_);
 
     ++prepared_draws_;
     uint32_t ssdo_scale[2] = {};
@@ -2092,13 +2388,20 @@ void Context::prepare_draw() {
     if ((dirty_ & D_LAYOUT) || !graphics_layout_) { graphics_layout_ = layout_for(graphics, 5, false); dirty_ &= ~D_LAYOUT; }
     const PipelineLayout* layout = graphics_layout_;
     GraphicsKey& key = draw_key_;
+    const int mode = levers.nodual < 0 ? gpu.caps.nodual : levers.nodual;
+    const bool dual = blend_ && (blend_->tile || blend_->split[0]) && rt_count_ == 1 && rtv_[0] &&
+                      shader_[PS] && (shader_[PS]->output_mask & 3) == 3;
+    const bool tile = dual && blend_->tile && gpu.caps.use_tile(mode) &&
+                      tile_target(rtv_[0]->format, rtv_[0]->texture->samples, blend_->desc.AlphaToCoverageEnable);
+    const bool can_split = dual && blend_->split[0] && (gpu.caps.dual_src_blend ? mode == 1 : mode != 2);
+    const BlendState* fallback = can_split ? blend_->split[0].get() : blend_;
+    const BlendState* blend = tile ? blend_->tile.get() : fallback;
     if (rebuild) {
         ++keys_rebuilt_;
         key = GraphicsKey{};
         memcpy(key.ssdo_scale, ssdo_scale, sizeof ssdo_scale);
         for (int i = 0; i < 5; ++i) key.shader[i] = graphics[i];
         key.input = layout_ ? layout_->key : 0;
-        key.blend = blend_ ? blend_->key : 0;
         key.color_count = rt_count_;
         for (uint32_t i = 0; i < rt_count_; ++i) key.color[i] = rtv_[i] ? rtv_[i]->format : VK_FORMAT_UNDEFINED;
         key.depth = dsv_ ? dsv_->format : VK_FORMAT_UNDEFINED;
@@ -2116,7 +2419,25 @@ void Context::prepare_draw() {
          * reads the draw back, so it stays on the render thread. Stream-out is not implemented. */
         bool defer = dsv_ != nullptr && active_queries_.empty();
         bool deferred = false;
-        VkPipeline pipeline = graphics_pipeline(key, layout, layout_, blend_, nullptr, defer, &deferred);
+        key.blend = blend ? blend->key : 0;
+        VkPipeline pipeline = graphics_pipeline(key, layout, layout_, blend, nullptr, defer, &deferred);
+        bool split = can_split && !tile;
+        if (tile && !pipeline && !deferred) {
+            if (first_time("tile_fallback")) log("RDVK_DUAL_SOURCE tile pipeline failed, falling back ps=%s", shader_[PS]->name);
+            key.blend = fallback->key;
+            pipeline = graphics_pipeline(key, layout, layout_, fallback, nullptr, defer, &deferred);
+            split = can_split;
+        }
+        if (split || dual_second_) dirty_ |= D_DEPTH;   /* the stencil write mask of the first draw */
+        dual_second_ = VK_NULL_HANDLE;
+        if (split) {   /* both draws or none */
+            GraphicsKey second = key;
+            second.blend = blend_->split[1]->key;
+            bool later = false;
+            dual_second_ = graphics_pipeline(second, layout, layout_, blend_->split[1].get(), nullptr, defer, &later);
+            deferred |= later;
+            if (!dual_second_) pipeline = VK_NULL_HANDLE;
+        }
         retry_pipeline_ = deferred && gpu.statecache;
         if (deferred) {
             // Retry the lookup on the next draw, reusing the key until a key input changes.
@@ -2134,6 +2455,7 @@ void Context::prepare_draw() {
             dirty_ &= ~D_PIPELINE;
         }
     }
+    if (tile && bound_pipeline_ && key.blend == blend->key) ++tile_draws_;
     if (dirty_ & D_TOPOLOGY) {
         if (dyn.topology != topology) { vk.vkCmdSetPrimitiveTopology(cmd_, topology); dyn.topology = topology; }
         dirty_ &= ~D_TOPOLOGY;
@@ -2192,6 +2514,7 @@ void Context::prepare_draw() {
         uint32_t hash = d.FrontFace.StencilFailOp | d.FrontFace.StencilDepthFailOp << 4 | d.FrontFace.StencilPassOp << 8 | d.FrontFace.StencilFunc << 12 |
                         d.BackFace.StencilFailOp << 16 | d.BackFace.StencilDepthFailOp << 20 | d.BackFace.StencilPassOp << 24 | d.BackFace.StencilFunc << 28;
         uint32_t stencil_write = dsv_ && dsv_->texture->ui_attachment && dsv_->read_only_stencil ? 0 : d.StencilWriteMask;
+        if (dual_second_) stencil_write = 0;   /* the second draw writes it */
         uint32_t masks = d.StencilReadMask | stencil_write << 8;
         if (hash != dyn.stencil_hash || masks != (dyn.stencil_ref >> 8 & 0xFFFF) || stencil_ref_ != (dyn.stencil_ref & 0xFF)) {
             vk.vkCmdSetStencilOp(cmd_, VK_STENCIL_FACE_FRONT_BIT, stencil_op(d.FrontFace.StencilFailOp), stencil_op(d.FrontFace.StencilPassOp),
@@ -2211,6 +2534,7 @@ void Context::prepare_draw() {
     }
     if (dirty_ & D_VB) {
         VkBuffer buffers[MAX_VB]; VkDeviceSize offsets[MAX_VB], strides[MAX_VB];
+        BoundBuffers& have = bound_buffers;
         uint32_t count = 0;
         for (uint32_t i = 0; i < MAX_VB; ++i) if (vb_[i].buffer) count = i + 1;
         if (layout_) for (const auto& b : layout_->bindings) count = std::max(count, b.binding + 1);
@@ -2219,11 +2543,29 @@ void Context::prepare_draw() {
             if (Buffer* b = vb_[i].buffer) { buffers[i] = b->buffer; offsets[i] = b->offset + vb_[i].offset; strides[i] = vb_[i].stride; use(b); }
             else { buffers[i] = dummy_buffer; offsets[i] = 0; strides[i] = 0; }
         }
-        if (count) vk.vkCmdBindVertexBuffers2(cmd_, 0, count, buffers, offsets, nullptr, strides);
+        const size_t bytes = count * sizeof(VkDeviceSize);
+        const bool same_strides = count <= dyn.stride_count && !memcmp(strides, dyn.strides, bytes);
+        const bool same_buffers = count <= have.count && !memcmp(buffers, have.vertex, bytes) && !memcmp(offsets, have.offset, bytes);
+        if (count && !(same_strides && same_buffers && (levers.drawstate & 1))) {
+            /* ARM's driver takes given strides for changed ones: the next draw writes its attribute table again and
+             * patches it in command memory, reading it back.  Without them the strides stay as they are. */
+            vk.vkCmdBindVertexBuffers2(cmd_, 0, count, buffers, offsets, nullptr, same_strides && (levers.drawstate & 2) ? nullptr : strides);
+            memcpy(have.vertex, buffers, bytes); memcpy(have.offset, offsets, bytes); have.count = std::max(have.count, count);
+            memcpy(dyn.strides, strides, bytes); dyn.stride_count = std::max(dyn.stride_count, count);
+        } else skipped_binds_ += count != 0;
         dirty_ &= ~D_VB;
     }
     if (dirty_ & D_IB) {
-        if (ib_) { vk.vkCmdBindIndexBuffer(cmd_, ib_->buffer, ib_->offset + ib_offset_, ib_format_ == 42 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16); use(ib_); }
+        if (ib_) {
+            BoundBuffers& have = bound_buffers;
+            const VkDeviceSize offset = ib_->offset + ib_offset_;
+            const VkIndexType type = ib_format_ == 42 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+            if (have.index != ib_->buffer || have.index_offset != offset || have.index_type != type || !(levers.drawstate & 1)) {
+                vk.vkCmdBindIndexBuffer(cmd_, ib_->buffer, offset, type);
+                have.index = ib_->buffer; have.index_offset = offset; have.index_type = type;
+            } else ++skipped_binds_;
+            use(ib_);
+        }
         dirty_ &= ~D_IB;
     }
     bind_descriptors(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, graphics, 5);
@@ -2245,6 +2587,27 @@ void Context::note_big_draw(const char* kind, uint32_t count, uint32_t instances
         raster_ ? raster_->desc.DepthBias : 0, static_cast<void*>(v0.buffer), v0.offset, v0.stride, static_cast<void*>(layout_));
 }
 
+/* The second half of a dual-source draw on a driver without the feature.  Both draws pass the same tests: the first
+ * one leaves the stencil alone, and where it wrote depth the second one covers the fragments that stayed visible. */
+template <class Draw> inline void Context::dual_draw(Draw&& draw) {
+    if (__builtin_expect(!dual_second_, 1)) return;
+    vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, dual_second_);
+    if (dyn.depth_write == VK_TRUE) {
+        vk.vkCmdSetDepthWriteEnable(cmd_, VK_FALSE); dyn.depth_write = VK_FALSE;
+        vk.vkCmdSetDepthCompareOp(cmd_, VK_COMPARE_OP_EQUAL); dyn.depth_op = VK_COMPARE_OP_EQUAL;
+        dirty_ |= D_DEPTH;
+    }
+    if (dyn.stencil_test == VK_TRUE && depth_ && depth_->desc.StencilWriteMask && !(dsv_->texture->ui_attachment && dsv_->read_only_stencil)) {
+        vk.vkCmdSetStencilWriteMask(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, depth_->desc.StencilWriteMask);
+        dyn.stencil_hash = ~0u;
+        dirty_ |= D_DEPTH;
+    }
+    draw();
+    ++pass_vk_draws_;
+    ++dual_draws_;
+    vk.vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, bound_pipeline_);
+}
+
 inline void Context::record_draw(const char* kind) {
     // VS/PS changes and new graphics passes invalidate the published breadcrumb.
     if (last_diag_draw_ != kind) {
@@ -2262,7 +2625,10 @@ void Context::draw(uint32_t count, uint32_t first, uint32_t instances, uint32_t 
         prepare_draw();
         if (tracing) trace_draw("draw", count, instances, false);
         if (pass_big_) note_big_draw("draw", count, instances, first);
-        if (bound_pipeline_) { vk.vkCmdDraw(cmd_, count, instances, first, first_instance); ++pass_vk_draws_; emit(); }
+        if (bound_pipeline_) {
+            vk.vkCmdDraw(cmd_, count, instances, first, first_instance); ++pass_vk_draws_; emit();
+            dual_draw([&] { vk.vkCmdDraw(cmd_, count, instances, first, first_instance); });
+        }
         record_draw("draw");
         if (fp_lowres_) fp_finish_lowres();
     });
@@ -2306,12 +2672,15 @@ void Context::draw_indexed(uint32_t count, uint32_t first, int32_t base, uint32_
     with_ui_draw("indexed",[&](auto emit) __attribute__((noinline)) {
         if ((diag_indexed_draws_++ & 4095) == 0) sample_indices(count, first, base);
         Buffer* reduced = geometry::drawing.load(std::memory_order_relaxed) ? geometry::draw(count, first, base, instanced) : nullptr;
+        const bool decal = decal_draw(count, first, base, instances);
         prepare_draw();
+        if (decal) decal_drawn();
         if (tracing) trace_draw("indexed", count, instances, false);
         if (pass_big_) note_big_draw("indexed", count, instances, first);
         if (bound_pipeline_) {
             if (reduced) {
                 vk.vkCmdBindIndexBuffer(cmd_, reduced->buffer, reduced->offset, VK_INDEX_TYPE_UINT32);
+                bound_buffers.index = VK_NULL_HANDLE;
                 use(reduced);
                 first = 0;
                 dirty_ |= D_IB;
@@ -2319,6 +2688,7 @@ void Context::draw_indexed(uint32_t count, uint32_t first, int32_t base, uint32_
             vk.vkCmdDrawIndexed(cmd_, count, instances, first, base, first_instance);
             ++pass_vk_draws_;
             emit();
+            dual_draw([&] { vk.vkCmdDrawIndexed(cmd_, count, instances, first, base, first_instance); });
         }
         if (tracing) capture_after_draw();
         record_draw("indexed");
@@ -2330,6 +2700,7 @@ void Context::draw_indirect(Buffer* args, uint32_t offset, bool indexed) {
     if (!args || !args->buffer || !shader_[VS] || (indexed && !ib_)) return;
     if (skip_draw()) return;
     with_ui_draw("indirect",[&](auto emit) __attribute__((noinline)) {
+        if (compute_hidden_) geometry_visible();
         prepare_draw();
         if (tracing) trace_draw(indexed ? "indexed-indirect" : "indirect", 0, 0, false);
         if (pass_big_) note_big_draw(indexed ? "indexed-indirect" : "indirect", 0, 0, offset);
@@ -2338,6 +2709,10 @@ void Context::draw_indirect(Buffer* args, uint32_t offset, bool indexed) {
             if (indexed) vk.vkCmdDrawIndexedIndirect(cmd_, args->buffer, args->offset + offset, 1, 20);
             else vk.vkCmdDrawIndirect(cmd_, args->buffer, args->offset + offset, 1, 16);
             emit();
+            dual_draw([&] {
+                if (indexed) vk.vkCmdDrawIndexedIndirect(cmd_, args->buffer, args->offset + offset, 1, 20);
+                else vk.vkCmdDrawIndirect(cmd_, args->buffer, args->offset + offset, 1, 16);
+            });
         }
         use(args);
         record_draw("indirect");
@@ -2352,6 +2727,7 @@ void Context::run_dispatch(uint32_t x, uint32_t y, uint32_t z, Buffer* indirect,
     end_pass(PE_DISPATCH);
     maybe_split_submit();
     cmd_ = gpu.cmd();
+    if (indirect && compute_hidden_) { geometry_visible(); barriers.flush(cmd_); }
     const StageBindings& sb = stage_[CS];
     for (const Shader::BindingInfo& b : cs->bindings) {
         if (b.space == 2 && b.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && b.slot < MAX_SRV && sb.srv[b.slot] && sb.srv[b.slot]->texture) {
@@ -2416,7 +2792,20 @@ void Context::run_dispatch(uint32_t x, uint32_t y, uint32_t z, Buffer* indirect,
     mem.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mem.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
                         VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-    vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mem, 0, nullptr, 0, nullptr);
+    VkPipelineStageFlags after = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    if (levers.fragbarrier) {
+        after = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        mem.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        for (const Shader::BindingInfo& b : cs->bindings) {
+            if (b.space == 3 && b.slot < MAX_UAV && uav_[b.slot]) {
+                if (uav_[b.slot]->buffer) compute_hidden_ = true;
+                else if (uav_[b.slot]->texture) uav_[b.slot]->texture->geometry_hidden = true;
+            }
+            if (b.space == 2 && b.slot < MAX_SRV && sb.srv[b.slot])
+                if (const Buffer* read = sb.srv[b.slot]->buffer) compute_reads_ |= (read->desc.BindFlags & d3d::BIND_UNORDERED_ACCESS) != 0;
+        }
+    }
+    vk.vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, after, 0, 1, &mem, 0, nullptr, 0, nullptr);
     /* Graphics state is unaffected, but descriptors pushed for compute replaced the graphics ones. */
     pushed_layout = nullptr;
     dirty_ |= D_DESCRIPTORS;
@@ -2428,8 +2817,15 @@ void Context::run_dispatch(uint32_t x, uint32_t y, uint32_t z, Buffer* indirect,
  * size; the old one is freed once the GPU used it. */
 void Context::backing_changed(Buffer* b) {
     ++b->backing_generation;
-    changed_spaces |= buffer_spaces;
-    dirty_ |= D_DESCRIPTORS | D_VB | D_IB;
+    /* Only what can see the buffer: a DISCARD of constants, one for nearly every draw, touches no view and no vertices. */
+    const uint32_t bind = b->desc.BindFlags;
+    if (!gpu.statecache || !bind || (levers.drawstate & 8)) changed_spaces |= buffer_spaces;
+    if (bind & d3d::BIND_CONSTANT_BUFFER) changed_spaces |= all_stage_cb;
+    if (bind & (d3d::BIND_SHADER_RESOURCE | d3d::BIND_UNORDERED_ACCESS)) changed_spaces |= buffer_spaces;
+    dirty_ |= D_DESCRIPTORS;
+    for (const VertexBinding& v : vb_) if (v.buffer == b) dirty_ |= D_VB;
+    if (ib_ == b) dirty_ |= D_IB;
+    if (!gpu.statecache || (levers.drawstate & 8)) dirty_ |= D_VB | D_IB;
     // Texel-specialized shaders encode the storage offset bias and page length.
     if (gpu.statecache && (b->desc.BindFlags & (d3d::BIND_SHADER_RESOURCE | d3d::BIND_UNORDERED_ACCESS)))
         dirty_ |= D_LAYOUT | D_PIPELINE;
@@ -2459,7 +2855,7 @@ bool Context::discard_home(Buffer* b) {
 }
 
 uint8_t* Context::discard(Buffer* b, uint32_t bytes) {
-    b->last_write = 0;  // A DISCARD replaces the backing targeted by any pending staged update.
+    b->last_write = b->copied = 0;  // A DISCARD replaces the backing targeted by any pending staged update.
     if (b->desc.ByteWidth > (1u << 20) && discard_home(b)) return b->mapped;
     Slice s = gpu.stream.allocate((std::max<uint32_t>(bytes, b->desc.ByteWidth) + 15) & ~uint32_t(15), 0, true);
     gpu.stream.release(b->chunk, gpu.serial());
@@ -2488,7 +2884,7 @@ void Context::compact_stream() {
             ++gpu.sync.compact_open;
             if (gpu.fix_compact) return;
         }
-        if (b->last_write > gpu.proven()) return;
+        if (std::max(b->last_write, b->copied) > gpu.proven()) return;
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.size = (b->desc.ByteWidth + 15) & ~VkDeviceSize(15);
         info.usage = usage;
@@ -2577,6 +2973,48 @@ void Context::timed_wait_for(Resource* r, uint32_t type, uint32_t flags) {
     }
 }
 
+/* Before the CPU reads a cached_read copy the GPU has finished: drop what the caches hold of it.  After a CPU
+ * write (none known: the game does not ask for write access) write it back for the GPU. */
+static void cached_read_sync(const Texture* t, bool wrote = false) {
+    if (!t->cached_read) return;
+    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    range.memory = t->linear_memory.memory;     /* its own allocation */
+    range.size = VK_WHOLE_SIZE;
+    if (wrote) vk_check(vk.vkFlushMappedMemoryRanges(gpu.device, 1, &range), "vkFlushMappedMemoryRanges(readback)");
+    else vk_check(vk.vkInvalidateMappedMemoryRanges(gpu.device, 1, &range), "vkInvalidateMappedMemoryRanges(readback)");
+}
+
+/* The CPU is about to touch a cached_read copy outside Map: every submission that uses it must have ended. */
+static void cached_read_finish(const Texture* t) {
+    if (!t->cached_read) return;
+    if (t->last_use >= gpu.serial()) g_ctx.flush();
+    gpu.staged_write_ready(t->last_use, true);
+}
+
+/* debug.prey.rdvk_cachedread=2.  Before the GPU's copy is recorded every word gets a value that no depth has;
+ * the CPU must not find one of them when it maps the finished copy. */
+constexpr uint32_t CACHED_READ_MARK = 0xC4C4C4C4u;
+static void cached_read_mark(const Texture* t) {
+    /* A copy that is still in use keeps its old contents: this round then proves nothing, and disturbs nothing. */
+    if (t->cached_read != 2 || t->last_use >= gpu.serial() || !gpu.staged_write_ready(t->last_use, false)) return;
+    memset(t->linear_memory.mapped, 0xC4, size_t(t->linear_memory.size));
+    cached_read_sync(t, true);
+}
+static void cached_read_check(const Texture* t, uint32_t sub, uint32_t rows, uint64_t sync_ns) {
+    static uint64_t maps = 0, stale = 0, words = 0, ns = 0;
+    const uint8_t* p = t->linear_memory.mapped + t->sub_offset[sub];
+    const size_t bytes = size_t(t->sub_pitch[sub]) * rows;
+    for (size_t i = 0; i + 4 <= bytes; i += 4) {
+        uint32_t v;
+        memcpy(&v, p + i, 4);
+        stale += v == CACHED_READ_MARK;
+    }
+    words += bytes / 4; ns += sync_ns;
+    if (++maps == 1 || maps % 600 == 0)
+        log("RDVK_CACHED_READ check maps=%llu words=%llu stale=%llu sync_us=%.1f %s", (unsigned long long)maps, (unsigned long long)words,
+            (unsigned long long)stale, double(ns) / double(maps) / 1e3, stale ? "FAILED" : "ok");
+}
+
 uint32_t Context::map(Resource* r, uint32_t sub, uint32_t type, uint32_t flags, d3d::MAPPED_SUBRESOURCE* out) {
     if (ui_depth_chain(r)) { if (type == 1) ui_read(r); else ui_write(r); }
     if (auto* chain = ui_chain(r)) if (chain->ui_active) ui_fallback(chain,"cpu_update_or_map");
@@ -2592,6 +3030,7 @@ uint32_t Context::map(Resource* r, uint32_t sub, uint32_t type, uint32_t flags, 
     }
     if (r->kind == Kind::Buffer) {
         auto* b = static_cast<Buffer*>(r);
+        if (type != d3d::MAP_READ) decal_mesh_written(b, 0, b->desc.ByteWidth);
         if (b->dynamic) {
             if (type == d3d::MAP_WRITE_DISCARD) discard(b, b->desc.ByteWidth);
             else ++gpu.sync.dynamic_keep;
@@ -2630,7 +3069,18 @@ uint32_t Context::map(Resource* r, uint32_t sub, uint32_t type, uint32_t flags, 
         if (type == d3d::MAP_WRITE ? map_write_waits() : type != d3d::MAP_WRITE_DISCARD) {
             if (staging_busy(t, flags)) return DXGI_ERROR_WAS_STILL_DRAWING;
             timed_wait_for(t, type, flags);
+            /* The buffer marker can run ahead of the fence.  Uncached memory shows the bytes as they arrive; an
+             * invalidation is only worth something once the submission has really ended. */
+            if (t->cached_read && !gpu.staged_write_ready(t->last_use, !(flags & MAP_FLAG_DO_NOT_WAIT) || property_flag_wait())) {
+                ++gpu.sync.map_busy;
+                return DXGI_ERROR_WAS_STILL_DRAWING;
+            }
         }
+        if (t->cached_read == 2) {
+            const uint64_t start = map_now_ns();
+            cached_read_sync(t);
+            cached_read_check(t, sub, row_count(f, t->sub_height(mip)) * t->sub_depth(mip), map_now_ns() - start);
+        } else cached_read_sync(t);
         out->pData = reinterpret_cast<uint64_t>(t->linear_memory.mapped + t->sub_offset[sub]);
         out->RowPitch = t->sub_pitch[sub];
         out->DepthPitch = t->sub_pitch[sub] * row_count(f, t->sub_height(mip));
@@ -2937,7 +3387,8 @@ void pack_texture_upload(const Texture* t, uint8_t* dst, const uint8_t* src, siz
     if (!src_pitch) src_pitch = row_bytes(guest, width);
     if (!src_slice) src_slice = src_pitch * row_count(guest, height);
     if (t->decoded_bc()) {
-        translate(t->dxgi, src, src_pitch, x, y, width, height, full_w ? full_w : width, full_h ? full_h : height, dst);
+        if (!translate(t->dxgi, src, src_pitch, x, y, width, height, full_w ? full_w : width, full_h ? full_h : height, dst, t->atlas))
+            { if (t->atlas) memset(dst, 0, size_t(width) * height * 4); else blank_blocks(t->dxgi, width, height, dst); }
         return;
     }
     uint32_t pitch = row_bytes(guest, width), rows = row_count(guest, height);
@@ -2965,6 +3416,7 @@ void Context::upload_texture_initial(Texture* t, const d3d::SUBRESOURCE_DATA* da
         uint32_t pitch = row_bytes(f, t->sub_width(mip)), rows = row_count(f, t->sub_height(mip)), slices = t->sub_depth(mip);
         const uint8_t* src = reinterpret_cast<const uint8_t*>(data[i].pSysMem);
         if (src) {
+            if (t->six()) t->written.mark(i);
             pack_texture_upload(t, s.data + at, src, data[i].SysMemPitch, data[i].SysMemSlicePitch,
                                 t->sub_width(mip), t->sub_height(mip), slices);
             VkBufferImageCopy c{};
@@ -3001,6 +3453,38 @@ void Context::upload_texture_initial(Texture* t, const d3d::SUBRESOURCE_DATA* da
     std::fill(t->layouts.begin(), t->layouts.end(), final_layout);
 }
 
+void Context::upload_texture_blank(Texture* t) {
+    auto lock = gpu.upload_lock();
+    VkImage image = t->image;
+    VkImageSubresourceRange whole{t->aspect, 0, t->mips, 0, t->layers};
+    VkClearColorValue black{};
+    if (t->dxgi >= 70 && t->dxgi <= 72) black.float32[3] = 1.f;   /* a zeroed BC1 block is opaque */
+    gpu.upload([image, whole, black](VkCommandBuffer cmd) {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = image;
+        b.subresourceRange = whole;
+        vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        vk.vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &whole);
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    });
+    std::fill(t->layouts.begin(), t->layouts.end(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+
+/* decal_box needs the constants of a draw on the CPU: default constant buffers keep a copy of their last update. */
+static void constants_updated(Buffer* b, uint32_t offset, uint32_t bytes, const void* data) {
+    if (b->dynamic || b->staging || !(b->desc.BindFlags & d3d::BIND_CONSTANT_BUFFER)) return;
+    if (!levers.decalmerge) { if (!b->shadow.empty()) b->shadow.clear(); return; }
+    const auto* from = static_cast<const uint8_t*>(data);
+    if (!offset && bytes == b->desc.ByteWidth) b->shadow.assign(from, from + bytes);
+    else if (uint64_t(offset) + bytes <= b->shadow.size()) memcpy(b->shadow.data() + offset, from, bytes);
+    else b->shadow.clear();
+}
+
 void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box, const void* data, uint32_t row_pitch, uint32_t depth_pitch) {
     if (ui_depth_chain(r)) ui_write(r);
     if (auto* chain = ui_chain(r)) if (chain->ui_active) ui_fallback(chain,"cpu_update_or_map");
@@ -3012,6 +3496,8 @@ void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box,
         const auto diag_proven = gpu.proven();
         if (b->last_use > diag_proven) diag(Diag::UpdateBusy, "offset=%u bytes=%u last=%llu proven=%llu", offset, bytes, (unsigned long long)b->last_use, (unsigned long long)diag_proven);
         if (b->geometry) geometry::buffer_write(b, offset, bytes, data);
+        constants_updated(b, offset, bytes, data);
+        decal_mesh_written(b, offset, bytes);
         if (b->dynamic || b->staging) {
             if (b->last_use > gpu.proven()) {
                 ++gpu.sync.busy_update;
@@ -3031,6 +3517,7 @@ void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box,
     if (sub >= t->mips * t->layers) return;
     /* Before in_stream below: the recorded clear marks the texture used this frame, so the upload follows it. */
     settle(t);
+    equal_lost(t);
     const Format& f = format(t->dxgi);
     uint32_t mip = sub % t->mips, layer = sub / t->mips;
     uint32_t x = box ? box->left : 0, y = box ? box->top : 0, z = box ? box->front : 0;
@@ -3073,10 +3560,13 @@ void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box,
                 return;
             }
         }
+        cached_read_finish(t);
+        cached_read_sync(t);
         for (uint32_t zz = 0; zz < d; ++zz)
             for (uint32_t yy = 0; yy < rows; ++yy)
                 memcpy(t->linear_memory.mapped + t->sub_offset[sub] + (size_t(z + zz) * row_count(f, t->sub_height(mip)) + y / f.block + yy) * t->sub_pitch[sub] + x / f.block * f.bytes,
                        static_cast<const uint8_t*>(data) + size_t(zz) * depth_pitch + size_t(yy) * row_pitch, row_bytes(f, w));
+        cached_read_sync(t, true);
         return;
     }
     const Format& storage = t->upload_format();
@@ -3084,7 +3574,20 @@ void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box,
         log("RDVK_BC_INVALID_PITCH %u for %ux%u dxgi=%u", row_pitch, w, h, t->dxgi);
         return;
     }
-    if (t->decoded_bc() && !translatable(t->dxgi, x, y, w, h, t->sub_width(mip), t->sub_height(mip))) return;
+    const uint32_t full_w = t->sub_width(mip), full_h = t->sub_height(mip);
+    std::vector<uint8_t> grown;   /* a tile of an atlas with the neighbours it shares 6x6 blocks with (bc_tiles.h) */
+    const BcTiles::Region tile{x, y, w, h};
+    bool first_tile = false, blank = false;
+    if (t->six()) {
+        const TileUpload up = tile_upload(t->dxgi, t->tiles, t->written, sub, full_w, full_h, tile, static_cast<const uint8_t*>(data), row_pitch, grown);
+        if (up.refused) return;
+        first_tile = up.first;
+        blank = up.blank;
+        if (!grown.empty()) {
+            data = grown.data(); row_pitch = row_bytes(f, up.region.w); depth_pitch = 0;
+            x = up.region.x; y = up.region.y; w = up.region.w; h = up.region.h;
+        }
+    }
     VkOffset3D upd_src{0, 0, 0}, upd_dst{int32_t(x), int32_t(y), int32_t(z)};
     VkExtent3D upd_ext{w, h, d};
     const uint32_t ox = x, oy = y, oz = z, ow = w, oh = h;
@@ -3107,8 +3610,8 @@ void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box,
         w = upd_ext.width;
         h = upd_ext.height;
         d = upd_ext.depth;
-        if (t->decoded_bc() && !translatable(t->dxgi, x, y, w, h, t->sub_width(mip), t->sub_height(mip))) return;
     }
+    const auto send = [&](const uint8_t* source_data, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     uint32_t pitch = row_bytes(storage, w), rows = row_count(storage, h);
     VkDeviceSize bytes = VkDeviceSize(pitch) * rows * d;
     /* Explicit QA telemetry for the shared GFx A8 glyph atlas. Stable pages
@@ -3121,7 +3624,12 @@ void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box,
     std::unique_lock<std::mutex> lock;
     if (!in_stream) lock = gpu.upload_lock();
     Slice s = in_stream ? gpu.stream.allocate(bytes, 16) : gpu.staging.allocate(bytes, 16);
-    pack_texture_upload(t, s.data, src_data, pack_pitch, pack_slice, w, h, d, x, y, t->sub_width(mip), t->sub_height(mip));
+    if (!source_data) blank_blocks(t->dxgi, w, h, s.data);
+    else if (!grown.empty()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        pack_texture_upload(t, s.data, source_data, pack_pitch, pack_slice, w, h, d, x, y, full_w, full_h);
+        note_tile(t->dxgi, t->tiles[sub], tile, first_tile, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    } else pack_texture_upload(t, s.data, source_data, pack_pitch, pack_slice, w, h, d, x, y, full_w, full_h);
     VkBufferImageCopy copy{};
     copy.bufferOffset = s.offset;
     copy.imageSubresource = VkImageSubresourceLayers{t->aspect, mip, layer, 1};
@@ -3157,11 +3665,15 @@ void Context::update_subresource(Resource* r, uint32_t sub, const d3d::BOX* box,
             VkPipelineStageFlags dst;
             layout_access(final_layout, false, dst, x.dstAccessMask);
             x.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, dst, 0, 0, nullptr, 0, nullptr, 1, &x);
+            vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, on_device(dst), 0, 0, nullptr, 0, nullptr, 1, &x);
         });
+        t->mixed_layouts |= t->layouts[layer * t->mips + mip] != final_layout && t->layouts.size() > 1;
         t->layouts[layer * t->mips + mip] = final_layout;
         uploaded_layout_epoch.fetch_add(1, std::memory_order_release);
     }
+    };
+    if (blank) send(nullptr, 0, 0, full_w, full_h);
+    send(src_data, x, y, w, h);
 }
 
 namespace {
@@ -3175,6 +3687,8 @@ VkDeviceSize linear_offset(const Texture* t, uint32_t sub, uint32_t x, uint32_t 
 }
 }  // namespace
 
+bool Context::direct_lists() const { return !hunt_mode && !(levers.drawstate & 8); }   /* the hunt looks at every call (context_call) */
+
 void Context::copy_resource(Resource* dst, Resource* src) {
     if (!dst || !src) return;
     ui_trace("copy_src",src); ui_trace("copy_dst",dst,true);
@@ -3184,7 +3698,10 @@ void Context::copy_resource(Resource* dst, Resource* src) {
     cmd_ = gpu.cmd();
     if (dst->kind == Kind::Buffer && src->kind == Kind::Buffer) {
         auto* d = static_cast<Buffer*>(dst); auto* s = static_cast<Buffer*>(src);
+        d->shadow.clear();
         uint32_t size = std::min(d->desc.ByteWidth, s->desc.ByteWidth);
+        decal_mesh_written(d, 0, size);
+        d->copied = gpu.serial();
         const auto diag_proven = gpu.proven();
         if (std::max({d->last_use, s->queued_write, d->queued_write}) > diag_proven)
             diag(Diag::CopyBusy, "dst_offset=%u bytes=%llu dst_last=%llu src_write=%llu proven=%llu", 0u, (unsigned long long)size, (unsigned long long)d->last_use, (unsigned long long)s->queued_write, (unsigned long long)diag_proven);
@@ -3209,6 +3726,7 @@ void Context::copy_resource(Resource* dst, Resource* src) {
     }
     auto* d = static_cast<Texture*>(dst); auto* s = static_cast<Texture*>(src);
     settle(d); settle(s);
+    equal_lost(d);
     if (!d->readback_slot && d->kind == Kind::Texture2D && d->usage == d3d::USAGE_STAGING && (d->cpu & d3d::CPU_ACCESS_READ) &&
         d->width * d->height <= 16 && d->mips == 1 && d->layers == 1 && d->samples == 1 && s->kind == Kind::Texture2D) {
         if (!d->readback) {
@@ -3236,6 +3754,13 @@ void Context::copy_resource(Resource* dst, Resource* src) {
             for (uint32_t mip = 0; mip < mips; ++mip) copy_region(d, layer * d->mips + mip, 0, 0, 0, s, layer * s->mips + mip, nullptr);
         return;
     }
+    if (d->xlat && d->usage != d3d::USAGE_STAGING) {   /* the kept blocks of an atlas go with its content */
+        std::map<uint32_t, BcTiles> tiles;
+        for (const auto& [sub, kept] : s->tiles)
+            if (sub % s->mips < mips && sub / s->mips < layers) tiles.emplace(sub / s->mips * d->mips + sub % s->mips, kept);
+        for (uint32_t i = 0; i < mips * layers; ++i) d->written.mark(i / mips * d->mips + i % mips);
+        d->tiles.swap(tiles);
+    }
     transition(s, VkImageSubresourceRange{s->aspect, 0, mips, 0, layers}, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     // A clear or a copy can already have left the destination in TRANSFER_DST.
     // Rebind emits the same-layout transfer write dependency that CopyResource still needs.
@@ -3260,6 +3785,7 @@ void Context::copy_resource(Resource* dst, Resource* src) {
                 copies.push_back(c);
             }
         if (!copies.empty()) {
+        cached_read_mark(d);
         uint32_t q0 = transfer_begin(cmd_);
         vk.vkCmdCopyImageToBuffer(cmd_, s->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d->linear, uint32_t(copies.size()), copies.data());
         transfer_end(q0, cmd_, "copy_readback", s);
@@ -3281,6 +3807,8 @@ void Context::copy_resource(Resource* dst, Resource* src) {
         uint32_t q0 = transfer_begin(cmd_);
         vk.vkCmdCopyImage(cmd_, s->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(copies.size()), copies.data());
         transfer_end(q0, cmd_, "copy", s);
+        if (copies.size() == 1 && copies[0].extent.width == s->width && copies[0].extent.height == s->height &&
+            !copies[0].srcOffset.x && !copies[0].srcOffset.y && !copies[0].dstOffset.x && !copies[0].dstOffset.y) equal_copied(d, s);
         }
     }
     use(d); use(s);
@@ -3297,6 +3825,7 @@ void Context::copy_region(Resource* dst, uint32_t dst_sub, uint32_t x, uint32_t 
     ui_read(src);
     if (ui_copy(dst,dst_sub,x,y,z,src,src_sub,box)) return;
     end_pass(PE_COPY_REGION);
+    equal_lost(dst);
     cmd_ = gpu.cmd();
     /* Earlier draws and dispatches read or write what this copy changes (D3D11 order). */
     VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -3308,11 +3837,14 @@ void Context::copy_region(Resource* dst, uint32_t dst_sub, uint32_t x, uint32_t 
     if (dst->kind == Kind::Buffer || src->kind == Kind::Buffer) {
         if (dst->kind != Kind::Buffer || src->kind != Kind::Buffer) { log("RDVK_COPY_REGION buffer <-> texture is not supported"); return; }
         auto* d = static_cast<Buffer*>(dst); auto* sb = static_cast<Buffer*>(src);
+        d->shadow.clear();
         VkDeviceSize from = box ? box->left : 0;
         VkDeviceSize size = box ? (box->right > box->left ? box->right - box->left : 0) : sb->desc.ByteWidth;
         if (from >= sb->desc.ByteWidth || x >= d->desc.ByteWidth || !size) return;
         size = std::min(size, VkDeviceSize(sb->desc.ByteWidth) - from);
         size = std::min(size, VkDeviceSize(d->desc.ByteWidth) - x);
+        decal_mesh_written(d, x, size);
+        d->copied = gpu.serial();
         const auto diag_proven = gpu.proven();
         if (std::max({d->last_use, sb->queued_write, d->queued_write}) > diag_proven)
             diag(Diag::CopyBusy, "dst_offset=%u bytes=%llu dst_last=%llu src_write=%llu proven=%llu", x, (unsigned long long)size, (unsigned long long)d->last_use, (unsigned long long)sb->queued_write, (unsigned long long)diag_proven);
@@ -3355,10 +3887,44 @@ void Context::copy_region(Resource* dst, uint32_t dst_sub, uint32_t x, uint32_t 
             gpu.staged_write_ready(s->last_write, true);
             s->last_write = 0;
         }
+        cached_read_finish(s);
+        cached_read_sync(s);
         const uint8_t* blocks = s->linear_memory.mapped + linear_offset(s, src_sub, uint32_t(from.x), uint32_t(from.y), uint32_t(from.z));
         d3d::BOX region{x, y, z, x + extent.width, y + extent.height, z + extent.depth};
         update_subresource(d, dst_sub, &region, blocks, s->sub_pitch[src_sub], s->sub_pitch[src_sub] * row_count(sf, s->sub_height(smip)));
         return;
+    }
+    if (!src_linear && s->six()) {
+        /* Parts of ASTC 6x6 images: from the guest's blocks if they were kept, else only on whole 6x6 blocks. */
+        const BcTiles::Region part{uint32_t(from.x), uint32_t(from.y), extent.width, extent.height};
+        const uint32_t sw = s->sub_width(smip), sh = s->sub_height(smip), dw = d->sub_width(dmip), dh = d->sub_height(dmip);
+        const auto kept = s->tiles.find(src_sub);
+        if (kept != s->tiles.end() && is_bc(d->dxgi) && format(d->dxgi).bytes == sf.bytes && BcTiles::aligned(part, sw, sh)) {
+            const BcTiles& tiles = kept->second;
+            const d3d::BOX region{x, y, z, x + extent.width, y + extent.height, z + extent.depth};
+            const uint32_t pitch = tiles.columns() * tiles.bytes;
+            update_subresource(d, dst_sub, &region, tiles.blocks.data() + size_t(part.y / 4) * pitch + part.x / 4 * tiles.bytes, pitch, 0);
+            return;
+        }
+        if (!dst_linear && d->six()) {
+            const bool all = !x && !y && extent.width == dw && extent.height == dh;
+            if (!all && !d->written.has(dst_sub)) {   /* the first tile makes the rest black */
+                const std::vector<uint8_t> zero(9 * sf.bytes, 0);
+                const d3d::BOX corner{0, 0, 0, std::min(12u, dw), std::min(12u, dh), 1};
+                update_subresource(d, dst_sub, &corner, zero.data(), 3 * sf.bytes, 0);
+                cmd_ = gpu.cmd();
+            }
+        }
+        /* An image copy or, into an RGBA8 atlas, a blit. */
+        if (!dst_linear && (!BcTiles::on_six(part, sw, sh) || (d->six() && !BcTiles::on_six({x, y, part.w, part.h}, dw, dh)))) {
+            if (first_time("astc6_copy")) log("RDVK_TEXCACHE copy refused dxgi=%u %ux%u from %u,%u of %ux%u to %u,%u of %ux%u: not on 6x6 blocks",
+                                             d->dxgi, extent.width, extent.height, part.x, part.y, sw, sh, x, y, dw, dh);
+            return;
+        }
+        if (!dst_linear && d->six()) {
+            d->tiles.erase(dst_sub);
+            d->written.mark(dst_sub);
+        }
     }
     {
         VkOffset3D s_off = from;
@@ -3376,7 +3942,7 @@ void Context::copy_region(Resource* dst, uint32_t dst_sub, uint32_t x, uint32_t 
         // raw copy is invalid in Vulkan and can fault the GPU; convert the colour values.
         const auto ldr = VK_FORMAT_R8G8B8A8_UNORM, hdr = VK_FORMAT_R16G16B16A16_SFLOAT;
         if (!src_linear && !dst_linear && s->samples == 1 && d->samples == 1 && s->kind == d->kind &&
-            ((s->vk_format == ldr && d->vk_format == hdr) || (s->vk_format == hdr && d->vk_format == ldr))) {
+            ((s->vk_format == ldr && d->vk_format == hdr) || (s->vk_format == hdr && d->vk_format == ldr) || (s->six() && d->atlas))) {
             VkFormatProperties src_props{}, dst_props{};
             vk.vkGetPhysicalDeviceFormatProperties(gpu.physical, s->vk_format, &src_props);
             vk.vkGetPhysicalDeviceFormatProperties(gpu.physical, d->vk_format, &dst_props);
@@ -3449,6 +4015,7 @@ void Context::generate_mips(View* srv) {
     if (!srv || !srv->texture) return;
     Texture* t = srv->texture;
     end_pass(PE_MIPS);
+    equal_lost(t);
     cmd_ = gpu.cmd();
     settle(t);
     uint32_t base = srv->range.baseMipLevel, levels = srv->range.levelCount;
@@ -3501,8 +4068,8 @@ void Context::reset_command_state() {
     batch_dispatches_ = 0;
     bound_pipeline_ = VK_NULL_HANDLE;
     pushed_layout = nullptr;
-    for (CbBound& b : cb_bound) b = CbBound{};
     dyn = DynamicCache{};
+    bound_buffers = BoundBuffers{};
     dirty_ = D_ALL;
 }
 
@@ -3519,12 +4086,20 @@ void Context::forget(Object* o) {
     if (ib_ == o) ib_ = nullptr;
     for (auto& s : shader_) if (s == o) s = nullptr;
     if (o->kind >= Kind::VertexShader && o->kind <= Kind::ComputeShader) { layout_cache_.clear(); graphics_layout_ = nullptr; }
+    equal_lost(o);
+    for (auto& v : equal_rtv_) if (v == o) v = nullptr;
+    for (auto& v : equal_srv_) if (v == o) v = nullptr;
+    if (decal_mesh_.key.vertices == o || decal_mesh_.key.indices == o) decal_mesh_ = DecalMesh{};
     if (layout_ == o) layout_ = nullptr;
     if (blend_ == o) blend_ = nullptr;
     if (depth_ == o) depth_ = nullptr;
     if (raster_ == o) raster_ = nullptr;
     bool target = dsv_ == o;
     for (auto& v : rtv_) target |= v == o;
+    if (pass_stale_ && in_pass_) {   /* the open pass still names its own views */
+        target |= ui_pass_ds_ == o;
+        for (auto& v : ui_pass_rt_) target |= v == o;
+    }
     if (target) {
         end_pass(PE_FORGET);
         for (auto& v : rtv_) if (v == o) v = nullptr;

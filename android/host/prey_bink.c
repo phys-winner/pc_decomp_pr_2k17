@@ -136,6 +136,13 @@ static int shell_async;
 static pthread_t main_thread;
 static _Thread_local int opening_neuromod;
 static _Atomic uint64_t neuromod_movie;
+/* Mooncrash's full-screen "RESETTING SIMULATION" card. It is opened long before it plays,
+ * so the frames count, not the handle. */
+static _Atomic uint64_t reset_movie, reset_frame_ns;
+/* "LAUNCHING SIMULATION", the same kind of card. A level load always follows it, so nothing can
+ * be steered after it either: measured load_start 0.5 s after its end, black picture for 2.5 s,
+ * play 18 s later (Adreno 650). */
+static _Atomic uint64_t launch_movie, launch_frame_ns;
 
 int prey_bink_opening_neuromod(void) { return opening_neuromod; }
 
@@ -153,6 +160,15 @@ static uint64_t monotonic_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+/* 1 while a card's frames keep coming (30 a second); ends by itself half a second after the last
+ * one, or 4 s after the launch card's, when the loading screen has taken over. */
+int prey_reset_card(void) {
+    uint64_t reset = atomic_load(&reset_frame_ns), launch = atomic_load(&launch_frame_ns);
+    if (!reset && !launch) return 0;
+    uint64_t now = monotonic_ns();
+    return (reset && now - reset < 500000000u) || (launch && now - launch < 4000000000u);
 }
 
 /* bootstrap.c has already changed cwd to the game root. This host-only
@@ -186,6 +202,10 @@ static void trace_open(CPU *c) {
     const char *base = path;
     for (const char *p = path; *p; ++p) if (*p == '/' || *p == '\\') base = p + 1;
     int shell_background = !strcasecmp(base, "shell_bg.bk2");
+    /* The backdrop of the loading screen: opened at the title, the first load and a load
+     * from a menu or the death screen, never in play. A door opens no movie. */
+    extern void prey_ui_load_started(void) __attribute__((weak)); /* android/app/app.c */
+    if (prey_ui_load_started && !strcasecmp(base, "startup_loop.bk2")) prey_ui_load_started();
     int neuromod = !strcasecmp(base, "neuromod_install.bk2");
     int previous = opening_neuromod;
     opening_neuromod = neuromod;
@@ -199,6 +219,8 @@ static void trace_open(CPU *c) {
     }
     fprintf(stderr, "PREY_BINK open handle=0x%" PRIx64 " path=%s\n", c->rax, path);
     if (neuromod && shell_async) atomic_store(&neuromod_movie, c->rax);
+    if (!strcasecmp(base, "simulation_reset.bk2")) atomic_store(&reset_movie, c->rax);
+    if (!strcasecmp(base, "simulation_launch.bk2")) atomic_store(&launch_movie, c->rax);
     size_t bytes = strlen(path) + 1;
     MovieTrace *movie = calloc(1, sizeof *movie + bytes);
     if (!movie) {
@@ -331,6 +353,8 @@ static void trace_planes(uint64_t handle) {
 static void trace_frame_complete(CPU *c) {
     uint64_t handle = c->rcx;
     L_0001B0007D20(c);
+    if (handle && handle == atomic_load(&reset_movie)) atomic_store(&reset_frame_ns, monotonic_ns());
+    if (handle && handle == atomic_load(&launch_movie)) atomic_store(&launch_frame_ns, monotonic_ns());
     if (avtrace) fprintf(stderr, "PREY_AV_VIDEO ns=%" PRIu64 " handle=%" PRIx64 " frame=%u rate=%u div=%u\n",
                          monotonic_ns(), handle, rd32(handle+12), rd32(handle+20), rd32(handle+24));
     if (avtrace) prey_waveout_trace_video();
@@ -342,6 +366,10 @@ static void trace_frame_complete(CPU *c) {
 static void trace_close(CPU *c) {
     uint64_t expected = c->rcx;
     atomic_compare_exchange_strong(&neuromod_movie, &expected, 0);
+    expected = c->rcx;
+    atomic_compare_exchange_strong(&reset_movie, &expected, 0);
+    expected = c->rcx;
+    atomic_compare_exchange_strong(&launch_movie, &expected, 0);
     trace_movie(c->rcx, CLOSED);
     L_0001B0008D30(c);
 }

@@ -689,6 +689,10 @@ public final class LauncherSelfcheck {
         check(Launch.fatalSignal(dir, "ut3-whiplash", 298, 1) == 11, "outgoing native crash diagnostics survive the next start");
         check(RendererFailure.read(RendererFailure.file(dir,"ut3-whiplash")).reason.equals("old Mooncrash error"), "outgoing renderer diagnostics survive under their edition");
         check(Launch.refusal(record, "10:1") == null && "dxvk".equals(Renderers.failed(record, "10:1")), "a new start clears the reason");
+        State.update(dir, State.launch("ut3"), values -> values.setProperty("exit", "0"));
+        check(Renderers.failed(State.read(dir, State.launch("ut3")), "10:1") == null, "a start the player closed is no renderer's fault");
+        State.update(dir, State.launch("ut3"), values -> { values.setProperty("exit", "73"); });
+        check("dxvk".equals(Renderers.failed(State.read(dir, State.launch("ut3")), "10:1")), "another exit is told");
         State.update(dir, State.launch("ut3"), values -> values.setProperty("reached", "1"));
         check(Renderers.failed(State.read(dir, State.launch("ut3")), "10:1") == null, "a start that reached its first frame did not fail");
     }

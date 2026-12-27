@@ -278,8 +278,8 @@ def test_current_production_objects_link_to_hot_wrappers(tmp_path):
     rows=re.findall(r'PREY_HOT_ENTRY\(\d+, ([0-9A-F]+), ([0-9A-F]+)\)',
                     (ROOT/'android/editions/native_hot_addresses.inc').read_text())
     for edition,gen,objects,units in (
-            ('base','preydll','objects-pgo7',('0128','0130','0547')),
-            ('whiplash','whiplash','objects-whiplash',('0130','0132','0575'))):
+            ('base','preydll','objects-pgo7',('0128','0130','0547','0129','0132','0123','0263','0265','0561','0275','0298','0299')),
+            ('whiplash','whiplash','objects-whiplash',('0130','0132','0575','0131','0134','0125','0265','0267','0589','0278','0301','0302'))):
         suffixes=[a if edition=='base' else b for a,b in rows]
         source=ROOT/f'android/editions/{edition}.c'
         obj=tmp_path/(edition+'.o')
@@ -287,6 +287,8 @@ def test_current_production_objects_link_to_hot_wrappers(tmp_path):
                *['-I'+str(ROOT/p) for p in ('android/editions','android/host','native/runtime64','generated/'+gen)]]
         result=subprocess.run([str(llvm/'clang.exe'),*flags,'-c',str(source),'-o',str(obj)],capture_output=True,text=True)
         assert result.returncode==0,result.stderr
+        if not (ROOT/'build/arm64'/objects).is_dir():
+            objects += '-acq-tex'
         production=[ROOT/'build/arm64'/objects/('recomp_funcs_'+u+'.o') for u in units]
         if not all(p.is_file() for p in production): pytest.skip('current owner production objects unavailable')
         linked=tmp_path/(edition+'-current.o')
@@ -301,3 +303,15 @@ def test_current_production_objects_link_to_hot_wrappers(tmp_path):
         relocs=subprocess.check_output([str(llvm/'llvm-readobj.exe'),'--relocations',str(linked)],text=True)
         # Current voxel's original direct span call resolves through --wrap.
         assert '__wrap_L_'+suffixes[0] in relocs
+        # The navigation caller is in 0132/0134, outside the two mesh bodies.
+        for suffix in suffixes[5:7]:
+            assert '__wrap_L_'+suffix in relocs
+        # These two calls stay in one unit. Verify the actual branch relocations.
+        assert 'R_AARCH64_JUMP26 __wrap_L_'+suffixes[7] in relocs
+        assert 'R_AARCH64_CALL26 __wrap_L_'+suffixes[8] in relocs
+        # The pack kernels: ctr_decrypt jumps to the cipher, the unpack wrapper calls the inflate.
+        assert 'R_AARCH64_JUMP26 __wrap_L_'+suffixes[9] in relocs
+        assert 'R_AARCH64_CALL26 __wrap_L_'+suffixes[11] in relocs
+        # Material constants: 0x180EEE400 calls both leaf functions of other units.
+        for suffix in suffixes[12:14]:
+            assert 'R_AARCH64_CALL26 __wrap_L_'+suffix in relocs

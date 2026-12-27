@@ -4,7 +4,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -14,15 +15,25 @@ def run(*args):
 
 
 def check_java(work):
+    suffix = ".exe" if os.name == "nt" else ""
+    java_bin = Path(os.environ.get("JAVA_HOME", "")) / "bin"
+    javac = shutil.which(str(java_bin / ("javac" + suffix))) or shutil.which("javac")
+    java = shutil.which(str(java_bin / ("java" + suffix))) or shutil.which("java")
+    if not javac or not java:
+        pytest.skip("JDK unavailable: javac and java are required")
     package = "com.prey.staticrecomp.launcher"
     sources = {
-        "Context.java": "package android.content; public class Context {}",
+        "Context.java": "package android.content; public class Context { public <T> T getSystemService(Class<T> service){return null;} }",
+        "DisplayManager.java": "package android.hardware.display; public class DisplayManager { public android.view.Display getDisplay(int id){return null;} }",
+        "Display.java": "package android.view; public class Display { public static final int DEFAULT_DISPLAY=0; public Mode getMode(){return new Mode();} public Mode[] getSupportedModes(){return new Mode[]{getMode()};} public static class Mode { public int getPhysicalWidth(){return 1920;} public int getPhysicalHeight(){return 1080;} public float getRefreshRate(){return 60f;} } }",
         "Activity.java": "package android.app; public class Activity extends android.content.Context { public boolean isFinishing(){return false;} public boolean isDestroyed(){return false;} }",
         "LinearLayout.java": "package android.widget; public class LinearLayout { public void post(Runnable action){} }",
         "Storage.java": f"package {package}; class Storage {{ static boolean allFiles(android.content.Context c){{return true;}} static void requestAllFiles(android.app.Activity a,int code){{}} }}",
         "State.java": f'package {package}; class State {{ static final String CHOICES="choices"; static String get(android.content.Context c,String file,String key,String fallback){{return fallback;}} static void put(android.content.Context c,String file,String key,String value){{}} }}',
 
-        "PortHooks.java": f"package {package}; interface PortHooks {{ void migrate(android.content.Context c); void addLauncherActions(android.app.Activity activity, android.widget.LinearLayout parent); String rendererProblem(android.content.Context c,String mode,String gpu,String driver); }}",
+        "PortHooks.java": f"package {package}; interface PortHooks {{ String optionProblem(android.content.Context c,String key,String value); void migrate(android.content.Context c); void addLauncherActions(android.app.Activity activity, android.widget.LinearLayout parent); String rendererProblem(android.content.Context c,String mode,String gpu,String driver); }}",
+        # The launcher build relocates its Android-independent sources to the app package.
+        "FrameRates.java": (ROOT / "android/launcher/android/src/port/launcher/FrameRates.java").read_text(encoding="utf-8").replace("package port.launcher;", f"package {package};"),
         "PreyStorage.java": f"package {package}; class PreyStorage {{ static void migrateWithProgress(android.content.Context c){{}} }}",
         "Launch.java": f'package {package}; class Launch {{ static String language(android.content.Context c) {{return "en";}} }}',
         "Probe.java": f'package {package}; class Probe {{ static java.util.Map<String,String> report(android.content.Context c) {{return java.util.Collections.singletonMap("stock.device","Adreno 735");}} }}',
@@ -63,12 +74,14 @@ public class PolicyCheck {{
         path.write_text(text, encoding="utf-8")
         paths.append(path)
     paths.append(ROOT / "android/app/PreyLauncherHooks.java")
-    java = Path(os.environ["JAVA_HOME"]) / "bin"
-    run(java / "javac.exe", "--release", "8", "-Xlint:-options", "-encoding", "UTF-8", "-d", work, *paths)
-    run(java / "java.exe", "-ea", "-cp", work, package + ".PolicyCheck")
+    run(javac, "--release", "8", "-Xlint:-options", "-encoding", "UTF-8", "-d", work, *paths)
+    run(java, "-ea", "-cp", work, package + ".PolicyCheck")
 
 
 def check_native(work):
+    zig = shutil.which("zig")
+    if not zig:
+        pytest.skip("zig unavailable")
     source = (ROOT / "android/host/bootstrap.c").read_text(encoding="utf-8")
     start = source.index('    int adreno = prey_qualcomm_vulkan();')
     end = source.index('    win64_display_configure(', start)
@@ -131,15 +144,12 @@ int main(void){
 '''.replace("/* PRODUCTION */", body).replace("/* RENDERER */", renderer)
     path = work / "driver_check.c"
     path.write_text(program, encoding="utf-8")
-    zig = shutil.which("zig")
-    if not zig:
-        raise RuntimeError("zig cc is required for the native policy check")
     binary = work / "driver_check.exe"
     run(zig, "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", path, "-o", binary)
     run(binary)
 
 
-if __name__ == "__main__":
+def test_renderer_spec():
     spec = json.loads((ROOT / "android/port.json").read_text(encoding="utf-8"))
     assert spec["app"]["hooks"] == "com.prey.staticrecomp.launcher.PreyLauncherHooks"
     modes = {m["id"]: m for m in spec["renderers"]["modes"]}
@@ -156,6 +166,15 @@ if __name__ == "__main__":
              "turnip_nolrz", "turnip_noubwc", "turnip_nocb", "turnip_sysmem", "turnip_flushall", "gpu_diagnostics"}
     assert stale.isdisjoint(o["key"] for o in spec["options"])
     assert not any(o.get("section") == "a8xx_fixes" for o in spec["options"])
-    with tempfile.TemporaryDirectory(prefix="prey-driver-policy-") as folder:
-        check_java(Path(folder))
-        check_native(Path(folder))
+
+
+def test_java_policy(tmp_path):
+    check_java(tmp_path)
+
+
+def test_native_policy(tmp_path):
+    check_native(tmp_path)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main(["-q", "-p", "no:cacheprovider", str(Path(__file__).resolve())]))

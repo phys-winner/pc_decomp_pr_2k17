@@ -159,8 +159,9 @@ final class RendererFailure {
 
     static RendererFailure last(Context context, Spec spec, Spec.Distribution d) {
         java.util.Properties launch = Launch.diagnosticRecord(context, d);
-        return last(State.folder(context), Launch.diagnosticId(context, d), launch, Launch.build(context), Launch.reachedFrame(context, d, launch),
+        RendererFailure failure = last(State.folder(context), Launch.diagnosticId(context, d), launch, Launch.build(context), Launch.reachedFrame(context, d, launch),
             spec.rendererFailureWindowMs);
+        return failure != null && Launch.lowMemory(context, d, launch) ? null : failure;
     }
 
     /** The failure the launcher still has to offer: this start's, within the rules, not answered yet. */

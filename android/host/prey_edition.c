@@ -2,6 +2,7 @@
 #include <dlfcn.h>
 #include <dirent.h>
 #include <strings.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,20 @@ int prey_is_whiplash;
 const char *prey_android_game_library(const char *id) __attribute__((weak));
 static const char *detected_edition = "base";
 static char edition_root[PATH_MAX];
+/* Every end of this file: the log line, the reason for the launcher (bootstrap.c), abort. */
+extern void prey_start_stopped(const char *reason) __attribute__((weak));
+static _Noreturn void refuse(const char *format, ...) {
+    char reason[512];
+    va_list ap;
+    va_start(ap, format);
+    vsnprintf(reason, sizeof reason, format, ap);
+    va_end(ap);
+    fprintf(stderr, "STOP %s\n", reason);
+    fflush(stderr);
+    if (prey_start_stopped) prey_start_stopped(reason);
+    abort();
+}
+
 static int dll_present(const char *root, const char *prefix) {
     char path[PATH_MAX]; struct stat st;
     if (snprintf(path,sizeof path,"%s%s/Binaries/Danielle/x64/Release/PreyDll.dll",root,prefix)>=(int)sizeof path) return 0;
@@ -49,11 +64,12 @@ const char *prey_edition_prepare_root(const char *root) {
     if (!chosen || !*chosen)
         detected_edition = (direct_whiplash(root) || (!dll_present(root, "") && dll_present(root, nested))) ? "whiplash" : "base";
     if (!strcmp(prey_edition_select(),"whiplash") && dll_present(root,nested)) {
-        if (snprintf(edition_root,sizeof edition_root,"%s%s",root,nested)>=(int)sizeof edition_root) abort();
+        if (snprintf(edition_root,sizeof edition_root,"%s%s",root,nested)>=(int)sizeof edition_root) refuse("the path of the game folder is too long");
         fp_data_set_subroot(nested + 1);
         /* A ZIP mount can have a virtual subdirectory but still needs a real
          * directory for POSIX cwd and the Win32 path resolver's root fd. */
-        if (fp_data_root_matches(edition_root) && mkdir(edition_root,0770) && errno!=EEXIST) abort();
+        if (fp_data_root_matches(edition_root) && mkdir(edition_root,0770) && errno!=EEXIST)
+            refuse("cannot create the folder %s: %s",edition_root,strerror(errno));
         return edition_root;
     }
     return root;
@@ -102,10 +118,7 @@ void prey_edition_load(void) {
     if (prey_active_edition) return;
     const char *id = prey_edition_select();
     /* Explicit whitelist: the environment never supplies an arbitrary library path. */
-    if (strcmp(id, "base") && strcmp(id, "whiplash")) {
-        fprintf(stderr, "STOP unsupported Prey edition: %s\n", id);
-        abort();
-    }
+    if (strcmp(id, "base") && strcmp(id, "whiplash")) refuse("unsupported Prey edition: %s", id);
     id = !strcmp(id,"whiplash") ? "whiplash" : "base";
     setenv("PORT_OPTION_EDITION",id,1);
     const char *name = !strcmp(id,"whiplash") ? "libprey_game_whiplash.so" : "libprey_game_base.so";
@@ -118,24 +131,19 @@ void prey_edition_load(void) {
         size_t length = strlen(unpacked), base = strlen(name);
         /* Only the activity's own answer for this edition, never an arbitrary library. */
         if (unpacked[0] != '/' || length <= base || unpacked[length - base - 1] != '/' ||
-            strcmp(unpacked + length - base, name) || snprintf(path, sizeof path, "%s", unpacked) >= (int)sizeof path) {
-            fprintf(stderr, "STOP unexpected Prey library path: %s\n", unpacked);
-            abort();
-        }
+            strcmp(unpacked + length - base, name) || snprintf(path, sizeof path, "%s", unpacked) >= (int)sizeof path)
+            refuse("unexpected Prey library path: %s", unpacked);
         name = path;
     }
     fprintf(stderr, "PREY_EDITION_LIBRARY %s\n", name);
     void *handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
-        fprintf(stderr, "STOP loading Prey edition: %s\n", dlerror());
-        abort();
+        const char *error = dlerror();
+        refuse("the game library cannot be loaded: %s", error ? error : name);
     }
     const PreyEditionDesc *(*get)(void) = dlsym(handle, "prey_edition_get");
     const PreyEditionDesc *desc = get ? get() : NULL;
-    if (!descriptor_valid(desc, id)) {
-        fputs("STOP invalid Prey edition descriptor\n", stderr);
-        abort();
-    }
+    if (!descriptor_valid(desc, id)) refuse("invalid Prey edition descriptor");
     prey_active_edition = desc;
     extern PreyGuestFn (*prey_native_lookup)(uint64_t);
     prey_native_lookup = desc->native_block;

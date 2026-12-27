@@ -458,7 +458,7 @@ def offer_checks(root, folder):
     assert "RendererFailure.file(dir, distribution).delete()" in method(launch, "static void recordStart(")
     assert 'set("PORT_RENDERER_FAILURE"' in method(launch, "private void environment(")
     failed = method(launch, "public static void rendererFailed(")
-    assert failed.index("RendererFailure.write(") < failed.index("openLauncher(") < failed.index("killProcess"), failed
+    assert failed.index("RendererFailure.write(") < failed.index("leave("), failed   # leave: launcher, finish, end (test_recents.py)
     return True
 
 

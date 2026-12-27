@@ -15,6 +15,8 @@
 #include "rdvk.h"
 #include "stability.h"
 #include "ssdo_specialize.h"
+#include "tile_light.h"
+#include "lever.h"
 
 namespace rdvk {
 namespace {
@@ -112,7 +114,7 @@ static void attach_bytecode(Shader* s, const uint8_t* bytecode, size_t size) {
     s->role = pass_role(s->kind, bytecode, size);
 }
 
-static void init_module(Shader* s);
+static void init_module(Shader* s, bool cache_only = false);
 
 static uint32_t build_shader(Kind kind, const uint8_t* bytecode, size_t size, uint64_t hash, Shader** out) {
     auto* s = new Shader(kind);
@@ -167,7 +169,34 @@ static uint32_t build_shader(Kind kind, const uint8_t* bytecode, size_t size, ui
     return d3d::HR_S_OK;
 }
 
-static void init_module(Shader* s) {
+/* Only try the replacement once we know the exact texel bindings of this dispatch. */
+VkResult tile_light_module(const Shader* cs, VkShaderModule* module) {
+    if (!tile_light::known(cs->hash)) return VK_SUCCESS;
+    const Shader* base = cs->texel_base ? cs->texel_base : cs;
+    if (property("debug.prey.rdvk_spvdir") == "1") {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/rdvk-spv/%s.spv", host->files_dir, base->name);
+        if (FILE* f = fopen(path, "rb")) { fclose(f); return VK_SUCCESS; }
+    }
+    const bool wanted = tile_light::wanted(property("debug.prey.tilelight"), gpu.caps.vendor, gpu.caps.driver_id);
+    const auto ours = wanted ? tile_light::module(cs->hash, *base->translation, gpu.caps.driver_id) : tile_light::Words{};
+    if (!base->bytecode.empty())   /* the prebuild asks for all 19 of them (library_shader has no bytecode) */
+        log("RDVK_TILELIGHT shader=%s wanted=%d applied=%d variant=%s words=%zu", cs->name, int(wanted), int(ours.size != 0),
+            ours.variant, ours.size);
+    if (!ours.size) return VK_SUCCESS;
+    std::vector<uint32_t> words(ours.data, ours.data + ours.size), specialized;
+    if (!cs->texel_slots.empty()) {
+        if (!texel::specialize(words, cs->texel_slots, specialized)) return VK_ERROR_INITIALIZATION_FAILED;
+        words.swap(specialized);
+    }
+    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    mi.codeSize = words.size() * 4;
+    mi.pCode = words.data();
+    return vk.vkCreateShaderModule(gpu.device, &mi, nullptr, module);
+}
+
+/* cache_only: the module feeds the driver's pipeline cache and never a draw (library_shader). */
+static void init_module(Shader* s, bool cache_only) {
     const auto& compiled = *s->translation;
     s->stage = VkShaderStageFlagBits(compiled.stage);
     s->input_mask = compiled.input_mask;
@@ -179,7 +208,8 @@ static void init_module(Shader* s) {
             stop("RDVK_SSDO_SPECIALIZE_FAILED shader=%s", s->name);
         log("RDVK_SSDO_SPECIALIZE shader=%s spec_ids=4000,4001,4002", s->name);
     }
-    if (s->stage == VK_SHADER_STAGE_COMPUTE_BIT && s->hash == 0x2288b5fdd3cc0304ull) {
+    /* Keep the translated module ready, including its repair and any texel variants. */
+    if (s->stage == VK_SHADER_STAGE_COMPUTE_BIT && s->hash == tile_light::kSkinHash && s->override_words.empty()) {
         const bool enabled = property("debug.prey.tilefix") != "0";
         const bool applied = enabled && fix_tile_light_count(compiled.spirv, s->override_words);
         log("RDVK_TILEFIX shader=%s enabled=%d applied=%d", s->name, int(enabled), int(applied));
@@ -232,31 +262,11 @@ static void init_module(Shader* s) {
         s->has_texel_bindings |= bi.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || bi.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
         s->bindings.push_back(bi);
     }
-    if (gpu.caps.dyncb) {
-        /* debug.prey.rdvk_dyncb: the constant buffers (DXVK's CB binding range, the ICB included)
-         * move to descriptor set 1 (pipeline.cpp, Context::bind_descriptors). */
-        std::vector<uint32_t> cb;
-        for (const Shader::BindingInfo& b : s->bindings) if (b.space == 0) cb.push_back(b.binding);
-        std::vector<uint32_t> ids;
-        if (s->override_words.empty()) s->override_words = compiled.spirv;
-        auto& w = s->override_words;
-        for (size_t pos = 5; pos < w.size();) {
-            uint32_t count = w[pos] >> 16, op = w[pos] & 0xffffu;
-            if (!count || pos + count > w.size()) break;
-            if (op == 71 && count >= 4 && w[pos + 2] == 33 && std::find(cb.begin(), cb.end(), w[pos + 3]) != cb.end()) ids.push_back(w[pos + 1]);
-            pos += count;
-        }
-        for (size_t pos = 5; pos < w.size();) {
-            uint32_t count = w[pos] >> 16, op = w[pos] & 0xffffu;
-            if (!count || pos + count > w.size()) break;
-            if (op == 71 && count >= 4 && w[pos + 2] == 34 && std::find(ids.begin(), ids.end(), w[pos + 1]) != ids.end()) w[pos + 3] = 1;
-            pos += count;
-        }
-    }
     VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     mi.codeSize = s->spirv().size() * 4;
     mi.pCode = s->spirv().data();
     vk_check(vk.vkCreateShaderModule(gpu.device, &mi, nullptr, &s->module), "vkCreateShaderModule");
+    if (cache_only) return;
     if (!s->uniform_data.empty()) {
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = (s->uniform_data.size() + 255) & ~size_t(255);
@@ -269,6 +279,36 @@ static void init_module(Shader* s) {
         memcpy(s->uniform_memory.mapped, s->uniform_data.data(), s->uniform_data.size());
     }
     pipeline_warm_shader_created(s);
+}
+
+/* The shader object the game would get for this bytecode key, made from the APK's shader library alone. It has the
+ * same SPIR-V, bindings and masks (one code path, init_module); bytecode, role and constant buffer sizes stay empty,
+ * the pipeline build does not read them. Not known to the warm list and free of COM references. */
+Shader* library_shader(uint64_t key) {
+    auto translation = lookup_shader(key);
+    if (!translation) return nullptr;
+    Kind kind;
+    switch (translation->stage) {
+    case VK_SHADER_STAGE_VERTEX_BIT: kind = Kind::VertexShader; break;
+    case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT: kind = Kind::HullShader; break;
+    case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT: kind = Kind::DomainShader; break;
+    case VK_SHADER_STAGE_GEOMETRY_BIT: kind = Kind::GeometryShader; break;
+    case VK_SHADER_STAGE_FRAGMENT_BIT: kind = Kind::PixelShader; break;
+    case VK_SHADER_STAGE_COMPUTE_BIT: kind = Kind::ComputeShader; break;
+    default: return nullptr;
+    }
+    auto* s = new Shader(kind);
+    s->translation = std::move(translation);
+    s->hash = key;
+    snprintf(s->name, sizeof(s->name), "%s_%016llx", kind_name(kind), (unsigned long long)key);
+    init_module(s, true);
+    return s;
+}
+void library_shader_free(Shader* s) {
+    if (!s) return;
+    for (auto& variant : s->texel_variants) vk.vkDestroyShaderModule(gpu.device, variant->module, nullptr);
+    vk.vkDestroyShaderModule(gpu.device, s->module, nullptr);
+    delete s;
 }
 
 /* Keep the small set of ride-start shaders alive. A later Create*Shader of the

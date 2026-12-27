@@ -257,7 +257,8 @@ CLOSURE_ENTRIES = {
     0x181B46B22: 0x181B46A8C,
     0x181B46B3A: 0x181B46A8C,
 }
-FUNCTION = re.compile(r'^void L_([0-9A-Fa-f]+)\(CPU \*c\)', re.M)
+# Definitions only: a unit of tools/lift_orphans.py starts with its prototypes.
+FUNCTION = re.compile(r'^void L_([0-9A-Fa-f]+)\(CPU \*c\)(?!;)', re.M)
 ROW = re.compile(r'^    \{ 0x([0-9A-Fa-f]+)ull, L_[0-9A-Fa-f]+ \},$', re.M)
 TAIL = re.compile(r'dispatch\(c, 0x([0-9A-F]+)ull\); return;')
 
@@ -433,6 +434,18 @@ def plan_sources(generated, owners, functions):
     return result
 
 
+def direct_calls_in(generated, paths):
+    """tools/direct_calls.py for these units only. recomp_hosted.h stays: it is part of every object's stamp."""
+    import direct_calls
+    direct_calls.configure('whiplash')
+    header = generated / 'recomp_hosted.h'
+    hosted = header.read_bytes()
+    direct_calls.transform(paths=paths)
+    if header.read_bytes() != hosted:
+        header.write_bytes(hosted)
+        print('HOSTED_HEADER kept as it was; tools/direct_calls.py --edition whiplash or a full lift renews it (every object is compiled again)')
+
+
 def main():
     selected = edition('whiplash')
     dll = Path(sys.argv[1]) if len(sys.argv) > 1 else selected['dll']
@@ -487,11 +500,15 @@ def main():
     extra = ''.join('0x%X 0x%X\n' % (va, refs[va]) for va in sorted(set(bodies) - known))
     if extra:
         write_changed(orphans, text.rstrip('\n') + '\n' + extra)
-    import direct_calls
-    direct_calls.configure('whiplash')
-    direct_calls.transform(paths=paths)
+    direct_calls_in(generated, paths)
     import fix_spin_acquire
     fix_spin_acquire.repair_tree(generated, 'whiplash', paths=paths)
+    import fix_list_growth
+    fix_list_growth.repair_tree(generated, 'whiplash')
+    import fix_view_lists
+    fix_view_lists.repair_tree(generated, 'whiplash')
+    import fix_mesh_list_lock
+    fix_mesh_list_lock.repair_tree(generated, 'whiplash')
     import fix_zero_stride_guard
     fix_zero_stride_guard.repair_tree(generated, 'whiplash', paths=paths)
     import fix_pmaddwd

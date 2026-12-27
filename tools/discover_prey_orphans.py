@@ -4,6 +4,8 @@ Candidates come from aligned data pointers, DIR64 relocations, and decoded text
 LEA/MOV operands. Match the historical orphan definition: outside unwind ranges,
 after INT3 padding, and a decodable nonprivileged entry. Metrics use the IDA list
 as reference, not as proof that additional candidates are false positives.
+The result goes to build/whiplash-lift. The lists in config/ are never written: they hold reviewed entries that this
+search does not find.
 """
 import argparse
 import bisect
@@ -107,12 +109,15 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     selected = edition(args.edition)
     found = discover(selected['dll'])
-    # Never overwrite the base IDA catalog.
-    catalog = selected['orphans'] if args.edition == 'whiplash' else out / 'base-heuristic.orphan_entries.txt'
+    # Never overwrite a list in config/: the base one is from IDA, the Mooncrash one has audit additions.
+    catalog = out / f'{args.edition}-heuristic.orphan_entries.txt'
     catalog.write_text('# Non-IDA address-taken callbacks outside pdata after INT3 padding.\n' +
                        ''.join(f'0x{va:X} ' + ','.join(f'0x{s:X}' for s in sites) + '\n'
                                for va, sites in found.items()), encoding='utf-8')
-    report = {'edition': args.edition, 'candidates': len(found), 'catalog': str(catalog)}
+    listed = {int(line.split()[0], 16) for line in selected['orphans'].read_text(encoding='utf-8').splitlines()
+              if line.strip() and not line.startswith('#')}
+    report = {'edition': args.edition, 'candidates': len(found), 'catalog': str(catalog),
+              'not_in_config_list': len(set(found) - listed), 'config_list_only': len(listed - set(found))}
     if args.compare_base:
         base_found = set(found) if args.edition == 'base' else set(discover(edition('base')['dll']))
         reference = {int(line.split()[0], 16) for line in edition('base')['orphans'].read_text().splitlines()

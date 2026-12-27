@@ -41,8 +41,14 @@ def configure(edition="base"):
 
 
 def entries():
+    """The functions a unit can call by name: in the dispatch table and declared in recomp_funcs.h.  Those of
+    tools/lift_orphans.py are not declared there (the header is part of every object's stamp): dispatch() finds them."""
     text = (GEN / "recomp_dispatch.c").read_text(encoding="utf-8", errors="replace")
-    return {int(m.group(1), 16) for m in re.finditer(r"\{ 0x([0-9A-F]+)ull, L_[0-9A-F]+ \}", text)}
+    rows = {int(m.group(1), 16) for m in re.finditer(r"\{ 0x([0-9A-F]+)ull, L_[0-9A-F]+ \}", text)}
+    header = GEN / "recomp_funcs.h"
+    if not header.exists():     # a scratch folder of a test
+        return rows
+    return rows & {int(va, 16) for va in re.findall(r"^void L_([0-9A-F]+)\(CPU \*c\);", header.read_text(encoding="utf-8"), re.M)}
 
 
 # Host files also hold hand-kept copies of lifted blocks (prey_switch_blocks.c, prey_aea_table.c,

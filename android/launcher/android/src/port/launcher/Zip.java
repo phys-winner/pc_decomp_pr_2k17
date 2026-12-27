@@ -313,7 +313,7 @@ final class Zip implements Closeable {
                     }
                 }
             } catch (DataFormatException x) {
-                throw new IOException(x.getMessage());
+                throw new java.util.zip.ZipException(x.getMessage());
             }
         }
 

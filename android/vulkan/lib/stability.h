@@ -17,6 +17,8 @@ void guard_clean_exit();
 void guard_present(uint64_t frames);
 /* One mutex around the driver calls that run its shader compiler (PowerVR is not thread safe). */
 void serialize_driver(const char* reason);
+/* A compile on any thread stops the render thread at its next pass: workers must hold back. */
+bool driver_serialized();
 /* First occurrence of a key, for fallback logs. */
 bool first_time(const char* key);
 /* Logs (once per format and usage) features the driver lacks for an image or vertex format. */

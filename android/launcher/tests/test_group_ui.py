@@ -91,7 +91,7 @@ class Texts {
         NEEDS_FILES_ACCESS=133,MISSING=3,CHOOSE_GAME_FILES=185,REFUSED=134,LAST_EXIT=122,N_FAILED_DEFAULT=135,
         N_FAILED=70,RETURN=1,NOT_FOUND_YET=4,FIXED_HINT=10,IMPORT_FOLDER=8,IMPORT_ARCHIVE=9,ARCHIVE=7,
         GOG_IMPORT=175,GOG_HINT=176,PICKER_DISABLED_BUILTIN=130,PICKER_MISSING_BUILTIN=131,ENABLE=45,RF_NOTE=243,TEX_ALL_SUPPORTED=244,
-        ARCHIVE_UNAVAILABLE=255,CHOOSE_ZIP=256,FOUND_DOWNLOAD_ARCHIVE=257,USE_DOWNLOAD_ARCHIVE=258,CHOOSE_DOWNLOAD_ARCHIVE=259,STORAGE_SETTINGS=260,EDITION=261,EDITION_FILES_MISSING=262,EDITION_RUNNING=263;
+        ARCHIVE_UNAVAILABLE=255,CHOOSE_ZIP=256,FOUND_DOWNLOAD_ARCHIVE=257,USE_DOWNLOAD_ARCHIVE=258,CHOOSE_DOWNLOAD_ARCHIVE=259,STORAGE_SETTINGS=260,EDITION=261,EDITION_FILES_MISSING=262,EDITION_RUNNING=263,WRONG_VERSION=277;
     static String t(Object context,int id){return Integer.toString(id);}
     static String fmt(Object c,int id,Object... args){return t(c,id)+":"+Arrays.toString(args);}
     static String of(Object c,Object text){return text.toString();}
@@ -156,7 +156,7 @@ class Renderers {
     static List<Status> evaluate(Object c,Spec s,Spec.Distribution d,Gpu gpu,boolean converted,boolean removed){++evaluations;return new ArrayList<>();}
     static String explicitChoice(Object c,Spec s,Spec.Distribution d,Object hooks){return null;}
     static String effective(String fallback,List<Status> statuses,String chosen,boolean explicit){return chosen;}
-    static String failed(Object c,Spec.Distribution d){return null;}
+    static String last;static String failed(Object c,Spec.Distribution d){return last;}
 }
 class RendererFailure {String renderer="",reason="",kind="start";boolean inRules;static RendererFailure last(Object c,Spec s,Spec.Distribution d){return null;}}
 class Activity {public void onUserInteraction(){}}
@@ -409,6 +409,17 @@ public class GroupUiCheck extends Activity {
         stale.refresh(Texts.PLAY,Texts.GAME_FILES);
         assert textCount(stale.files,"stale-base.zip")==0&&textCount(stale.files,"/games/import")==1 : "C: a not-installed edition collapses to its import folder, no stale archive";
         assert textCount(stale.files,Texts.t(stale,Texts.ARCHIVE_UNAVAILABLE))==0&&textCount(stale.distributions,Texts.t(stale,Texts.ARCHIVE_UNAVAILABLE))==0 : "C: no archive-unavailable mark for a not-installed edition";
+        GroupUiCheck version=new GroupUiCheck();Spec.Part versionPart=new Spec.Part();version.selected.parts.add(versionPart);
+        version.spec.distributions.add(version.selected);version.selected.ready=false;Renderers.last="";
+        version.refresh(Texts.PLAY);
+        assert textCount(version.distributions,Texts.t(version,Texts.N_FAILED_DEFAULT))==1 : "a start that ended early is reported";
+        version.installed.wrongVersion.put(versionPart,"bin/a.dll");version.refresh(Texts.PLAY,Texts.GAME_FILES);
+        assert textCount(version.distributions,Texts.fmt(version,Texts.WRONG_VERSION,"bin/a.dll"))==1 : "another version of the game is named on the card";
+        assert textCount(version.distributions,Texts.t(version,Texts.N_FAILED_DEFAULT))==0 : "and is the only message there";
+        assert textCount(version.files,Texts.t(version,Texts.WRONG_VERSION))==0;
+        assert !button(version.distributions,Texts.PLAY).enabled : "it does not start";
+        assert button(version.files,Texts.FOLDER).effect==1&&button(version.files,Texts.ARCHIVE).effect==1 : "other files can be chosen at once";
+        Renderers.last=null;
         editionPart.mooncrash=true;editions.installed.editions.get(editionPart).add("whiplash");editions.refresh(Texts.PLAY);
         assert button(editions.distributions,"Mooncrash").enabled;
         button(editions.distributions,"Mooncrash").click.run();

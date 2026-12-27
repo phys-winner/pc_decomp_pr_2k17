@@ -60,6 +60,6 @@ def test_game_derived_outputs_are_rejected_on_published_paths(tmp_path):
 def test_current_manifest_and_readme_agree():
     manifest = ET.parse(ROOT / 'android/app/AndroidManifest.xml').getroot()
     android = '{http://schemas.android.com/apk/res/android}'
-    assert manifest.get(android + 'versionCode') == '5'
-    assert manifest.get(android + 'versionName') == '0.2-dev'
-    assert '**Version: 0.2-dev (versionCode 5)**' in (ROOT / 'readme.md').read_text(encoding='utf-8')
+    assert manifest.get(android + 'versionCode') == '6'
+    assert manifest.get(android + 'versionName') == '0.3-dev'
+    assert '**Version: 0.3-dev (versionCode 6)**' in (ROOT / 'readme.md').read_text(encoding='utf-8')

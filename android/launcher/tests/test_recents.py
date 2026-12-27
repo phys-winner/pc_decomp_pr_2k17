@@ -16,7 +16,7 @@ def check(root, folder):
     source = (root / "android/src/port/launcher/Launch.java").read_text(encoding="utf-8")
     methods = "\n".join(method(source, name) for name in (
         "private static void keepCurrentTask(", "static synchronized void migrate(",
-        "public void exited(", "public static void openLauncher(Activity activity, String distribution, boolean play)",
+        "public void exited(", "private static void leave(", "public static void openLauncher(Activity activity, String distribution, boolean play)",
         "static void resume("))
     program = r'''
 import java.util.*;

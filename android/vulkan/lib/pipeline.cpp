@@ -1,15 +1,20 @@
 #include "native_worker.h"
 #include "pipeline.h"
+#include "pipeline_cache_file.h"
+#include "prebuild_guard.h"
+#include "append_file.h"
 #include <algorithm>
 #include <array>
 #include <set>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <ctime>
 #include <unistd.h>
 #include <chrono>
 #include <deque>
+#include <map>
 #include <sys/resource.h>
 #include <string>
 #include <unordered_set>
@@ -32,9 +37,10 @@ namespace rdvk {
 namespace {
 struct KeyHash {
     size_t operator()(const GraphicsKey& k) const {
-        const uint8_t* p = reinterpret_cast<const uint8_t*>(&k);
-        uint64_t h = 1469598103934665603ull;
-        for (size_t i = 0; i < sizeof(k); ++i) { h ^= p[i]; h *= 1099511628211ull; }
+        static_assert(sizeof(GraphicsKey) % 8 == 0);
+        uint64_t words[sizeof(GraphicsKey) / 8], h = 1469598103934665603ull;
+        memcpy(words, &k, sizeof k);
+        for (uint64_t w : words) { h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
         return size_t(h);
     }
 };
@@ -55,12 +61,16 @@ Stage engine_stage(VkShaderStageFlagBits s) {
     }
 }
 thread_local bool warming = false;   /* this thread builds pipelines of the warm list */
+thread_local bool library_build = false; /* a recipe built only for the driver's cache: no map, no draw ever uses it */
+thread_local bool library_hit = false, library_by_time = false;   /* the driver had it in its cache; known from the time it took */
 thread_local bool async_build = false;   /* draw-miss worker: not the render thread, still recorded in the warm list */
 void warm_record(const GraphicsKey& key, const InputLayout* input, const BlendState* blend);
+void warm_record_compute(const Shader* cs);
 bool async_defer(const GraphicsKey& key, const PipelineLayout* layout, const InputLayout* input, const BlendState* blend);
 void async_forget(const GraphicsKey& key);
 void async_note_present();
 void async_add_ms(double ms);
+bool async_busy();
 
 /* Successful presents grant a single, non-accumulating gameplay permit. A create
  * spanning a present consumes both intervals. Keep the present lock independent of file IO. */
@@ -83,7 +93,7 @@ void warm_end_create() {
     pacing.creating = false;
 }
 
-/* RDVK_PIPELINE_STATS: driver compile time of graphics pipelines the draw path had to build
+/* RDVK_PIPELINE_STATS: driver compile time of the pipelines a draw or dispatch had to build
  * (warm-list builds are counted in RDVK_PIPELINE_WARM), split by pipeline-cache hits. */
 void pipeline_stat(double ms, const VkPipelineCreationFeedback& feedback) {
     /* Worker compiles are not render-thread hitches. Count them with the warm list in the playtest. */
@@ -103,7 +113,10 @@ void pipeline_stat(double ms, const VkPipelineCreationFeedback& feedback) {
         log("RDVK_PIPELINE_STATS n=%llu ms=%.1f max_ms=%.1f cache_hits=%llu hit_ms=%.1f no_feedback=%llu last_ms=%.1f",
             (unsigned long long)count, total_ms, max_ms, (unsigned long long)hits, hit_ms, (unsigned long long)unknown, ms);
 }
-std::string cache_path() { return std::string(host->files_dir) + "/rdvk-pipeline-cache.bin"; }
+std::string cache_path;             /* pipeline_cache_init; the file of this driver */
+cache_file::Owner cache_owner;
+std::atomic<bool> cache_dropped{false};
+std::atomic<uint32_t> cache_mark{0};   /* in the file's header: the list whose recipes are all in this data (library_jobs) */
 }  // namespace
 
 void pipeline_warm_present(bool world) {
@@ -114,14 +127,14 @@ void pipeline_warm_present(bool world) {
 }
 
 void pipeline_cache_init() {
-    std::vector<uint8_t> data;
-    if (FILE* f = fopen(cache_path().c_str(), "rb")) {
-        fseek(f, 0, SEEK_END);
-        long n = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (n > 0 && n < (256l << 20)) { data.resize(size_t(n)); if (fread(data.data(), 1, data.size(), f) != data.size()) data.clear(); }
-        fclose(f);
-    }
+    VkPhysicalDeviceProperties props{};
+    vk.vkGetPhysicalDeviceProperties(gpu.physical, &props);
+    cache_owner = {props.vendorID, props.deviceID, gpu.caps.driver_id, {}};
+    memcpy(cache_owner.uuid, props.pipelineCacheUUID, 16);
+    cache_path = cache_file::choose(host->files_dir, cache_owner);
+    const char* state;
+    uint32_t mark;
+    std::vector<uint8_t> data = cache_file::load(cache_path, cache_owner, &state, &mark);
     VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     info.initialDataSize = data.size();
     info.pInitialData = data.empty() ? nullptr : data.data();
@@ -131,30 +144,66 @@ void pipeline_cache_init() {
     }
     size_t accepted = 0;
     vk.vkGetPipelineCacheData(gpu.device, cache, &accepted, nullptr);
+    if (accepted >= data.size() / 2) cache_mark = mark;
     uint32_t header[8] = {};
     if (data.size() >= 32) memcpy(header, data.data(), 32);
-    VkPhysicalDeviceProperties props{};
-    vk.vkGetPhysicalDeviceProperties(gpu.physical, &props);
     uint32_t uuid[4]; memcpy(uuid, props.pipelineCacheUUID, 16);
     /* accepted_bytes ~ loaded_bytes: the driver took the data; a tiny value: it rejected it. */
-    log("RDVK_PIPELINE_CACHE loaded_bytes=%zu accepted_bytes=%zu file_uuid=%08x%08x device_uuid=%08x%08x", data.size(), accepted,
-        header[4], header[5], uuid[0], uuid[1]);
+    log("RDVK_PIPELINE_CACHE loaded_bytes=%zu accepted_bytes=%zu file_uuid=%08x%08x device_uuid=%08x%08x file=%s state=%s", data.size(), accepted,
+        header[4], header[5], uuid[0], uuid[1], strrchr(cache_path.c_str(), '/') + 1, state);
+    /* load() emptied a file without a header. The driver took its data, so write it back now: a game that is closed
+     * before the first save in play would otherwise lose the APK's seed for good. */
+    if (!strcmp(state, "bare")) std::thread([] { native_worker("rdvk-cache"); pipeline_cache_save(); }).detach();
 }
 
-void pipeline_cache_save() {
+static uint64_t steady_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return uint64_t(t.tv_sec) * 1000 + uint64_t(t.tv_nsec) / 1000000; }
+
+bool pipeline_cache_save() {
     static std::mutex save_mutex;
     std::lock_guard save_lock(save_mutex);
-    if (!cache) return;
+    if (!cache || cache_dropped) return false;
     size_t size = 0;
-    if (vk.vkGetPipelineCacheData(gpu.device, cache, &size, nullptr) != VK_SUCCESS || !size) return;
+    if (vk.vkGetPipelineCacheData(gpu.device, cache, &size, nullptr) != VK_SUCCESS || !size) return false;
     std::vector<uint8_t> data(size);
-    if (vk.vkGetPipelineCacheData(gpu.device, cache, &size, data.data()) != VK_SUCCESS) return;
-    std::string path = cache_path(), part = path + ".part";
-    if (FILE* f = fopen(part.c_str(), "wb")) {
-        bool ok = fwrite(data.data(), 1, size, f) == size;
-        ok = fclose(f) == 0 && ok;
-        if (ok) rename(part.c_str(), path.c_str());
+    if (vk.vkGetPipelineCacheData(gpu.device, cache, &size, data.data()) != VK_SUCCESS) return false;
+    /* The driver hands out the same bytes when a new pipeline shared all its shaders with older ones. */
+    static uint64_t written_sum;
+    static size_t written_size;
+    static uint32_t written_mark;
+    const uint64_t sum = cache_file::checksum(data.data(), size);
+    const uint32_t mark = cache_mark;
+    if (size == written_size && sum == written_sum && mark == written_mark) return true;
+    const uint64_t start = steady_ms();
+    const bool ok = cache_file::save(cache_path, cache_owner, data.data(), size, cache_dropped, mark);
+    if (ok) { written_size = size; written_sum = sum; written_mark = mark; }
+    log("RDVK_PIPELINE_CACHE saved=%d bytes=%zu ms=%llu", int(ok), size, (unsigned long long)(steady_ms() - start));
+    return ok;
+}
+
+/* In play, on its own thread.  The file is 11 MB; written every 600 frames (161 MB in five minutes on the Adreno 650) it
+ * kept the storage so busy that the threads of the game stood still in their own small writes.  So one minute after the
+ * first new pipeline, then at most every five minutes, and at once when the player leaves the game (HOME, Recents). */
+bool pipeline_cache_save_later() {
+    static std::atomic<uint64_t> last{0};
+    static auto resumed = reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "prey_android_resumed"));
+    const uint64_t due = last ? last + 300000 : steady_ms() + 60000;
+    while (steady_ms() < due && !cache_dropped && (!resumed || resumed())) usleep(500000);
+    /* Keep the pending count on this worker. Retry at most once per minute on a full disk. */
+    while (!cache_dropped) {
+        if (pipeline_cache_save()) {
+            last = steady_ms();
+            return true;
+        }
+        const uint64_t retry = steady_ms() + 60000;
+        while (!cache_dropped && steady_ms() < retry) usleep(500000);
     }
+    return false;
+}
+
+void pipeline_cache_drop() {
+    if (cache_path.empty()) return;   /* the device was lost before the cache was read */
+    cache_file::drop(cache_path, cache_dropped);
+    log("RDVK_PIPELINE_CACHE dropped file=%s", strrchr(cache_path.c_str(), '/') + 1);
 }
 
 const PipelineLayout* pipeline_layout(const Shader* const* shaders, uint32_t count, bool compute) {
@@ -186,26 +235,12 @@ const PipelineLayout* pipeline_layout(const Shader* const* shaders, uint32_t cou
     auto* layout = new PipelineLayout();
     layout->entries = entries;
     layout->key = key;
-    std::vector<VkDescriptorSetLayoutBinding> bindings, cb_bindings;
-    for (size_t i = 0; i < entries.size(); ++i) {
-        const LayoutEntry& e = entries[i];
+    std::vector<VkDescriptorSetLayoutBinding> bindings;
+    for (const LayoutEntry& e : entries) {
         VkDescriptorSetLayoutBinding b{};
         b.binding = e.binding; b.descriptorType = e.type; b.descriptorCount = 1; b.stageFlags = e.stages;
-        if (gpu.caps.dyncb && e.space == 0 && i < 64) { cb_bindings.push_back(b); layout->cb_index.push_back(uint8_t(i)); }
-        else bindings.push_back(b);
-    }
-    if (gpu.caps.dyncb) {
-        layout->cb_dynamic = cb_bindings.size() <= std::min<uint32_t>(gpu.caps.max_dynamic_ubo, 16);
-        for (VkDescriptorSetLayoutBinding& b : cb_bindings)
-            b.descriptorType = layout->cb_dynamic ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        for (uint8_t i : layout->cb_index)
-            layout->entries[i].type = layout->cb_dynamic ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        VkDescriptorSetLayoutCreateInfo cb{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        cb.bindingCount = uint32_t(cb_bindings.size());
-        cb.pBindings = cb_bindings.data();
-        vk_check(vk.vkCreateDescriptorSetLayout(gpu.device, &cb, nullptr, &layout->cb_set_layout), "vkCreateDescriptorSetLayout(cb)");
-        static unsigned logged = 0;
-        if (!layout->cb_dynamic && logged++ < 8) log("RDVK_DYNCB layout with %zu constant buffers: plain uniform buffers", cb_bindings.size());
+        bindings.push_back(b);
+        layout->spaces |= 1u << (e.stage * 5 + e.space);
     }
     layout->push = gpu.caps.push_descriptor && bindings.size() <= gpu.caps.max_push_descriptors;
     VkDescriptorSetLayoutCreateInfo set{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -215,14 +250,21 @@ const PipelineLayout* pipeline_layout(const Shader* const* shaders, uint32_t cou
     vk_check(vk.vkCreateDescriptorSetLayout(gpu.device, &set, nullptr, &layout->set_layout), "vkCreateDescriptorSetLayout");
     VkPushConstantRange push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4};
     VkPipelineLayoutCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    VkDescriptorSetLayout sets[2] = {layout->set_layout, layout->cb_set_layout};
-    info.setLayoutCount = gpu.caps.dyncb ? 2 : 1;
-    info.pSetLayouts = sets;
+    info.setLayoutCount = 1;
+    info.pSetLayouts = &layout->set_layout;
     info.pushConstantRangeCount = compute ? 0 : 1;
     info.pPushConstantRanges = &push;
     vk_check(vk.vkCreatePipelineLayout(gpu.device, &info, nullptr, &layout->layout), "vkCreatePipelineLayout");
     layouts.emplace(key, layout);
     return layout;
+}
+
+/* A pipeline of the prebuild: was it in the driver's cache?
+ * Turnip never reports a hit: a pipeline out of the cache takes it 0.7 ms, a compile 110 ms on average. */
+static void library_note(VkPipeline pipeline, double ms, const VkPipelineCreationFeedback& feedback) {
+    library_by_time = gpu.caps.driver_id == VK_DRIVER_ID_MESA_TURNIP || !(feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT);
+    library_hit = library_by_time ? ms < 5 : (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
+    if (pipeline && !library_hit) { std::lock_guard lock(mutex); ++g_ctx.pipelines_created; }   /* the cache file has something to save */
 }
 
 VkPipeline graphics_pipeline(const GraphicsKey& key, const PipelineLayout* layout, const InputLayout* input, const BlendState* blend, bool* created, bool defer, bool* deferred) {
@@ -238,6 +280,7 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const PipelineLayout* layou
         if (first_time(uses_gs ? "pipeline_gs" : "pipeline_tess"))
             log("RDVK_FALLBACK %s shaders unsupported by this driver: their draws are skipped (vs=%s)", uses_gs ? "geometry" : "tessellation",
                 key.shader[VS] ? key.shader[VS]->name : "-");
+        if (library_build) return VK_NULL_HANDLE;
         std::lock_guard lock(mutex);
         graphics.emplace(key, VK_NULL_HANDLE);
         async_forget(key);
@@ -335,22 +378,47 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const PipelineLayout* layou
             single_source(a.srcAlphaBlendFactor) != a.srcAlphaBlendFactor ||
             single_source(a.dstAlphaBlendFactor) != a.dstAlphaBlendFactor);
     }
-    VkShaderModule dual_module = VK_NULL_HANDLE;
+    VkShaderModule fragment_module = VK_NULL_HANDLE;
+    auto fragment_code = [&](const std::vector<uint32_t>& code, bool optional = false) {
+        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        ci.codeSize = code.size() * sizeof(uint32_t);
+        ci.pCode = code.data();
+        const VkResult result = vk.vkCreateShaderModule(gpu.device, &ci, nullptr, &fragment_module);
+        if (optional && result != VK_SUCCESS) return false;
+        vk_check(result, "vkCreateShaderModule(fragment)");
+        for (uint32_t i = 0; i < stage_count; ++i)
+            if (stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT) stages[i].module = fragment_module;
+        return true;
+    };
+    /* No dualSrcBlend: the single draw that blends in the shader, or one of the two draws (dual_source.h). */
+    const DualPass dual_pass = blend && key.color_count == 1 && key.shader[PS] ? dual_pass_of(blend->attachments) : DualPass::None;
+    if (dual_pass != DualPass::None) {
+        auto code = key.shader[PS]->spirv();
+        if (tile_pass(dual_pass)) {
+            if (!gpu.caps.tile_color || !tile_target(key.color[0], key.samples, ms.alphaToCoverageEnable) ||
+                !select_dual_pass(code, dual_pass, tile_format(key.color[0]) == TileFormat::Unorm) || !fragment_code(code, true)) {
+                diag(Diag::Src1, "tile rewrite or module failed shader=%s", key.shader[PS]->name);
+                /* The game's shader must not run under this key: it would not blend.  The draw falls back (prepare_draw). */
+                if (!warming) {
+                    std::lock_guard lock(mutex);
+                    if (!compiling.count(key)) graphics.emplace(key, VK_NULL_HANDLE);
+                }
+                async_forget(key);
+                return VK_NULL_HANDLE;
+            }
+        } else if (select_dual_pass(code, dual_pass)) fragment_code(code);
+        else diag(Diag::Src1, "shader=%s has no two outputs for dual-source pass %u", key.shader[PS]->name, unsigned(dual_pass));
+    }
     if (dual_source) {
         const Shader* ps = key.shader[PS];
         if (key.color_count == 1 && ps) {
             auto code = ps->spirv();
             if (remap_dual_source(code)) {
-                VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-                ci.codeSize = code.size() * sizeof(uint32_t);
-                ci.pCode = code.data();
-                vk_check(vk.vkCreateShaderModule(gpu.device, &ci, nullptr, &dual_module), "vkCreateShaderModule(dual source)");
-                for (uint32_t i = 0; i < stage_count; ++i)
-                    if (stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT) stages[i].module = dual_module;
+                fragment_code(code);
                 diag(Diag::Src1, "shader=%s o1_location=0 index=1", ps->name);
             }
         }
-        if (!dual_module) {
+        if (!fragment_module) {
             diag(Diag::Src1, "shader=%s incompatible outputs: using source 0", ps ? ps->name : "-");
             for (uint32_t i = 0; i < key.color_count; ++i) {
                 auto& a = attachments[i];
@@ -391,8 +459,8 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const PipelineLayout* layou
     feedback_info.pPipelineCreationFeedback = &feedback;
     feedback_info.pNext = info.pNext;
     info.pNext = &feedback_info;
-    if (warming) warm_begin_create();
-    {
+    if (warming && !library_build) warm_begin_create();
+    if (!library_build) {
         std::unique_lock lock(mutex);
         // A draw that exhausted its deferral budget may already have a worker in the driver.
         // Reuse its result. A failed warm build leaves the key free for the draw to retry.
@@ -400,7 +468,7 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const PipelineLayout* layou
         auto found = graphics.find(key);
         if (found != graphics.end()) {
             lock.unlock();
-            if (dual_module) vk.vkDestroyShaderModule(gpu.device, dual_module, nullptr);
+            if (fragment_module) vk.vkDestroyShaderModule(gpu.device, fragment_module, nullptr);
             if (warming) warm_end_create();
             return found->second;
         }
@@ -420,14 +488,19 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const PipelineLayout* layou
                 key.shader[3] ? key.shader[3]->name : "-", key.shader[4] ? key.shader[4]->name : "-",
                 key.color_count, int(key.depth), input ? input->attributes.size() : size_t(0));
     }
-    if (warming) warm_end_create();
-    if (dual_module) vk.vkDestroyShaderModule(gpu.device, dual_module, nullptr);
+    if (warming && !library_build) warm_end_create();
+    if (fragment_module) vk.vkDestroyShaderModule(gpu.device, fragment_module, nullptr);
     /* Mali can return VK_INCOMPLETE with a valid pipeline (external-theories T05 b): accepted. */
     if (r > VK_SUCCESS && pipeline && first_time("pipeline_result")) log("RDVK_PIPELINE_RESULT %s with a valid pipeline: accepted", vk_result(r));
+    if (r == VK_ERROR_DEVICE_LOST) vk_check(r, "vkCreateGraphicsPipelines");   /* does not return */
     if (r < VK_SUCCESS || !pipeline) {
         diag(Diag::Pipeline, "RDVK_PIPELINE_FAILED %s vs=%s ps=%s colors=%u depth=%d", vk_result(r), key.shader[0] ? key.shader[0]->name : "-",
             key.shader[4] ? key.shader[4]->name : "-", key.color_count, int(key.depth));
         pipeline = VK_NULL_HANDLE;
+    }
+    if (library_build) {
+        library_note(pipeline, (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6, feedback);
+        return pipeline;
     }
     {
         std::lock_guard lock(mutex);
@@ -443,13 +516,17 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const PipelineLayout* layou
     return pipeline;
 }
 
-VkPipeline compute_pipeline(const Shader* cs, const PipelineLayout* layout) {
-    {
-        std::lock_guard lock(mutex);
-        auto it = computes.find(cs);
-        if (it != computes.end()) return it->second;
-    }
+/* What a dispatch needs from the driver; also for the prebuild (library_compute), so both ask for the same pipeline. */
+static VkPipeline create_compute(const Shader* cs, const PipelineLayout* layout, VkPipelineCreationFeedback* feedback) {
+    /* Vulkan once demanded exactly one stage entry here. ARM's r44p1 writes to it without a look at the count (e10
+     * crashed in its first compute pipeline with none). */
+    VkPipelineCreationFeedback stage_feedback{};
+    VkPipelineCreationFeedbackCreateInfo feedback_info{VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO};
+    feedback_info.pPipelineCreationFeedback = feedback;
+    feedback_info.pipelineStageCreationFeedbackCount = 1;
+    feedback_info.pPipelineStageCreationFeedbacks = &stage_feedback;
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    info.pNext = &feedback_info;
     /* debug.prey.rdvk_tile_rows: vkCmdDispatchBase needs this bit so SV_GroupID includes the base.
      * Only the tiled-lighting hash; other compute pipelines stay without it. */
     if (cs->hash == 0x2288b5fdd3cc0304ull && gpu.caps.dispatch_base)
@@ -458,10 +535,48 @@ VkPipeline compute_pipeline(const Shader* cs, const PipelineLayout* layout) {
     info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; info.stage.module = cs->module; info.stage.pName = "main";
     info.layout = layout->layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
-    VkResult r = vk.vkCreateComputePipelines(gpu.device, cache, 1, &info, nullptr, &pipeline);
-    if (r < VK_SUCCESS || !pipeline) { diag(Diag::Pipeline, "RDVK_COMPUTE_PIPELINE_FAILED %s %s", vk_result(r), cs->name); pipeline = VK_NULL_HANDLE; }
+    VkShaderModule replacement = VK_NULL_HANDLE;
+    VkResult r = tile_light_module(cs, &replacement);
+    if (r == VK_SUCCESS && replacement) {
+        info.stage.module = replacement;
+        r = vk.vkCreateComputePipelines(gpu.device, cache, 1, &info, nullptr, &pipeline);
+        vk.vkDestroyShaderModule(gpu.device, replacement, nullptr);
+    }
+    if (r == VK_ERROR_DEVICE_LOST) vk_check(r, "vkCreateComputePipelines");
+    if (r < VK_SUCCESS || !pipeline) {   /* VK_INCOMPLETE with a pipeline is one: see graphics_pipeline */
+        if (r != VK_SUCCESS || replacement)
+            log("RDVK_TILE_LIGHT event=fallback result=%d hash=%016llx", int(r), (unsigned long long)cs->hash);
+        info.stage.module = cs->module;
+        pipeline = VK_NULL_HANDLE;
+        r = vk.vkCreateComputePipelines(gpu.device, cache, 1, &info, nullptr, &pipeline);
+        if (r == VK_ERROR_DEVICE_LOST) vk_check(r, "vkCreateComputePipelines");
+        if (r < VK_SUCCESS || !pipeline) {
+            /* Remember it: a shader this driver always rejects must not be compiled again at every dispatch. */
+            diag(Diag::Pipeline, "RDVK_COMPUTE_PIPELINE_FAILED %s %s", vk_result(r), cs->name);
+            pipeline = VK_NULL_HANDLE;
+        }
+    }
+    return pipeline;
+}
+
+VkPipeline compute_pipeline(const Shader* cs, const PipelineLayout* layout) {
+    {
+        std::lock_guard lock(mutex);
+        auto it = computes.find(cs);
+        if (it != computes.end()) return it->second;
+    }
+    VkPipelineCreationFeedback feedback{};
+    const auto t0 = std::chrono::steady_clock::now();
+    VkPipeline pipeline = create_compute(cs, layout, &feedback);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    pipeline_stat(ms, feedback);
+    if (ms > 20)   /* a dispatch cannot be left out: the frame stood still for it */
+        log("RDVK_COMPUTE_COMPILE shader=%s ms=%.1f cache_hit=%d texel_slots=%zu", cs->name, ms,
+            int((feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0), cs->texel_slots.size());
+    if (pipeline) warm_record_compute(cs);
     std::lock_guard lock(mutex);
     computes.emplace(cs, pipeline);
+    ++g_ctx.pipelines_created;   /* the cache file has something to save */
     return pipeline;
 }
 
@@ -500,23 +615,32 @@ struct WarmRecord {
     WarmResult result = WarmResult::Pending;
     bool priority = false;
     bool queued = false;
+    bool skip = false;                /* it crashed the driver in an earlier start (prebuild_guard.h) */
+    bool other_form = false;          /* this GPU draws the same recipe with words (warm_forms) */
     uint64_t generation = 0;
 };
+struct WarmCompute { uint64_t shader = 0; std::vector<texel::Slot> slots; };   /* the driver's cache gets it from the prebuild */
 struct Warm {
     std::mutex m;
     std::condition_variable wake;
     bool started = false;
     std::vector<WarmRecord> records;
+    std::vector<WarmCompute> computes;
     std::unordered_map<uint64_t, std::vector<uint32_t>> by_shader;   /* shader hash -> records */
     std::unordered_set<uint64_t> known;                               /* payload hashes on file */
     std::unordered_map<uint64_t, std::vector<Shader*>> live;  /* base objects only, newest first choice */
     std::set<std::array<uint64_t, 5>> priority_stages;
     std::deque<uint32_t> queue;
-    FILE* append = nullptr;
+    AppendFile append;                              /* the warm list's thread only, once it runs */
+    std::vector<std::vector<uint8_t>> unwritten;    /* whole records for it */
     size_t loaded = 0, duplicates = 0, invalid = 0, remapped = 0;
     bool stats_dirty = true;
     size_t prepared = 0;
     bool in_flight = false;
+    bool complete = false;                    /* the driver has built all the shipped recipes: the warm list needs no note */
+    int64_t building[4] = {-1, -1, -1, -1};   /* the record in work: 0-2 the prebuild's workers, 3 the warm list's thread */
+    bool built_now(uint32_t index) const { return std::find(building, building + 4, int64_t(index)) != building + 4; }
+    std::chrono::steady_clock::time_point arrival{};   /* the game created a shader */
 };
 Warm& warm() { static Warm w; return w; }
 bool warm_prepared(WarmResult result) {
@@ -606,6 +730,32 @@ bool warm_parse(const uint8_t* p, size_t n, WarmRecord& r) {
     return p == end;
 }
 
+/* A compute recipe has a payload of its own in the same file, always shorter than a graphics recipe: what cannot read
+ * it (an older version, tools/shader_seed.py writes the same) counts it as invalid and goes on. */
+constexpr uint32_t kComputeMagic = 0x53434452u;   /* "RDCS" */
+std::vector<uint8_t> warm_serialize(const WarmCompute& r) {
+    std::vector<uint32_t> out = {kComputeMagic, 1, uint32_t(r.shader), uint32_t(r.shader >> 32), uint32_t(r.slots.size())};
+    for (const auto& s : r.slots) out.insert(out.end(), {s.binding, s.format, s.bias, s.count, s.page_elements});
+    const auto* bytes = reinterpret_cast<const uint8_t*>(out.data());
+    return {bytes, bytes + out.size() * 4};
+}
+bool warm_parse(const uint8_t* p, size_t n, WarmCompute& r) {
+    uint32_t head[5];
+    if (n < sizeof head) return false;
+    memcpy(head, p, sizeof head);
+    if (head[0] != kComputeMagic || head[1] != 1 || head[4] > 16 || n != sizeof head + head[4] * 20u) return false;
+    r.shader = head[2] | uint64_t(head[3]) << 32;
+    r.slots.resize(head[4]);
+    for (size_t i = 0; i < r.slots.size(); ++i) {
+        uint32_t v[5];
+        memcpy(v, p + sizeof head + i * sizeof v, sizeof v);
+        auto& s = r.slots[i];
+        s.binding = v[0]; s.format = v[1]; s.bias = v[2]; s.count = v[3]; s.page_elements = v[4];
+        if (!s.count) return false;
+    }
+    return r.shader != 0;
+}
+
 /* Under w.m. */
 void warm_add(Warm& w, WarmRecord&& r) {
     if (warm_prepared(r.result)) ++w.prepared;
@@ -630,6 +780,9 @@ bool try_ref(Shader* s) {
  * turn can miss dozens of pipelines in one frame, and an 8-frame cap would force them back onto
  * the render thread if the worker only built one per present. */
 constexpr uint64_t kAsyncPendingFrames = 8;
+/* A mesh that writes a colour target may stay left out while a worker compiles for it, up to this long:
+ * a missing object for a moment instead of a frozen picture (Mali needs 0.3-0.9 s for a large shader). */
+constexpr auto kAsyncHold = std::chrono::milliseconds(2000);
 struct AsyncJob {
     GraphicsKey key;
     const PipelineLayout* layout = nullptr;
@@ -643,7 +796,8 @@ struct AsyncJob {
 };
 struct AsyncPending {
     uint64_t frame = 0, generation = 0;
-    bool queued = false;
+    std::chrono::steady_clock::time_point since{};
+    bool queued = false, moved = false;
 };
 struct AsyncState {
     std::mutex m;
@@ -652,10 +806,13 @@ struct AsyncState {
     std::unordered_map<GraphicsKey, AsyncPending, KeyHash> pending;
     bool started = false;
     uint64_t queued = 0, skipped = 0, fallbacks = 0, max_pending_frames = 0;
+    uint64_t held = 0, moved = 0;   /* draws left out past the 8 frames; queued builds moved to the front */
+    double held_ms = 0;             /* the longest time one pipeline kept its draws out */
     double worker_ms = 0;
     uint64_t logged_queued = 0, logged_skipped = 0, logged_fallbacks = 0;
     double logged_worker_ms = 0;
     std::chrono::steady_clock::time_point next_log{};
+    std::chrono::steady_clock::time_point active{};   /* the last request of the game, or the end of its build */
 };
 AsyncState& async_state() { static AsyncState s; return s; }
 std::atomic<uint64_t> async_frame{0};
@@ -679,9 +836,16 @@ void async_log(AsyncState& a, bool force) {
     if (a.queued == a.logged_queued && a.skipped == a.logged_skipped && a.fallbacks == a.logged_fallbacks &&
         a.worker_ms == a.logged_worker_ms) return;
     a.logged_queued = a.queued; a.logged_skipped = a.skipped; a.logged_fallbacks = a.fallbacks; a.logged_worker_ms = a.worker_ms;
-    log("RDVK_ASYNC_PIPE queued=%llu skipped=%llu sync_fallback=%llu max_pending_frames=%llu worker_ms=%.1f",
+    log("RDVK_ASYNC_PIPE queued=%llu skipped=%llu sync_fallback=%llu max_pending_frames=%llu worker_ms=%.1f held_draws=%llu longest_gap_ms=%.0f moved=%llu",
         (unsigned long long)a.queued, (unsigned long long)a.skipped, (unsigned long long)a.fallbacks,
-        (unsigned long long)a.max_pending_frames, a.worker_ms);
+        (unsigned long long)a.max_pending_frames, a.worker_ms, (unsigned long long)a.held, a.held_ms, (unsigned long long)a.moved);
+}
+
+/* The game asks for new pipelines, or did a moment ago: a new place, where more will follow. */
+bool async_busy() {
+    AsyncState& a = async_state();
+    std::lock_guard lock(a.m);
+    return !a.pending.empty() || std::chrono::steady_clock::now() - a.active < std::chrono::seconds(2);
 }
 
 void async_note_present() {
@@ -694,7 +858,7 @@ void async_note_present() {
 void async_forget(const GraphicsKey& key) {
     AsyncState& a = async_state();
     std::lock_guard lock(a.m);
-    a.pending.erase(key);
+    if (a.pending.erase(key)) a.active = std::chrono::steady_clock::now();
 }
 
 Shader* async_hold(const Shader* s) {
@@ -704,8 +868,16 @@ Shader* async_hold(const Shader* s) {
     return try_ref(base) ? base : nullptr;
 }
 
+/* debug.prey.async_cores: the player waits to see what these threads build, so not only the little cores (0). There is no
+ * mask without the core of the render thread, which moves; 2 (default) = every core but the fastest: a long compile goes
+ * to a free middle core, and to a little one before it pushes the render thread aside. 1 = the middle cores only. */
+int async_cores() {
+    static const std::string value = property("debug.prey.async_cores");
+    return value == "0" ? 0 : value == "1" ? 1 : 2;
+}
+
 void async_thread() {
-    native_worker("rdvk-pipeline");
+    native_worker("rdvk-pipeline", async_cores());
     AsyncState& a = async_state();
     for (;;) {
         AsyncJob job;
@@ -745,22 +917,54 @@ void async_start(AsyncState& a) {
     std::thread(async_thread).detach();
 }
 
+bool async_hold_on() {
+    /* debug.prey.async_hold: default on. 0: every draw waits for its pipeline after kAsyncPendingFrames. Read once.
+     * Off where a compile on a worker stops the render thread as well. */
+    static const bool on = property("debug.prey.async_hold") != "0";
+    return on && !driver_serialized();
+}
+
+/* Scene meshes: a colour target, a depth buffer and a vertex layout with a tangent frame (5 attributes or
+ * more). Full-screen passes, decal boxes and light volumes have 3 attributes or fewer, and shadow and
+ * depth-only passes no colour target: a longer gap in those is a flash over the whole picture. */
+bool async_may_hold(const GraphicsKey& key, const InputLayout* input) {
+    return key.color_count && key.depth != VK_FORMAT_UNDEFINED && input && input->attributes.size() >= 5;
+}
+
 /* True: the draw should skip. False: compile on this thread (switch off, not gameplay, too old, or the shader is going away). */
 bool async_defer(const GraphicsKey& key, const PipelineLayout* layout, const InputLayout* input, const BlendState* blend) {
     static bool announced = false;
     if (!announced) {
         announced = true;
-        log("RDVK_ASYNC_PIPE enabled=%d threads=2 pending_frames=%llu", int(async_pipe_on()), (unsigned long long)kAsyncPendingFrames);
+        log("RDVK_ASYNC_PIPE enabled=%d threads=2 pending_frames=%llu hold=%d cores=%d", int(async_pipe_on()), (unsigned long long)kAsyncPendingFrames, int(async_hold_on()), async_cores());
     }
     if (!async_pipe_on() || !host->in_gameplay()) return false;
     uint64_t frame = async_frame.load(std::memory_order_relaxed);
     AsyncState& a = async_state();
     std::lock_guard lock(a.m);
     async_start(a);
+    const bool may_hold = async_hold_on() && async_may_hold(key, input);
     auto it = a.pending.find(key);
     if (it != a.pending.end()) {
-        uint64_t age = frame - it->second.frame;
+        AsyncPending& p = it->second;
+        uint64_t age = frame - p.frame;
+        const auto waited = std::chrono::steady_clock::now() - p.since;
+        a.held_ms = std::max(a.held_ms, std::chrono::duration<double, std::milli>(waited).count());
         if (age > a.max_pending_frames) a.max_pending_frames = age;
+        /* Still behind other builds: next in line, before the frames run out for a draw that cannot be held. */
+        if (async_hold_on() && !p.moved && age >= (may_hold ? kAsyncPendingFrames : kAsyncPendingFrames / 2)) {
+            p.moved = true;
+            auto job = std::find_if(a.queue.begin(), a.queue.end(), [&](const AsyncJob& j) { return j.generation == p.generation; });
+            if (job != a.queue.end() && job != a.queue.begin()) {
+                std::rotate(a.queue.begin(), job, job + 1);
+                ++a.moved;
+            }
+        }
+        if (age >= kAsyncPendingFrames && may_hold && waited < kAsyncHold) {
+            ++a.held;
+            ++a.skipped;
+            return true;
+        }
         if (age >= kAsyncPendingFrames) {
             ++a.fallbacks;
             diag(Diag::PipelineFallback, "reason=pending frames=%llu vs=%s", (unsigned long long)age, key.shader[0] ? key.shader[0]->name : "-");
@@ -791,11 +995,13 @@ bool async_defer(const GraphicsKey& key, const PipelineLayout* layout, const Inp
     }
     AsyncPending pend;
     pend.frame = frame;
+    pend.since = std::chrono::steady_clock::now();
     pend.generation = a.queued + 1;   /* unique for this enqueue; a finished job must not clear a later one */
     pend.queued = true;
     job.generation = pend.generation;
     a.pending.emplace(key, pend);
     a.queue.push_back(std::move(job));
+    a.active = pend.since;
     ++a.queued;
     ++a.skipped;
     a.wake.notify_one();
@@ -812,7 +1018,7 @@ void warm_refresh(Warm& w, uint64_t hash) {
         ++r.generation;
         if (warm_prepared(r.result)) --w.prepared;
         r.result = WarmResult::Pending;
-        if (r.queued) continue;
+        if (r.queued || r.skip || r.other_form) continue;
         bool ready = true;
         for (uint64_t h : r.shader) if (h && !w.live.count(h)) ready = false;
         if (ready) {
@@ -867,31 +1073,403 @@ bool trace_recipes() {
     return enabled;
 }
 
+/* The pipeline of a recipe with these shader objects. */
+WarmResult warm_build(WarmRecord& r, Shader* const* bases, VkPipeline* out = nullptr) {
+    Shader* shaders[5] = {};
+    for (int i = 0; i < 5; ++i) {
+        if (!bases[i]) continue;
+        if (!replay_slots_supported(*bases[i], r.slots[i])) return WarmResult::VariantFailed;
+        shaders[i] = shader_texel_variant(bases[i], r.slots[i]);
+        if (!shaders[i]) return WarmResult::VariantFailed;
+        r.key.shader[i] = shaders[i];
+    }
+    InputLayout input;
+    input.attributes = r.attributes; input.bindings = r.bindings; input.key = r.key.input;
+    BlendState blend;
+    blend.desc.AlphaToCoverageEnable = r.alpha_to_coverage;
+    memcpy(blend.attachments, r.attachments, sizeof(r.attachments));
+    blend.key = r.key.blend;
+    const PipelineLayout* layout = pipeline_layout(shaders, 5, false);
+    bool created = false;
+    VkPipeline p = graphics_pipeline(r.key, layout, r.has_input ? &input : nullptr,
+                                     r.has_blend ? &blend : nullptr, &created);
+    input.magic = 0; blend.magic = 0;
+    if (out) *out = p;
+    return !p ? WarmResult::PipelineFailed : created ? WarmResult::Built : WarmResult::Cached;
+}
+
+constexpr const char* SKIPPED[] = {"", "crashed_before", "ended_twice"};
+uint64_t recipe_hash(const WarmRecord& r) {
+    const auto payload = warm_serialize(r);
+    return fnv_bytes(payload.data(), payload.size());
+}
+/* Under w.m, before a thread builds: what an earlier start died in. */
+void warm_guard(Warm& w, uint64_t seeds, size_t shipped) {
+    const uint64_t scope = (fnv_bytes(&cache_owner, sizeof cache_owner) ^ seeds ^ (shader_library_id() << 1)) + 1;   /* + version of the build code */
+    prebuild_guard::open(std::string(host->files_dir) + "/rdvk-prebuild-guard-" + std::to_string(gpu.caps.driver_id) + ".bin", scope);
+    if (prebuild_guard::guard.file.restarts) log("RDVK_LIBRARY phone_restarted=%u", prebuild_guard::guard.file.restarts);
+    if (prebuild_guard::guard.unsynced) std::thread([] { native_worker("rdvk-cache"); prebuild_guard::sync(); }).detach();
+    /* Twice: the warm list, too, builds only what this phone has drawn itself. */
+    if (prebuild_guard::guard.file.restarts >= 2) for (size_t i = 0; i < shipped; ++i) w.records[i].skip = true;
+    if (!prebuild_guard::any()) return;
+    for (WarmRecord& r : w.records) {
+        if (r.skip) continue;
+        const uint64_t recipe = recipe_hash(r);
+        const int reason = prebuild_guard::skip(recipe);
+        r.skip = reason != 0;
+        if (r.skip) log("RDVK_LIBRARY skip recipe=%016llx vs=%016llx ps=%016llx reason=%s", (unsigned long long)recipe,
+                        (unsigned long long)r.shader[VS], (unsigned long long)r.shader[PS], SKIPPED[reason]);
+    }
+}
+
+/* The shipped lists hold many recipes twice: plain, and with the dynamic structured buffers bound as words. ARM's driver
+ * needs the words (its storage alignment is above the stride of these buffers, objects.cpp create_typed_view) and never
+ * draws the plain form: of 145 recipes the G615 added to its list 65 had words and one was plain beside a form with them.
+ * Words of a buffer over 65,536 elements, the least texel limit of Vulkan, may stand there for its size alone, which
+ * follows the picture: such a form takes nothing away. Only the shipped recipes; what the player's list holds was drawn. */
+void warm_forms(Warm& w) {
+    if (gpu.caps.driver_id != VK_DRIVER_ID_ARM_PROPRIETARY || gpu.caps.min_storage_offset < 64) return;
+    auto plain = [](const WarmRecord& r) {
+        WarmRecord copy = r;
+        for (auto& slots : copy.slots) slots.clear();
+        return warm_serialize(copy);
+    };
+    auto words = [](const WarmRecord& r) {
+        bool any = false;
+        for (const auto& slots : r.slots) for (const auto& slot : slots) {
+            if (slot.count > 65536) return false;
+            any = true;
+        }
+        return any;
+    };
+    std::set<std::vector<uint8_t>> covered;
+    for (const WarmRecord& r : w.records) if (words(r)) covered.insert(plain(r));
+    for (WarmRecord& r : w.records) {
+        bool has_slots = false;
+        for (const auto& slots : r.slots) has_slots |= !slots.empty();
+        r.other_form = !has_slots && covered.count(warm_serialize(r));
+    }
+}
+
+/* debug.prey.rdvk_library. The game creates many shader objects only in the frame that first draws with them, too
+ * late for the warm list: about 500 of its 1600 recipes were still waiting at the end of a session. These threads build
+ * such recipes from the shader library of the APK. Only the driver's cache keeps the result; the real pipeline then
+ * comes out of it in half a millisecond. Low priority; one worker in play, which rests debug.prey.library_rest times as
+ * long as it worked (3; the calm view lost 12 % FPS with 1 on the Dimensity 8300, one start each), two more
+ * while nothing is played or loaded; everything the game asks for goes first.  The cache file's header says when a list
+ * is complete: then nothing is done.  After an interrupted run the driver answers for the first part from its cache.
+ * The compute shaders come first: a dispatch cannot be left out, so each one missing stops the picture (the tiled light
+ * shader 0.45 s with ARM's driver, 0.2 s with PanVK). */
+struct LibraryWork {   /* under Warm::m */
+    std::map<uint64_t, std::vector<std::vector<texel::Slot>>> computes;   /* by shader; taken out as they are built */
+    size_t compute_shaders = 0;
+    unsigned compute_built = 0, compute_cached = 0, compute_failed = 0, skipped = 0, other_form = 0;
+    double compute_ms = 0;
+    std::vector<uint32_t> order;
+    size_t next = 0;
+    bool left() const { return !computes.empty() || next < order.size(); }
+    uint32_t mark = 0;
+    unsigned workers = 0, built = 0, cached = 0, absent = 0, variants = 0, failed = 0;
+    bool by_time = false;   /* the driver does not say whether its cache had the pipeline (Turnip) */
+    double built_ms = 0, cached_ms = 0;
+    std::chrono::steady_clock::time_point begin{};
+};
+LibraryWork library_work;
+
+/* 0 off, 1 only while nothing is played (menu, pause), 2 also in play. debug.prey.rdvk_library = 0, menu, 1.
+ * In play only where it was measured (cold cache, e7): Turnip on the Adreno 650 had the list done in 3 minutes, PanVK in
+ * 15 s; ARM's driver takes most of an hour of play, but the worst freeze fell from 3.1 to 0.5 s. */
+int library_mode() {
+    static const int mode = [] {
+        const std::string v = property("debug.prey.rdvk_library");
+        if (v == "0") return 0;
+        if (v == "menu") return 1;
+        if (v == "1") return 2;
+        switch (gpu.caps.driver_id) {
+        case VK_DRIVER_ID_MESA_TURNIP: case VK_DRIVER_ID_MESA_PANVK: case VK_DRIVER_ID_ARM_PROPRIETARY: return 2;
+        default: return 1;   /* Qualcomm, PowerVR, Xclipse and what comes */
+        }
+    }();
+    return mode;
+}
+
+double library_rest() {
+    static const double times = [] { const std::string v = property("debug.prey.library_rest"); return v.empty() ? 3.0 : std::clamp(atof(v.c_str()), 0.0, 20.0); }();
+    return times;
+}
+
+/* HOME, Recents, the screen off: the workers rest and take their note back, the phone may be switched off next. */
+bool in_front() {
+    static auto resumed = reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "prey_android_resumed"));
+    return !resumed || resumed();
+}
+
+/* Under w.m. */
+bool library_may_run(const Warm& w, unsigned worker) {
+    const bool play = host->in_gameplay(), warm_list = !w.queue.empty() || w.in_flight;
+    if (warm_list && (play || driver_serialized())) return false;
+    if (driver_serialized() && worker) return false;   /* they would only queue for the driver's mutex */
+    if (play) return !worker && library_mode() == 2 && !driver_serialized();
+    /* In the menu the workers go beside the warm list. Its one thread has about 1000 recipes to do after a first start
+     * (109 s with ARM's driver, 50 s with Turnip) and finds in the driver's cache what they have built before it came there. */
+    return std::chrono::steady_clock::now() - w.arrival > std::chrono::seconds(3);   /* a level load creates shaders all the time */
+}
+
+/* All forms of one compute shader that fit this GPU; the plain one if none does.  Texel slots name a buffer that this
+ * driver reads as words, which others bind as it is. */
+struct ComputeCount { unsigned built = 0, cached = 0, failed = 0, skipped = 0; };
+ComputeCount library_compute(unsigned worker, uint64_t key, std::vector<std::vector<texel::Slot>> forms) {
+    ComputeCount n;
+    /* The module itself has a mark of its own: all forms are made from it. */
+    const uint64_t module = fnv_bytes(&key, sizeof key);
+    if (const int reason = prebuild_guard::skip(module)) {
+        log("RDVK_LIBRARY skip recipe=%016llx cs=%016llx reason=%s", (unsigned long long)module, (unsigned long long)key, SKIPPED[reason]);
+        n.skipped = 1;
+        return n;
+    }
+    Shader* base = nullptr;
+    { prebuild_guard::Mark mark(worker, module, gettid()); base = library_shader(key); }
+    if (!base || base->stage != VK_SHADER_STAGE_COMPUTE_BIT) { library_shader_free(base); n.failed = 1; return n; }
+    forms.erase(std::remove_if(forms.begin(), forms.end(), [&](const auto& slots) { return !replay_slots_supported(*base, slots); }), forms.end());
+    if (forms.empty()) forms.emplace_back();
+    for (const auto& slots : forms) {
+        const auto payload = warm_serialize(WarmCompute{key, slots});
+        const uint64_t recipe = fnv_bytes(payload.data(), payload.size());
+        if (const int reason = prebuild_guard::skip(recipe)) {
+            log("RDVK_LIBRARY skip recipe=%016llx cs=%016llx reason=%s", (unsigned long long)recipe, (unsigned long long)key, SKIPPED[reason]);
+            ++n.skipped;
+            continue;
+        }
+        prebuild_guard::Mark mark(worker, recipe, gettid());
+        const Shader* cs = shader_texel_variant(base, slots);
+        VkPipeline p = VK_NULL_HANDLE;
+        library_hit = false;
+        if (cs) {
+            const PipelineLayout* layout = pipeline_layout(&cs, 1, true);
+            VkPipelineCreationFeedback feedback{};
+            const auto t0 = std::chrono::steady_clock::now();
+            p = create_compute(cs, layout, &feedback);
+            library_note(p, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), feedback);
+        }
+        if (p) vk.vkDestroyPipeline(gpu.device, p, nullptr);
+        ++(!p ? n.failed : library_hit ? n.cached : n.built);
+    }
+    prebuild_guard::Mark mark(worker, module, gettid());
+    library_shader_free(base);
+    return n;
+}
+
+/* The rest after a build in play, in steps: a pause menu ends it. */
+void library_pause(double ms) {
+    using Clock = std::chrono::steady_clock;
+    const auto until = Clock::now() + std::chrono::duration<double, std::milli>(std::clamp(ms, 30.0, 2000.0) * library_rest());
+    while (host->in_gameplay() && in_front() && Clock::now() < until) usleep(20000);
+}
+
+void library_jobs(unsigned worker) {
+    using Clock = std::chrono::steady_clock;
+    native_worker("rdvk-library");
+    if (setpriority(PRIO_PROCESS, 0, 10) != 0) log("RDVK_LIBRARY setpriority failed");
+    warming = library_build = true;
+    Warm& w = warm();
+    LibraryWork& l = library_work;
+    Shader* vertex = nullptr;   /* kept for the next recipe: the order goes by vertex shader */
+    uint64_t vertex_recipe = 0;
+    bool noted = false;
+    auto drop_vertex = [&] {    /* in the name of the last recipe that used it */
+        if (!vertex) return;
+        prebuild_guard::Mark mark(worker, vertex_recipe, gettid());
+        library_shader_free(vertex);
+        vertex = nullptr;
+    };
+    for (;;) {
+        WarmRecord r;
+        uint64_t compute = 0;
+        std::vector<std::vector<texel::Slot>> forms;
+        bool found = false, wait = false;
+        const bool busy = async_busy();   /* not under w.m: a release under the other lock can ask for w.m */
+        {
+            std::lock_guard lock(w.m);
+            wait = l.left() && (busy || !in_front() || !library_may_run(w, worker));
+            if (!wait && !l.computes.empty()) {
+                auto first = l.computes.begin();
+                compute = first->first;
+                forms = std::move(first->second);
+                l.computes.erase(first);
+            }
+            while (!wait && !compute && !found && l.next < l.order.size()) {
+                if (w.built_now(l.order[l.next])) {   /* the warm list has it in hand: not twice, but `done` waits for it */
+                    if (l.next + 1 == l.order.size()) { wait = true; break; }
+                    std::swap(l.order[l.next], l.order[l.next + 1]);
+                    if (w.built_now(l.order[l.next])) { wait = true; break; }
+                }
+                w.building[worker] = l.order[l.next];
+                WarmRecord& rec = w.records[l.order[l.next++]];
+                if (rec.result != WarmResult::Pending || rec.skip || rec.other_form) continue;   /* the warm list was here first */
+                r = rec;
+                found = true;
+            }
+            if (!found) w.building[worker] = -1;   /* a recipe it only looked at: the warm list's thread would wait for it */
+        }
+        if (wait) {
+            if (noted && (!in_front() || (host->in_gameplay() && (library_mode() == 1 || driver_serialized())))) { prebuild_guard::working(worker, 0); noted = false; }
+            usleep(200000);
+            continue;
+        }
+        if (!compute && !found) break;
+        if (!noted) { prebuild_guard::working(worker, uint64_t(time(nullptr)), host->in_gameplay()); noted = true; }
+        const auto t0 = Clock::now();
+        if (compute) {
+            const ComputeCount n = library_compute(worker, compute, std::move(forms));
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            {
+                std::lock_guard lock(w.m);
+                l.compute_built += n.built; l.compute_cached += n.cached; l.compute_failed += n.failed; l.skipped += n.skipped; l.compute_ms += ms;
+            }
+            if (n.built) library_pause(ms);
+            continue;
+        }
+        if (vertex && vertex->hash != r.shader[VS]) drop_vertex();
+        const uint64_t recipe = recipe_hash(r);
+        std::optional<prebuild_guard::Mark> mark(std::in_place, worker, recipe, gettid());
+        Shader* bases[5] = {};
+        bool absent = false;
+        for (int i = 0; i < 5; ++i) {
+            if (!r.shader[i]) continue;
+            bases[i] = i == VS && vertex ? vertex : library_shader(r.shader[i]);
+            if (i == VS) { vertex = bases[i]; vertex_recipe = recipe; }
+            absent |= !bases[i];
+        }
+        VkPipeline p = VK_NULL_HANDLE;
+        library_hit = false;
+        library_by_time = false;
+        const WarmResult result = absent ? WarmResult::Pending : warm_build(r, bases, &p);
+        if (p) vk.vkDestroyPipeline(gpu.device, p, nullptr);
+        for (int i = 0; i < 5; ++i) if (i != VS) library_shader_free(bases[i]);
+        mark.reset();
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        {
+            std::lock_guard lock(w.m);
+            w.building[worker] = -1;
+            l.by_time |= library_by_time;
+            if (absent) ++l.absent;
+            else if (result == WarmResult::VariantFailed) ++l.variants;   /* its buffers do not fit this GPU: never drawn here */
+            else if (!p) ++l.failed;
+            else if (library_hit) { ++l.cached; l.cached_ms += ms; }
+            else { ++l.built; l.built_ms += ms; }
+            const unsigned n = l.absent + l.variants + l.failed + l.cached + l.built;
+            if (n % 100 == 0 && !library_hit) log("RDVK_LIBRARY progress=%u/%zu built=%u cached=%u", n, l.order.size(), l.built, l.cached);
+        }
+        if (!library_hit) library_pause(ms);
+    }
+    drop_vertex();
+    prebuild_guard::working(worker, 0);
+    LibraryWork done;
+    {
+        std::lock_guard lock(w.m);
+        if (--l.workers) return;
+        done = l;
+        w.complete = true;
+    }
+    w.wake.notify_one();   /* the warm list's thread takes its note back */
+    prebuild_guard::finished();
+    /* Once, or Android's next kill of the app throws the work away. */
+    cache_mark = done.mark;
+    const bool saved = pipeline_cache_save();
+    size_t bytes = 0;
+    if (cache) vk.vkGetPipelineCacheData(gpu.device, cache, &bytes, nullptr);
+    log("RDVK_LIBRARY done recipes=%zu built=%u built_ms=%.0f cached=%u cached_ms=%.1f hits_by=%s no_shader=%u variants=%u failed=%u skipped=%u compute=%zu/%u/%u/%u compute_ms=%.0f seconds=%.0f saved=%d cache_bytes=%zu",
+        done.order.size(), done.built, done.built_ms, done.cached, done.cached_ms, done.by_time ? "time" : "driver", done.absent, done.variants, done.failed, done.skipped,
+        done.compute_shaders, done.compute_built, done.compute_cached, done.compute_failed, done.compute_ms,   /* shaders/built/cached/failed */
+        std::chrono::duration<double>(Clock::now() - done.begin).count(), int(saved), bytes);
+}
+
+/* Under w.m, once the lists are loaded. The recipes of the start of the game first, then by vertex shader. */
+void library_start(Warm& w, uint64_t seeds) {
+    if (!library_mode()) return;
+    LibraryWork& l = library_work;
+    /* The player's own list is left out: those recipes were built when they were recorded. */
+    const uint64_t shaders = shader_library_id();
+    if (!shaders) return;
+    constexpr uint64_t version = 2;   /* 2: with compute shaders */
+    const uint64_t list = (seeds ^ (version << 60) ^ shaders ^ (gpu.caps.dual_src_blend ? 1 : gpu.caps.use_tile(gpu.caps.nodual) ? 2 : 0)) * 0x9E3779B97F4A7C15ull;
+    l.mark = uint32_t(list >> 32) | 1;
+    if (prebuild_guard::off()) { log("RDVK_LIBRARY off reason=%s", prebuild_guard::guard.file.restarts >= 2 ? "phone_restarted_twice" : prebuild_guard::guard.file.crashes >= 2 ? "crashed_twice_in_a_row" : "crashed_elsewhere_in_a_row"); return; }
+    if (cache_mark == l.mark) { w.complete = true; log("RDVK_LIBRARY complete recipes=%zu, by an earlier start", w.records.size()); return; }
+    for (uint32_t i = 0; i < w.records.size(); ++i) {
+        l.skipped += w.records[i].skip;
+        l.other_form += w.records[i].other_form;
+        if (w.records[i].result == WarmResult::Pending && !w.records[i].skip && !w.records[i].other_form) l.order.push_back(i);
+    }
+    std::stable_sort(l.order.begin(), l.order.end(), [&](uint32_t a, uint32_t b) {
+        const WarmRecord &x = w.records[a], &y = w.records[b];
+        return x.priority != y.priority ? x.priority : x.shader[VS] < y.shader[VS];
+    });
+    for (const WarmCompute& r : w.computes) l.computes[r.shader].push_back(r.slots);
+    l.compute_shaders = l.computes.size();
+    l.begin = std::chrono::steady_clock::now();
+    l.workers = 3;
+    log("RDVK_LIBRARY start recipes=%zu compute=%zu mode=%s rest=%.1f plain_left_out=%u", l.order.size(), l.compute_shaders, library_mode() == 2 ? "play" : "menu", library_rest(), l.other_form);
+    for (unsigned i = 0; i < 3; ++i) std::thread(library_jobs, i).detach();
+}
+
 void warm_jobs(bool policy, bool play) {
     warming = true;
     Warm& w = warm();
     using Clock = std::chrono::steady_clock;
-    auto next_stats = Clock::now();
+    auto next_stats = Clock::now(), note_until = next_stats;
+    static bool noted = false;   /* one of these threads at a time */
     for (;;) {
         WarmRecord r;
         Shader* bases[5] = {};
         uint32_t index;
         bool ready = true;
+        std::vector<std::vector<uint8_t>> records;
+        bool work, complete;
+        { std::lock_guard lock(w.m); records.swap(w.unwritten); work = !w.queue.empty(); complete = w.complete; }
+        for (const auto& record : records) w.append.append(record.data(), record.size());
+        prebuild_guard::save_forgiven();
+        /* The note of worker 3, before a recipe is taken: whoever waits for one never waits for the storage. It stays for 5 s
+         * without work, or each burst of new shaders would cost a sync. */
+        const bool front = in_front();
+        if (work && front && !complete) {
+            prebuild_guard::working(3, uint64_t(time(nullptr)), host->in_gameplay());
+            noted = true;
+            note_until = Clock::now() + std::chrono::seconds(5);
+        } else if (noted && (!front || complete || Clock::now() >= note_until)) {
+            prebuild_guard::working(3, 0);
+            noted = false;
+        }
         {
             std::unique_lock lock(w.m);
+            if (prebuild_guard::guard.unsaved || !w.unwritten.empty()) continue;   /* since the lines above; both change under w.m */
             if (w.stats_dirty && Clock::now() >= next_stats) {
                 warm_stats(w);
                 next_stats = Clock::now() + std::chrono::seconds(5);
             }
             if (w.queue.empty()) {
-                if (w.stats_dirty) w.wake.wait_until(lock, next_stats);
+                if (w.stats_dirty || noted) w.wake.wait_until(lock, !noted ? next_stats : w.stats_dirty ? std::min(next_stats, note_until) : note_until);
                 else w.wake.wait(lock);
                 continue;
             }
+            if (!w.complete && !(front && noted)) {   /* new since the lines above, or in the background: rest as the workers do */
+                if (!front) w.wake.wait_for(lock, std::chrono::milliseconds(200));
+                continue;
+            }
             if (policy && bool(host->in_gameplay()) != play) return;
+            /* A worker of the prebuild has it in hand: later, then the driver's cache has it. */
+            for (size_t n = std::min<size_t>(w.queue.size() - 1, 3); n && w.built_now(w.queue.front()); --n) {
+                w.queue.push_back(w.queue.front());
+                w.queue.pop_front();
+            }
+            if (w.built_now(w.queue.front())) {   /* the last ones, all in hand */
+                w.wake.wait_for(lock, std::chrono::milliseconds(20));
+                continue;
+            }
             index = w.queue.front();
             w.queue.pop_front();
             w.in_flight = true;
+            w.building[3] = index;
             warm_publish(w);
             auto& rec = w.records[index];
             rec.queued = false;
@@ -905,29 +1483,8 @@ void warm_jobs(bool policy, bool play) {
         }
         WarmResult result = WarmResult::VariantFailed;
         if (ready) {
-            Shader* shaders[5] = {};
-            bool resolved = true;
-            for (int i = 0; i < 5; ++i) {
-                if (!bases[i]) continue;
-                if (!replay_slots_supported(*bases[i], r.slots[i])) { resolved = false; break; }
-                shaders[i] = shader_texel_variant(bases[i], r.slots[i]);
-                if (!shaders[i]) { resolved = false; break; }
-                r.key.shader[i] = shaders[i];
-            }
-            if (resolved) {
-                InputLayout input;
-                input.attributes = r.attributes; input.bindings = r.bindings; input.key = r.key.input;
-                BlendState blend;
-                blend.desc.AlphaToCoverageEnable = r.alpha_to_coverage;
-                memcpy(blend.attachments, r.attachments, sizeof(r.attachments));
-                blend.key = r.key.blend;
-                const PipelineLayout* layout = pipeline_layout(shaders, 5, false);
-                bool created = false;
-                VkPipeline p = graphics_pipeline(r.key, layout, r.has_input ? &input : nullptr,
-                                                 r.has_blend ? &blend : nullptr, &created);
-                result = !p ? WarmResult::PipelineFailed : created ? WarmResult::Built : WarmResult::Cached;
-                input.magic = 0; blend.magic = 0;
-            }
+            prebuild_guard::Mark mark(3, recipe_hash(r), gettid());   /* slots 0-2: the prebuild's workers */
+            result = warm_build(r, bases);
             std::lock_guard lock(w.m);
             if (w.records[index].generation == r.generation) {
                 if (warm_prepared(result)) ++w.prepared;
@@ -945,6 +1502,7 @@ void warm_jobs(bool policy, bool play) {
         {
             std::lock_guard lock(w.m);
             w.in_flight = false;
+            w.building[3] = -1;
             warm_publish(w);
         }
     }
@@ -981,11 +1539,41 @@ void warm_start(Warm& w) {
             memcpy(&magic, &file[pos], 4); memcpy(&bytes, &file[pos + 4], 4); memcpy(&sum, &file[pos + 8], 8);
             if (magic != kWarmMagic || bytes > file.size() - pos - 16 || fnv_bytes(file.data() + pos + 16, bytes) != sum) break;
             WarmRecord r;
-            if (warm_parse(file.data() + pos + 16, bytes, r)) {
+            WarmCompute compute;
+            if (warm_parse(file.data() + pos + 16, bytes, compute)) {
+                if (w.known.insert(sum).second) w.computes.push_back(std::move(compute));
+                else ++w.duplicates;
+            } else if (warm_parse(file.data() + pos + 16, bytes, r)) {
                 std::array<uint64_t, 5> stages;
                 std::copy_n(r.shader, 5, stages.begin());
                 if (priority) w.priority_stages.insert(stages);
                 r.priority = priority || w.priority_stages.count(stages);
+                VkPipelineColorBlendAttachmentState passes[2][8];
+                const bool tile = gpu.caps.use_tile(gpu.caps.nodual) && r.has_blend && r.key.color_count == 1 &&
+                                  r.shader[PS] && tile_target(r.key.color[0], r.key.samples, r.alpha_to_coverage);
+                // The user warm list can contain a previous driver's tile recipes.
+                if (!tile && tile_pass(dual_pass_of(r.attachments))) {
+                    pos += 16 + bytes;
+                    continue;
+                }
+                if (tile && tile_dual_source(r.attachments[0], r.attachments)) {
+                    ++w.remapped;
+                    r.key.blend = blend_attachment_key(r.attachments, 0);
+                    auto payload = warm_serialize(r);
+                    sum = fnv_bytes(payload.data(), payload.size());
+                } else if (!gpu.caps.dual_src_blend && r.has_blend && r.key.color_count == 1 && split_dual_source(r.attachments[0], passes)) {
+                    ++w.remapped;
+                    for (auto& pass : passes) {
+                        WarmRecord half = r;
+                        memcpy(half.attachments, pass, sizeof pass);
+                        half.key.blend = blend_attachment_key(half.attachments, half.alpha_to_coverage);
+                        auto payload = warm_serialize(half);
+                        if (w.known.insert(fnv_bytes(payload.data(), payload.size())).second) warm_add(w, std::move(half));
+                        else ++w.duplicates;
+                    }
+                    pos += 16 + bytes;
+                    continue;
+                }
                 if (!gpu.caps.dual_src_blend && r.has_blend) {
                     uint64_t key = blend_attachment_key(r.attachments, r.alpha_to_coverage);
                     if (key != r.key.blend) {
@@ -1002,8 +1590,14 @@ void warm_start(Warm& w) {
         }
         return pos;
     };
-    load(read_shader_asset("rdvk-pipeline-priority.bin"), true);
-    load(read_shader_asset("rdvk-pipeline-warm.bin"), false);
+    uint64_t seeds = 0;
+    for (const char* name : {"rdvk-pipeline-priority.bin", "rdvk-pipeline-warm.bin", "rdvk-pipeline-compute.bin"}) {
+        const std::vector<uint8_t> file = read_shader_asset(name);
+        load(file, !strcmp(name, "rdvk-pipeline-priority.bin"));
+        seeds = seeds * 31 + cache_file::checksum(file.data(), file.size());
+    }
+    warm_forms(w);
+    const size_t shipped = w.records.size();
     size_t good = 0, size = 0;
     if (FILE* f = fopen(path.c_str(), "rb")) {
         fseek(f, 0, SEEK_END);
@@ -1017,9 +1611,22 @@ void warm_start(Warm& w) {
         if (good != size) truncate(path.c_str(), off_t(good));
     }
     w.loaded = w.records.size();
-    w.append = fopen(path.c_str(), "ab");
+    w.append.open(path);
     log("RDVK_PIPELINE_WARM loaded=%zu bytes=%zu dropped=%zu", w.records.size(), good, size - good);
+    warm_guard(w, seeds, shipped);
     std::thread(warm_thread).detach();
+    library_start(w, seeds);
+}
+
+/* Under w.m, on the render thread too: warm_jobs writes it, nobody who draws waits for the storage. */
+void warm_append(Warm& w, const std::vector<uint8_t>& payload, uint64_t sum) {
+    const uint32_t head[2] = {kWarmMagic, uint32_t(payload.size())};
+    std::vector<uint8_t> record(16 + payload.size());
+    memcpy(&record[0], head, 8);
+    memcpy(&record[8], &sum, 8);
+    std::copy(payload.begin(), payload.end(), record.begin() + 16);
+    w.unwritten.push_back(std::move(record));
+    w.wake.notify_one();
 }
 
 void warm_record(const GraphicsKey& key, const InputLayout* input, const BlendState* blend) {
@@ -1040,16 +1647,27 @@ void warm_record(const GraphicsKey& key, const InputLayout* input, const BlendSt
     std::lock_guard lock(w.m);
     warm_start(w);
     if (trace_recipes()) log("RDVK_RECIPE %s=%016llx", async_build ? "async" : "draw", (unsigned long long)sum);
+    if (prebuild_guard::forgive(sum)) w.wake.notify_one();
     if (!w.known.insert(sum).second) return;
     r.result = WarmResult::Recorded;   /* built already in this session */
     warm_add(w, std::move(r));
     w.stats_dirty = true;
     w.wake.notify_one();
-    if (!w.append) return;
-    uint32_t head[2] = {kWarmMagic, uint32_t(payload.size())};
-    fwrite(head, 4, 2, w.append); fwrite(&sum, 8, 1, w.append);
-    fwrite(payload.data(), 1, payload.size(), w.append);
-    fflush(w.append);
+    warm_append(w, payload, sum);
+}
+
+/* The texel slots of some compute shaders depend on the size of the picture: no list can name them in advance. */
+void warm_record_compute(const Shader* cs) {
+    WarmCompute r{cs->hash, cs->texel_slots};
+    const std::vector<uint8_t> payload = warm_serialize(r);
+    const uint64_t sum = fnv_bytes(payload.data(), payload.size());
+    Warm& w = warm();
+    std::lock_guard lock(w.m);
+    warm_start(w);
+    /* The module has a mark of its own (library_compute). */
+    const bool module = prebuild_guard::forgive(fnv_bytes(&cs->hash, sizeof cs->hash));
+    if (prebuild_guard::forgive(sum) || module) w.wake.notify_one();
+    if (w.known.insert(sum).second) warm_append(w, payload, sum);
 }
 
 }  // namespace
@@ -1073,6 +1691,7 @@ void pipeline_warm_shader_created(Shader* s) {
     std::lock_guard lock(w.m);
     warm_start(w);
     w.live[s->hash].push_back(s);
+    w.arrival = std::chrono::steady_clock::now();
     warm_refresh(w, s->hash);
 }
 }  // namespace rdvk

@@ -43,7 +43,7 @@ import com.prey.staticrecomp.launcher.PreyLauncherChoices;
  * before NativeActivity loads libprey_common.so. Started without the launcher (am start), the
  * native defaults apply.
  */
-public final class GameActivity extends NativeActivity {
+public final class GameActivity extends NativeActivity implements Launch.ArchiveWorker {
     // NativeActivity opens the library for ANativeActivity_onCreate via dlopen.
     // ART must load the same DSO through this class loader to resolve Java natives.
     static { System.loadLibrary("prey_common"); }
@@ -331,7 +331,11 @@ public final class GameActivity extends NativeActivity {
         } catch (RuntimeException error) {
             Log.w("PreyPort", "launcher state unavailable", error);
             launch = null;
+            Launch.reopen(this);   // back from the recent apps after the process ended; a tool's start goes on
         }
+        /* The archive the launcher checked cannot be opened here (access withdrawn, storage removed): without it
+         * the game would look for its files in an empty folder and end without a word. */
+        if (launch != null && launch.archiveProblem() != null) launch.refused(launch.archiveProblem());
         activeEdition = Launch.option(this, "edition");
         // A release APK unpacks this edition's library (assets/native xz) while the activity starts.
         GameLibrary.prefetch(this, activeEdition);
@@ -382,6 +386,11 @@ public final class GameActivity extends NativeActivity {
         press(play ? KeyEvent.KEYCODE_ESCAPE : KeyEvent.KEYCODE_DEL);
     }
 
+    /** The game thread opens its mount before bootstrap probes either edition. */
+    public int prepareGameArchive(int unused) {
+        return launch != null && launch.prepareArchives() ? 1 : 0;
+    }
+
     /** Native code (app.c, prey_edition.c) on the game thread, before it opens the edition library:
      *  waits for this edition's unpack (GameLibrary) and returns the library's absolute path, "" when it
      *  is in lib/. Throws when the unpack failed (native STOP: a partial library is never opened). */
@@ -392,32 +401,13 @@ public final class GameActivity extends NativeActivity {
             return GameLibrary.await(this, edition);
         } catch (java.io.IOException | RuntimeException error) {
             Log.e("PreyPort", "PREY_UNPACK failed " + edition, error);
-            showUnpackFailure(error);
+            unpackFailure = tr("Unpacking the game library failed:", "Ошибка распаковки библиотеки игры:") + " "
+                + (error.getMessage() != null ? error.getMessage() : error.toString());
             throw error;
         }
     }
 
-    /** Tells the player why the game closes (e.g. not enough storage) and waits until the dialog is
-     *  dismissed; the caller then stops the native side. Runs on the game thread. */
-    private void showUnpackFailure(Throwable error) {
-        final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
-        final String detail = error.getMessage() != null ? error.getMessage() : error.toString();
-        runOnUiThread(() -> {
-            try {
-                new AlertDialog.Builder(this)
-                    .setTitle(tr("The game could not be prepared", "Не удалось подготовить игру"))
-                    .setMessage(tr("Unpacking the game library failed:", "Ошибка распаковки библиотеки игры:") + "\n" + detail)
-                    .setCancelable(false)
-                    .setPositiveButton(android.R.string.ok, (d, w) -> closed.countDown())
-                    .setOnDismissListener(d -> closed.countDown())
-                    .show();
-            } catch (RuntimeException shown) {
-                closed.countDown();
-            }
-        });
-        /* Bounded: a dialog lost with a destroyed activity must not hold the game thread forever. */
-        try { closed.await(5, java.util.concurrent.TimeUnit.MINUTES); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
-    }
+    private volatile String unpackFailure;
 
     private TextView unpackText;
     /** A simple progress line while the edition library is unpacked (first start of a build). */
@@ -466,6 +456,18 @@ public final class GameActivity extends NativeActivity {
     public void onRendererFailed(String reason, boolean deviceLost) {
         Log.w("PreyPort", "PREY_RENDERER_FAILED lost=" + deviceLost + " " + reason);
         Launch.rendererFailed(this, reason, deviceLost);
+    }
+
+    /** Native code (bootstrap.c, fail) stopped before the first presented frame, when the player has seen only
+     *  a black screen: the launcher opens and its card says why. Any thread; it does not return. */
+    public void onStartFailed(String reason) {
+        Log.w("PreyPort", "PREY_START_FAILED " + reason);
+        if (launch != null && launch.archiveProblem() != null) reason = launch.archiveProblem();
+        if (unpackFailure != null && "Unpacking the game library failed".equals(reason)) reason = unpackFailure;
+        if (reason.startsWith("PreyDll hash"))
+            reason = Launch.wrongVersion(this, ("whiplash".equals(activeEdition) ? "Whiplash/" : "") + "Binaries/Danielle/x64/Release/PreyDll.dll");
+        if (launch != null) launch.refused(reason);
+        else Launch.refused(this, reason);
     }
 
     /** The retail Mooncrash menu action is intercepted before it can restart the game. */

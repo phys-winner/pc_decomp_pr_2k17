@@ -84,7 +84,7 @@ final class TurnipReleases {
                 if (advertised >= 0 && total != advertised) throw new IOException("incomplete download");
             }
             if (cancel != null && cancel.isCanceled()) throw new Failure(Failure.CANCELLED, null);
-        } catch (IOException failure) {
+        } catch (IOException | RuntimeException failure) {   // disconnect() from another thread can end in either
             if (cancel != null && cancel.isCanceled()) throw new Failure(Failure.CANCELLED, null);
             throw failure;
         } finally {

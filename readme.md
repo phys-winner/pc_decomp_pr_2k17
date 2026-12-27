@@ -1,6 +1,6 @@
 # Prey (2017) for Android ARM64
 
-**Version: 0.2-dev (versionCode 5)** · An unofficial, experimental Android port using static recompilation and a native Vulkan renderer.
+**Version: 0.3-dev (versionCode 6)** · An unofficial, experimental Android port using static recompilation and a native Vulkan renderer.
 
 This project is compatible with the **base game of [Prey (2017) on Steam (App ID 480490)](https://store.steampowered.com/app/480490/Prey/)**. The APK also contains a separate experimental **Mooncrash (`whiplash`)** edition, available when its required files are installed.
 
@@ -25,7 +25,7 @@ Development testing has covered Adreno 735 (realme RMX3851), Mali-G615 (Lenovo T
 
 ## Install and supply game files
 
-1. Install the development APK on your Android device. Local publication artifacts are placed in `pub/`, using the naming convention `prey-0.2-dev-<commit>.apk`, with a matching `.apk.sha256` checksum file.
+1. Install the development APK on your Android device. Local publication artifacts are placed in `pub/`, using the naming convention `prey-0.3-dev-<commit>.apk`, with a matching `.apk.sha256` checksum file.
 2. Copy your Steam base-game installation to the device, preserving the directory layout, or select it through the launcher. The default shared-storage folder is `/storage/emulated/0/Prey_2017`.
 3. Keep at least the following content from the base installation:
 
@@ -67,7 +67,7 @@ Only the `edition` string is accepted; paths, options, game arguments and comman
 
 ## Graphics and controls
 
-The initial graphics preset is **Low**, with **50% render scale**. Higher render scales increase GPU time and memory use. The launcher exposes bilinear scaling and FSR 1; FSR 1 can improve sharpness at an additional GPU cost.
+The initial graphics preset is **Low**, with **50% render scale**. Higher render scales increase GPU time and memory use. The launcher exposes bilinear scaling, FSR 1 and SGSR 1 (Snapdragon Game Super Resolution 1, works on every GPU); both spatial upscalers can improve sharpness at an additional GPU cost.
 
 The optional **Potato graphics** launcher switch forces all saved graphics quality settings to Low at each start, selects bilinear upscaling, and reduces draw distances, LOD detail, and shadow costs below the regular Low preset. It disables anisotropic filtering and fog/particle shadows while preserving the selected render resolution. Auto render scale stays at 50% when this switch is enabled or disabled; explicit saved choices (including 20% from older APKs) stay unchanged. This option is off by default.
 
@@ -81,9 +81,11 @@ Drivers without the required BC texture formats need the launcher's converted te
 
 Touch controls include movement, aiming, contextual actions, the weapon wheel, and configurable port settings. Gamepad, mouse, and gyroscope input are also implemented. Some interactions use a hold gesture; for example, the touch pause control requires a short stationary hold.
 
-## Known limitations in 0.2-dev
+**Game language** (text and voices) is a launcher option. It needs that language's packs in `Localization/`; without them the game runs in English. **Cheats** are inside the game: open **Port settings** (the PORT button of the touch controls, or the row in the game's menu), scroll to **Game**, turn on **Cheats enabled** and pick one with **Choose cheat**.
 
-- Mooncrash is not supported yet; support will be added later.
+## Known limitations in 0.3-dev
+
+- Mooncrash is a separate edition of the port: it needs its own game files (the `Whiplash` folder of the Steam version) and is chosen in the launcher. It has been tested less than the base game.
 - Scene loading, first-use UI, and some elevator sequences can still hitch, particularly on Mali hardware.
 - Heavy combat, GLOO effects, texture conversion, and high render resolutions can reduce frame rate or increase memory pressure.
 - Stock Qualcomm Vulkan can hang; use Turnip.

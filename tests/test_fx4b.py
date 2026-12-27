@@ -156,7 +156,9 @@ def test_iocp_real_handles_grow_close_and_reuse(tmp_path):
 #define close _close
 #define strcasecmp _stricmp
 #define strdup _strdup
-typedef int pthread_t,pthread_cond_t,dev_t,ino_t,DIR,fp_data_file;
+typedef int pthread_t,pthread_mutex_t,pthread_cond_t,dev_t,ino_t,DIR,fp_data_file;
+static void pc_release(void *p){assert(0);}
+static int pthread_mutex_destroy(int *p){assert(0);return 0;}
 static void fp_data_close(fp_data_file *f){assert(0);}
 static int closedir(DIR *p){assert(0);return 0;}
 static int pthread_cond_destroy(int *p){return 0;}

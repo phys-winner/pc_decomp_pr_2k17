@@ -126,6 +126,10 @@ def source_headers(text):
     headers = list(RUNTIME_HEADERS)
     if b'#include "spin/cpu64_spin.h"' in text:
         headers.append(ROOT / "native/runtime64/spin/cpu64_spin.h")
+    if b'#include "spin/cpu64_list.h"' in text:
+        headers.append(ROOT / "native/runtime64/spin/cpu64_list.h")
+    if b'#include "spin/cpu64_meshlist.h"' in text:
+        headers.append(ROOT / "native/runtime64/spin/cpu64_meshlist.h")
     if b'#include "instructions/cpu64_instructions.h"' in text:
         headers.append(ROOT / "native/runtime64/instructions/cpu64_instructions.h")
     if b'#include "instructions/cpu64_sse_arith.h"' in text:

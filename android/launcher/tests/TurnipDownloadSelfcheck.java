@@ -72,6 +72,29 @@ public final class TurnipDownloadSelfcheck {
             System.out.println("CANCEL mode="+mode+" elapsed_ms="+(System.nanoTime()-start)/1000000+" PASS");
         }
     }
+    /** A connection that dies with an unchecked exception when it is closed from another thread, as the JDK's does now and then. */
+    static void uncheckedCancel(TestContext context) throws Exception {
+        CountDownLatch waiting = new CountDownLatch(1), closed = new CountDownLatch(1);
+        java.net.URL.setURLStreamHandlerFactory(protocol -> !protocol.equals("unchecked") ? null : new java.net.URLStreamHandler() {
+            @Override protected java.net.URLConnection openConnection(java.net.URL url) {
+                return new java.net.HttpURLConnection(url) {
+                    @Override public int getResponseCode() {
+                        waiting.countDown();
+                        try { closed.await(10, TimeUnit.SECONDS); } catch (InterruptedException ignored) { }
+                        throw new RuntimeException(new NullPointerException("http"));
+                    }
+                    @Override public void disconnect() { closed.countDown(); }
+                    @Override public boolean usingProxy() { return false; }
+                    @Override public void connect() { }
+                };
+            }
+        });
+        TurnipDownload job = new TurnipDownload(context, "unchecked", "unchecked://host/driver.so");
+        Thread worker = new Thread(job, "driver-test-worker"); worker.setDaemon(true); worker.start();
+        need(waiting.await(5, TimeUnit.SECONDS), "connection was not opened");
+        job.cancel(); worker.join(3000);
+        need(!worker.isAlive() && job.failure!=null && job.failure.code==Failure.CANCELLED, "an unchecked exception hides the cancel");
+    }
     public static void main(String[] args) {
         try { run(args); } catch (Throwable failure) { failure.printStackTrace(); System.exit(1); }
     }
@@ -90,7 +113,7 @@ public final class TurnipDownloadSelfcheck {
         good(new TurnipDownload(context, "cached", url));
         need(VulkanDriver.TURNIP.chosen(context).equals(first), "offline cache did not restore the same driver");
         need(VulkanDriver.TURNIP.unused(context).isEmpty(), "active driver considered unused");
-        cancel(context,1,first.getName()); cancel(context,2,first.getName());
+        cancel(context,1,first.getName()); cancel(context,2,first.getName()); uncheckedCancel(context);
         TurnipDownload pre=new TurnipDownload(context,"pre-cancel",url); pre.cancel(); pre.run();
         need(pre.failure!=null && pre.failure.code==Failure.CANCELLED && !pre.target.exists(),"pre-cancel failed");
         for (int mode : new int[]{3, 4, 5, 6}) try (Server server = new Server(mode==6 ? new byte[64] : elf(2), mode)) {

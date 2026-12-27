@@ -4,12 +4,14 @@
 #define _GNU_SOURCE
 #include "win64_window.h"
 void prey_ui_cursor_count(int32_t count) __attribute__((weak));
+extern uint64_t prey_touch_present_serial(void);
 static void touch_park_due(void);
 static void touch_reset_locked(void);
 #include "win64_time.h"
 #include "win64.h"
 #include "win64_display.h"
 #include "win64_kernel.h"
+#include "../vulkan/present_fit.h"
 #include <android/input.h>
 #include <android/keycodes.h>
 #include <android/native_window.h>
@@ -78,8 +80,20 @@ _Static_assert(sizeof(class_ex)==80 && offsetof(class_ex,small_icon)==72,"Win64 
 _Static_assert(sizeof(guest_msg)==48 && offsetof(guest_msg,wp)==16 && offsetof(guest_msg,time)==32 && offsetof(guest_msg,y)==40,"Win64 MSG");
 _Static_assert(sizeof(create_struct)==80 && offsetof(create_struct,title)==56 && offsetof(create_struct,ex_style)==72,"Win64 CREATESTRUCT");
 typedef struct window_class { int active,ansi;uint16_t atom;unsigned windows;class_ex data; } window_class;
-typedef struct message_queue { int active;uint32_t tid;pthread_t thread;unsigned count;guest_msg messages[MESSAGE_LIMIT];uint8_t kinds[MESSAGE_LIMIT];uint32_t touch_tickets[MESSAGE_LIMIT];int quit;uint32_t exit_code;uint8_t keys[256];uint32_t new_bits,wake_mask;int waiting,blocking;void *event;int32_t cursor_count; } message_queue;
+enum { POSTED=1, NATIVE_EVENT=2, KIND_MASK=3, SYNTHETIC=4 };
+#define DRAIN_LIMIT 512
+#define DRAIN_RETRY_NS UINT64_C(50000000)
+typedef struct {
+    unsigned total,types;
+    struct { uint32_t msg; unsigned n; } counts[DRAIN_LIMIT];
+    int limited;
+    uint64_t frame,retry_ns;
+} peek_drain;
+typedef struct message_queue { int active;uint32_t tid;pthread_t thread;unsigned count;guest_msg messages[MESSAGE_LIMIT];uint8_t kinds[MESSAGE_LIMIT];uint32_t touch_tickets[MESSAGE_LIMIT];int quit;uint32_t exit_code;uint8_t keys[256];uint32_t new_bits,wake_mask;int waiting,blocking;void *event;int32_t cursor_count;peek_drain drain; } message_queue;
 typedef struct guest_window {
+    /* iconic is 0 for normal, 1 for a guest minimize, -1 for a fullscreen
+     * minimize in response to host deactivation. Only the latter is undone
+     * automatically when a surface arrives after RESUME. */
     int active,destroying,message_only,visible,iconic,focused,track_leave;uint32_t style,ex_style;int32_t width,height,surface_width,surface_height;
     uint64_t proc,userdata,instance,menu,sdl_window_data;window_class *cls;message_queue *queue;
     uint16_t *title;uint32_t title_length;
@@ -105,6 +119,10 @@ static _Atomic unsigned window_traces;
 #define WINDOW_TRACE(...) do{}while(0)
 #endif
 static unsigned api_users;static _Thread_local unsigned api_depth;
+/* ShowWindow inside WM_ACTIVATE can acknowledge a transition already queued
+ * with its WM_SETFOCUS/WM_KILLFOCUS companion. Save across nested calls. */
+static _Thread_local uint64_t activating_hwnd;
+static _Thread_local int activating;
 static pthread_key_t queue_key;static pthread_once_t queue_once=PTHREAD_ONCE_INIT;
 static int host_focus,host_stopping,host_reconfiguring,primary_pointer=-1;static uint32_t mouse_buttons;
 /* Guest button edges are the union of physical mouse, relative overlay/gyro,
@@ -235,7 +253,7 @@ static void queue_signal_locked(message_queue *q) {
     if(q->event)win64_kernel_queue_event_set(q->event,q->waiting && ((q->new_bits&q->wake_mask)||host_stopping));
 }
 static uint32_t message_bits(unsigned kind,uint32_t message) {
-    if(kind==1)return 0x108; /* Posted key/mouse IDs remain posted messages. */
+    if((kind&KIND_MASK)==POSTED)return 0x108; /* Posted key/mouse IDs remain posted messages. */
     if(message>=WM_KEYDOWN && message<=WM_SYSCHAR)return 1;
     if(message==WM_MOUSEMOVE)return 2;
     if(message>=WM_LBUTTONDOWN && message<=WM_MOUSEHWHEEL)return 4;
@@ -245,18 +263,18 @@ static int enqueue_locked(message_queue *q,uint64_t hwnd,uint32_t msg,uint64_t w
     if(msg==WM_QUIT){q->quit=1;q->exit_code=(uint32_t)wp;q->new_bits|=0x108;queue_signal_locked(q);pthread_cond_broadcast(&changed);return 1;}
     if(q->count==MESSAGE_LIMIT)return 0;
     q->touch_tickets[q->count]=0;
-    q->kinds[q->count]=2;
+    q->kinds[q->count]=NATIVE_EVENT;
     q->messages[q->count++]=(guest_msg){
         .pad=queued_cursor_kind?(contact_serial<<2)|queued_cursor_kind:0,
         .reserved=queued_cursor_kind?contact_origin:0,
         .hwnd=hwnd,.message=msg,.wp=wp,.lp=lp,.time=time,.x=mouse_x,.y=mouse_y};
-    q->new_bits|=message_bits(2,msg);queue_signal_locked(q);
+    q->new_bits|=message_bits(NATIVE_EVENT,msg);queue_signal_locked(q);
     pthread_cond_broadcast(&changed);return 1;
 }
 static int post_locked(message_queue *q,uint64_t hwnd,uint32_t msg,uint64_t wp,uint64_t lp,uint32_t time) {
     /* PostQuitMessage is a low-priority queue flag. A directly posted WM_QUIT
      * is an ordinary FIFO message retaining its HWND/lParam and filters. */
-    if(q->count==MESSAGE_LIMIT)return 0;q->touch_tickets[q->count]=0;q->kinds[q->count]=1;
+    if(q->count==MESSAGE_LIMIT)return 0;q->touch_tickets[q->count]=0;q->kinds[q->count]=POSTED;
     q->messages[q->count++]=(guest_msg){.hwnd=hwnd,.message=msg,.wp=wp,.lp=lp,.time=time,.x=mouse_x,.y=mouse_y};
     q->new_bits|=0x108;queue_signal_locked(q);
     pthread_cond_broadcast(&changed);return 1;
@@ -264,7 +282,13 @@ static int post_locked(message_queue *q,uint64_t hwnd,uint32_t msg,uint64_t wp,u
 static void event_locked(guest_window *w,uint32_t msg,uint64_t wp,uint64_t lp,uint32_t time) {
     if(!enqueue_locked(w->queue,(uintptr_t)w,msg,wp,lp,time))window_stop("native input message queue overflow");
 }
-static void cancel_input_locked(int discard_focus){
+static void synthetic_locked(guest_window *w,uint32_t msg,uint64_t wp,uint64_t lp,uint32_t time) {
+    event_locked(w,msg,wp,lp,time);
+    w->queue->kinds[w->queue->count-1]|=SYNTHETIC;
+}
+/* Negative means replacement with no focus loss. Keep queued releases.
+ * Positive means focus loss. Discard stale activation messages too. */
+static void cancel_input_locked(int focus_change){
     touch_reset_locked();
     memset(async_keys,0,sizeof(async_keys));memset(async_pressed,0,sizeof(async_pressed));
     uint32_t time=milliseconds();
@@ -272,14 +296,18 @@ static void cancel_input_locked(int discard_focus){
     release_scans_locked(time);physical_mouse_buttons=overlay_mouse_buttons=gesture_mouse_buttons=0;mouse_buttons=0;primary_pointer=-1;delivered_touch=completed_touch=0;pointer_outside=1;
     for(unsigned n=0;n<QUEUE_LIMIT;++n){message_queue *q=&queues[n];if(!q->active)continue;
         memset(q->keys,0,sizeof(q->keys));unsigned kept=0;
+        q->new_bits&=~7u;
         for(unsigned i=0;i<q->count;++i){guest_msg *m=&q->messages[i];
             int input=(m->message>=WM_KEYDOWN&&m->message<=WM_SYSCHAR)||m->message==WM_MOUSEMOVE
                 ||(m->message>=WM_LBUTTONDOWN&&m->message<=WM_MOUSEHWHEEL)||m->message==WM_MOUSELEAVE;
-            int stale_focus=q->kinds[i]==2&&(m->message==WM_SETFOCUS||(m->message==WM_ACTIVATE&&m->wp==1));
-            if(input||(discard_focus && stale_focus))continue;
+            int stale_focus=(q->kinds[i]&KIND_MASK)==NATIVE_EVENT&&(m->message==WM_SETFOCUS||(m->message==WM_ACTIVATE&&m->wp==1));
+            if(focus_change<0 && (m->message==WM_KEYUP||m->message==WM_SYSKEYUP||
+               m->message==WM_LBUTTONUP||m->message==WM_RBUTTONUP||m->message==WM_MBUTTONUP))
+                q->new_bits|=message_bits(q->kinds[i],m->message);
+            else if(input||(focus_change>0 && stale_focus))continue;
             q->messages[kept]=*m;q->kinds[kept]=q->kinds[i];q->touch_tickets[kept]=0;++kept;
         }
-        q->count=kept;q->new_bits&=~7u;if(!kept&&!q->quit)q->new_bits=0;queue_signal_locked(q);
+        q->count=kept;if(!kept&&!q->quit)q->new_bits=0;queue_signal_locked(q);
     }
 }
 void win64_window_ime_key(uint32_t key,uint32_t scan){
@@ -366,7 +394,10 @@ static uint64_t invoke(CPU *cpu,uint64_t target,uint64_t hwnd,uint32_t message,u
     if(!target)window_stop("NULL guest WNDPROC");CPU saved=*cpu;
     if(saved.rsp<64)window_stop("WNDPROC guest stack underflow");uint64_t frame=(saved.rsp-48)&~UINT64_C(15);
     win64_pointer(frame-8,56,1);cpu->rsp=frame;cpu->rcx=hwnd;cpu->rdx=message;cpu->r8=wp;cpu->r9=lp;
+    uint64_t outer=activating_hwnd;int active=activating;
+    if(message==WM_ACTIVATE){activating_hwnd=hwnd;activating=(uint16_t)wp!=0;}
     push64(cpu,UINT64_C(0xe5ed0000));dispatch(cpu,target);if(cpu->rsp!=frame)window_stop("WNDPROC Win64 shadow/return stack imbalance");
+    activating_hwnd=outer;activating=active;
     uint64_t result=cpu->rax;*cpu=saved;return result;
 }
 static uint64_t send(CPU *cpu,uint64_t hwnd,uint32_t message,uint64_t wp,uint64_t lp) {
@@ -453,6 +484,21 @@ static uint32_t button_parameter(uint32_t meta) {return mouse_buttons|((meta&AME
 static int32_t coordinate(float value,float scale) {
     double result=(double)value*scale;if(!isfinite(result) || result<INT32_MIN || result>INT32_MAX)window_stop("Android input coordinate");return (int32_t)floor(result+.5);
 }
+/* From the Android window to the guest's client area. In a window of another shape the renderer leaves black bars
+ * around the picture: returns 0 for a point on them and moves it to the nearest edge, so that a drag which began
+ * in the picture ends there. Nothing may be pressed by a point on a bar. */
+static int picture_point(const guest_window *w,const FrostpunkAndroidEvent *event,int window_w,int window_h,int32_t *x,int32_t *y) {
+    int left,top,width,height;char off[PROP_VALUE_MAX];
+    if(!prey_present_fit(window_w,window_h,(int)w->width,(int)w->height,&left,&top,&width,&height) ||
+       (__system_property_get("debug.prey.rdvk_bars",off) && !strcmp(off,"0"))) {
+        *x=coordinate(event->x,window_w>0?(float)w->width/window_w:1);*y=coordinate(event->y,window_h>0?(float)w->height/window_h:1);
+        return 1;
+    }
+    float px=event->x-left,py=event->y-top;
+    *x=coordinate(fmaxf(0,fminf(px,width)),(float)w->width/width);if(*x>=(int32_t)w->width)*x=(int32_t)w->width-1;
+    *y=coordinate(fmaxf(0,fminf(py,height)),(float)w->height/height);if(*y>=(int32_t)w->height)*y=(int32_t)w->height-1;
+    return px>=0 && py>=0 && px<width && py<height;
+}
 /* Touch on the original menus (the touch controls own the screen in play).
  * A contact first only moves the pointer (hover). Then:
  *   lifted within the slop            a left click at the contact (M1)
@@ -464,7 +510,7 @@ static int32_t coordinate(float value,float scale) {
 enum {TOUCH_IDLE,TOUCH_PENDING,TOUCH_DRAG,TOUCH_SCROLL};
 int prey_info_popups(void) __attribute__((weak));
 static int tutorial_outside;
-static int touch_state=TOUCH_IDLE,touch_pointer=-1,touch_second;
+static int touch_state=TOUCH_IDLE,touch_pointer=-1,touch_second,touch_bar;
 static int32_t touch_x0,touch_y0,touch_last_y;
 static uint32_t touch_t0;
 static float touch_wheel_rest;
@@ -554,17 +600,16 @@ static void touch_scroll_sample_locked(guest_window *w,int32_t y,uint32_t time) 
 static void touch_gesture_locked(guest_window *w,const FrostpunkAndroidEvent *event,uint32_t time,int *tutorial_back){
     unsigned action=event->action;
     int physical_width=event->width>0?event->width:w->surface_width,physical_height=event->height>0?event->height:w->surface_height;
-    float sx=physical_width>0?(float)w->width/physical_width:1,sy=physical_height>0?(float)w->height/physical_height:1;
-    int32_t x=coordinate(event->x,sx),y=coordinate(event->y,sy);
+    int32_t x,y;int inside=picture_point(w,event,physical_width,physical_height,&x,&y);
     if(action==AMOTION_EVENT_ACTION_DOWN){
         char trace[PROP_VALUE_MAX];
         touch_trace=__system_property_get("debug.prey.touch_trace",trace) && !strcmp(trace,"1");
     }
     if(touch_trace && action!=AMOTION_EVENT_ACTION_MOVE && w->width>0 && w->height>0){
         float fit=fminf(w->width/1920.f,w->height/1080.f);
-        fprintf(stderr,"PREY_TOUCH action=%u id=%d game=%d,%d client=%dx%d stage_fit=%.1f,%.1f time=%u\n",
+        fprintf(stderr,"PREY_TOUCH action=%u id=%d game=%d,%d client=%dx%d stage_fit=%.1f,%.1f time=%u bar=%d\n",
                 action,event->pointer_id,x,y,w->width,w->height,
-                (x-w->width*.5f)/fit+960,(y-w->height*.5f)/fit+540,time);
+                (x-w->width*.5f)/fit+960,(y-w->height*.5f)/fit+540,time,!inside);
     }
     /* Preserve the original gesture classification threshold. */
     int32_t slop=w->height>0?w->height/40:12;if(slop<6)slop=6;
@@ -582,6 +627,13 @@ static void touch_gesture_locked(guest_window *w,const FrostpunkAndroidEvent *ev
         float center_y = w->height*.5f + (popup == 2 ? 10.f*fit : 0.f);
         tutorial_outside = popup && fit>0 && (fabsf(x-w->width*.5f)>half_width*fit ||
                             fabsf(y-center_y)>461.f*fit) ? popup : 0;
+        /* On a black bar: only closes a help panel, like any tap beside it. */
+        touch_bar=!inside;
+        if(touch_bar){
+            touch_velocity=0;
+            if(!tutorial_outside){touch_state=TOUCH_IDLE;touch_pointer=-1;park_due=milliseconds()+200;if(!park_due)park_due=1;}
+            return;
+        }
         touch_x0=x;touch_y0=y;touch_last_y=y;touch_t0=time;touch_wheel_rest=0;
         char value[PROP_VALUE_MAX];
         touch_fling_enabled=!__system_property_get("debug.prey.touch_fling",value) || strcmp(value,"0")!=0;
@@ -597,6 +649,7 @@ static void touch_gesture_locked(guest_window *w,const FrostpunkAndroidEvent *ev
     }
     if(event->pointer_id!=touch_pointer)return;
     if(action==AMOTION_EVENT_ACTION_MOVE){
+        if(touch_bar)return;
         int32_t dx=x-touch_x0,dy=y-touch_y0;
         if(!touch_second && contact_kind==CURSOR_TOUCH && touch_state!=TOUCH_SCROLL &&
            abs(dx)>slop && abs(dx)>abs(dy))
@@ -647,15 +700,25 @@ static void touch_gesture_locked(guest_window *w,const FrostpunkAndroidEvent *ev
     }
 }
 static void accept_event(const FrostpunkAndroidEvent *event) {
-    const FrostpunkAndroidHost *host;pthread_mutex_lock(&mutex);host=platform;pthread_mutex_unlock(&mutex);
+    pthread_mutex_lock(&mutex);const FrostpunkAndroidHost *host=platform;
+    int ahead=top_window && event->window_generation>top_window->generation;
+    pthread_mutex_unlock(&mutex);
     ANativeWindow *replacement=NULL;uint64_t generation=0;int width=0,height=0;
-    if(event->type==FP_ANDROID_WINDOW && host) {
+    if((event->type==FP_ANDROID_WINDOW || ahead) && host) {
         replacement=host->acquire_window(host->context,&generation);
-        if(replacement){width=prey_render_scaled(ANativeWindow_getWidth(replacement));height=prey_render_scaled(ANativeWindow_getHeight(replacement));if(width<0||height<0)window_stop("Android surface dimensions");}
+        if(replacement && event->type==FP_ANDROID_WINDOW){width=prey_render_scaled(ANativeWindow_getWidth(replacement));height=prey_render_scaled(ANativeWindow_getHeight(replacement));if(width<0||height<0)window_stop("Android surface dimensions");}
     }
     ANativeWindow *release=NULL;int cancel_input=0,prompt_enter=0,tutorial_back=0;pthread_mutex_lock(&mutex);guest_window *w=top_window;
+    /* A controls thread can publish a release between set_window updating
+     * the generation and posting WINDOW. Accept it only on the same surface. */
+    FrostpunkAndroidEvent current;
+    if(ahead && event->type!=FP_ANDROID_WINDOW && w && replacement && replacement==w->native &&
+       event->window_generation>w->generation && event->window_generation<=generation){
+        current=*event;current.window_generation=w->generation;event=&current;
+    }
     uint32_t time=event_milliseconds(event->time_ns);
-    if (event->type==FP_ANDROID_CANCEL_INPUT || event->type==FP_ANDROID_FOCUS || event->type==FP_ANDROID_WINDOW ||
+    if (event->type==FP_ANDROID_CANCEL_INPUT || event->type==FP_ANDROID_FOCUS ||
+        (event->type==FP_ANDROID_WINDOW && w && replacement!=w->native) ||
         (event->type==FP_ANDROID_KEY && event->action==AKEY_EVENT_ACTION_DOWN) ||
         (event->type==FP_ANDROID_MOTION && (event->action==AMOTION_EVENT_ACTION_DOWN || event->scroll_y)))
         prey_port_weapon_cycle(0);
@@ -670,27 +733,37 @@ static void accept_event(const FrostpunkAndroidEvent *event) {
         if(input_restore){
             const char *reason=event->type==FP_ANDROID_PAD_RESTORE?"pad":event->type==FP_ANDROID_MOTION?"touch":"key";
             fprintf(stderr,"PREY_FOCUS_RESTORE reason=%s iconic=%d focused=%d gen=%llu size=%dx%d\n",
-                reason,w->iconic,w->focused,(unsigned long long)w->generation,(int)w->width,(int)w->height);
+                reason,!!w->iconic,w->focused,(unsigned long long)w->generation,(int)w->width,(int)w->height);
         }
         w->iconic=0;w->style&=~0x20000000u;
         event_locked(w,WM_SIZE,0,point_parameter(w->width,w->height),time);
         if(input_restore && !w->focused){w->focused=1;event_locked(w,WM_ACTIVATE,1,0,time);event_locked(w,WM_SETFOCUS,0,0,time);}
     }
     if(event->type==FP_ANDROID_WINDOW && w) {
+        /* acquire_window returns the latest extent. Keep the queue's generation
+         * order across consecutive live resizes with input between them. */
+        if(replacement && replacement==w->native && event->window_generation && event->window_generation<generation)
+            generation=event->window_generation;
         if(generation>=w->generation) {
-            if(generation!=w->generation){
-                cancel_input_locked(1);cancel_input=1;
-                if(w->focused){w->focused=0;event_locked(w,WM_ACTIVATE,0,0,time);event_locked(w,WM_KILLFOCUS,0,0,time);}
-                w->restore_focus_generation=replacement?generation:0;
+            /* The renderer needs a generation bump even when only the extent
+             * changes. Input belongs to the retained native window itself. */
+            if(w->native && w->native!=replacement){
+                cancel_input_locked(replacement?-1:1);cancel_input=1;
+                w->restore_focus_generation=0;
             }
+            if(w->restore_focus_generation)w->restore_focus_generation=generation;
             release=w->native;w->native=replacement;replacement=NULL;w->generation=generation;
             /* Android surface extent is independent of the requested guest
              * client area (and of DXGI's swapchain buffer extent). */
             w->surface_width=width;w->surface_height=height;
             if(!w->native)pointer_outside=1;
+            if(w->native && host_focus && w->visible && w->iconic<0){
+                w->iconic=0;w->style&=~0x20000000u;
+                event_locked(w,WM_SIZE,0,point_parameter(w->width,w->height),time);
+            }
             mouse_leave_locked(w,time);
             int focused=host_focus && w->visible && !w->iconic && w->native;
-            if(!focused)release_scans_locked(time);
+            if(focused && !w->focused)w->restore_focus_generation=generation;
             if(w->focused!=focused){w->focused=focused;event_locked(w,WM_ACTIVATE,focused,0,time);event_locked(w,focused?WM_SETFOCUS:WM_KILLFOCUS,0,0,time);}
         }
     } else if(event->type==FP_ANDROID_CANCEL_INPUT) {
@@ -778,10 +851,14 @@ static void accept_event(const FrostpunkAndroidEvent *event) {
         if(action==AMOTION_EVENT_ACTION_DOWN && !mouse)primary_pointer=event->pointer_id;
         if(chosen) {
             int physical_width=event->width>0?event->width:w->surface_width,physical_height=event->height>0?event->height:w->surface_height;
-            float sx=physical_width>0?(float)w->width/physical_width:1,sy=physical_height>0?(float)w->height/physical_height:1;
-            int32_t x=coordinate(event->x,sx),y=coordinate(event->y,sy);uint32_t before=mouse_buttons,after=before;
-            if(mouse){after=source_buttons(0,action==AMOTION_EVENT_ACTION_CANCEL?0:
-                (event->buttons&AMOTION_EVENT_BUTTON_PRIMARY?1:0)|(event->buttons&AMOTION_EVENT_BUTTON_SECONDARY?2:0)|(event->buttons&AMOTION_EVENT_BUTTON_TERTIARY?16:0));}
+            int32_t x,y;int inside=picture_point(w,event,physical_width,physical_height,&x,&y);uint32_t before=mouse_buttons,after=before;
+            if(mouse){
+                static unsigned bar_buttons;   /* pressed on a black bar: not for the game until released */
+                unsigned held=action==AMOTION_EVENT_ACTION_CANCEL?0:
+                    (event->buttons&AMOTION_EVENT_BUTTON_PRIMARY?1:0)|(event->buttons&AMOTION_EVENT_BUTTON_SECONDARY?2:0)|(event->buttons&AMOTION_EVENT_BUTTON_TERTIARY?16:0);
+                bar_buttons&=held;if(!inside)bar_buttons|=held&~before;
+                after=source_buttons(0,held&~bar_buttons);
+            }
             else if(action==AMOTION_EVENT_ACTION_DOWN)after|=1;
             else if(action==AMOTION_EVENT_ACTION_UP || action==AMOTION_EVENT_ACTION_POINTER_UP || action==AMOTION_EVENT_ACTION_CANCEL){after&=~1u;primary_pointer=-1;}
             /* Absolute touch drives WM_MOUSEMOVE and clicks, not the DirectInput
@@ -1130,6 +1207,63 @@ static uint64_t message_wait(CPU *cpu) {
     }
     pthread_mutex_lock(&mutex);q->waiting=0;queue_signal_locked(q);pthread_mutex_unlock(&mutex);return result;
 }
+/* A drain is a run of successful PeekMessage removals. A loop can alternate
+ * IDs, so bound the total and diagnose the most frequent ID. Only consult
+ * the present counter on the exceptional path. All accesses hold mutex. */
+static void drain_record(peek_drain *d,uint32_t msg) {
+    unsigned i=0;
+    while(i<d->types && d->counts[i].msg!=msg)++i;
+    if(i==d->types){d->counts[i].msg=msg;d->counts[i].n=0;++d->types;}
+    ++d->counts[i].n;++d->total;
+}
+/* A forced empty Peek must not consume the wake for work it hid. On later
+ * peeks keep just the deferred feedback fresh for MsgWaitForMultipleObjects. */
+static void drain_rearm_locked(message_queue *q,int all) {
+    for(unsigned i=0;i<q->count;++i)
+        if(all || (q->kinds[i]&SYNTHETIC))q->new_bits|=message_bits(q->kinds[i],q->messages[i].message);
+    if(q->quit)q->new_bits|=0x108;
+    queue_signal_locked(q);
+}
+static int drain_yield(message_queue *q) {
+    peek_drain *d=&q->drain;
+    if(!d->limited && d->total<DRAIN_LIMIT)return 0;
+    static uint64_t next_log;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC,&ts);
+    uint64_t now=(uint64_t)ts.tv_sec*1000000000+ts.tv_nsec;
+    uint64_t frame=prey_touch_present_serial();
+    if(d->limited && (frame!=d->frame || now>=d->retry_ns))d->limited=0;
+    if(d->total<DRAIN_LIMIT)return 0;
+    if(now>=next_log){
+        unsigned peak=0;
+        for(unsigned i=1;i<d->types;++i)if(d->counts[i].n>d->counts[peak].n)peak=i;
+        fprintf(stderr,"PREY_PUMP msg=0x%x n=%u\n",d->counts[peak].msg,d->counts[peak].n);
+        next_log=now+1000000000;
+    }
+    d->total=d->types=0;
+    /* A loading screen or a worker queue may never present. Repeated bursts
+     * of posted work must not push an existing retry deadline forward. */
+    if(!d->limited){
+        d->limited=1;d->frame=frame;d->retry_ns=now+DRAIN_RETRY_NS;
+    }
+    drain_rearm_locked(q,1);
+    return 1;
+}
+/* A real move passed these warps only because the drain was limited. Drop
+ * just the older warps for this HWND, preserving tickets and newer warps. */
+static void discard_older_warps_locked(message_queue *q,unsigned before,uint64_t hwnd) {
+    unsigned kept=0;
+    for(unsigned i=0;i<q->count;++i){
+        if(i<before && q->kinds[i]==(NATIVE_EVENT|SYNTHETIC) &&
+           q->messages[i].message==WM_MOUSEMOVE && q->messages[i].hwnd==hwnd)continue;
+        if(kept!=i){
+            q->messages[kept]=q->messages[i];q->kinds[kept]=q->kinds[i];
+            q->touch_tickets[kept]=q->touch_tickets[i];
+        }
+        ++kept;
+    }
+    q->count=kept;
+}
 static uint64_t retrieve(CPU *cpu,int blocking) {
     prey_port_pump(cpu);
     uint64_t output=win64_argument(cpu,0),hwnd=win64_argument(cpu,1);unsigned low=(uint16_t)win64_argument(cpu,2),high=(uint16_t)win64_argument(cpu,3);
@@ -1141,6 +1275,10 @@ static uint64_t retrieve(CPU *cpu,int blocking) {
     for(;;) {
         pthread_mutex_lock(&mutex);message_queue *q=queue_locked();
         if(hwnd && hwnd!=UINT64_MAX) {guest_window *w=window_locked(hwnd);if(!w || w->queue!=q){pthread_mutex_unlock(&mutex);return failure(1400,blocking?UINT32_MAX:0);}}
+        /* End this drain even under continuous input. Later pumps can take
+         * posted work, player input and lifecycle events immediately. */
+        if(!blocking && drain_yield(q)){pthread_mutex_unlock(&mutex);return 0;}
+        int limited=!blocking && q->drain.limited;
         uint32_t checked=8;
         if(!low&&!high)checked|=0x107;
         else {
@@ -1148,35 +1286,42 @@ static uint64_t retrieve(CPU *cpu,int blocking) {
             if(low<=WM_MOUSEMOVE && high>=WM_MOUSEMOVE)checked|=2;
             if(low<=WM_MOUSEHWHEEL && high>=WM_LBUTTONDOWN)checked|=4;
         }
-        q->new_bits&=~checked;queue_signal_locked(q);
+        q->new_bits&=~checked;
+        if(!limited)queue_signal_locked(q);
         int selected=-1;
-        for(unsigned kind=1;kind<=2 && selected<0;++kind)for(unsigned i=0;i<q->count;++i)
-            if(q->kinds[i]==kind && eligible(&q->messages[i],hwnd,low,high)){selected=(int)i;break;}
+        for(unsigned kind=POSTED;kind<=NATIVE_EVENT && selected<0;++kind)for(unsigned i=0;i<q->count;++i)
+            if((q->kinds[i]&KIND_MASK)==kind && !(limited && (q->kinds[i]&SYNTHETIC)) &&
+               eligible(&q->messages[i],hwnd,low,high)){selected=(int)i;break;}
         guest_msg msg={0};int found=selected>=0;
         if(found){msg=q->messages[selected];
-            if(remove && q->kinds[selected]==2 && msg.message>=WM_MOUSEMOVE && msg.message<=WM_MOUSEHWHEEL) {
+            if(remove && (q->kinds[selected]&KIND_MASK)==NATIVE_EVENT && msg.message>=WM_MOUSEMOVE && msg.message<=WM_MOUSEHWHEEL) {
                 atomic_store(&phone_camera, (msg.pad & 3) != 0);
                 atomic_store(&delivered_cursor,((uint64_t)msg.reserved<<32)|msg.pad);
             }
             msg.pad=0;msg.reserved=0;
-            if(remove && q->kinds[selected]==1)WINDOW_TRACE("WQ_GET tid=%u msg=0x%x wp=0x%llx left=%u\n",q->tid,msg.message,(unsigned long long)msg.wp,q->count-1);if(remove){key_removed(q,&msg);
+            if(remove && (q->kinds[selected]&KIND_MASK)==POSTED)WINDOW_TRACE("WQ_GET tid=%u msg=0x%x wp=0x%llx left=%u\n",q->tid,msg.message,(unsigned long long)msg.wp,q->count-1);if(remove){key_removed(q,&msg);
             guest_window *restore=msg.message==WM_SETFOCUS?window_locked(msg.hwnd):NULL;int resized=0;
             if(restore&&restore->restore_focus_generation==restore->generation&&host_focus&&restore->native&&restore->visible){
                 restore->restore_focus_generation=0;resized=restore->iconic;restore->iconic=0;restore->style&=~0x20000000u;restore->focused=1;
             }
             if(q->touch_tickets[selected]){delivered_touch=q->touch_tickets[selected];touch_delivery_epoch=ui_started;}
+            int supersedes=limited && selected>0 && q->kinds[selected]==NATIVE_EVENT && msg.message==WM_MOUSEMOVE;
             --q->count;memmove(&q->messages[selected],&q->messages[selected+1],(q->count-(unsigned)selected)*sizeof(msg));memmove(&q->kinds[selected],&q->kinds[selected+1],q->count-(unsigned)selected);
             memmove(&q->touch_tickets[selected],&q->touch_tickets[selected+1],(q->count-(unsigned)selected)*sizeof(uint32_t));
+            if(supersedes)discard_older_warps_locked(q,(unsigned)selected,msg.hwnd);
             if(resized){
                 unsigned kept=0;
                 for(unsigned i=0;i<q->count;++i){guest_msg *m=&q->messages[i];
-                    if(q->kinds[i]==2&&m->hwnd==msg.hwnd&&(m->message==WM_KILLFOCUS||(m->message==WM_ACTIVATE&&!m->wp)||(m->message==WM_SIZE&&m->wp==1)))continue;
+                    if((q->kinds[i]&KIND_MASK)==NATIVE_EVENT&&m->hwnd==msg.hwnd&&(m->message==WM_KILLFOCUS||(m->message==WM_ACTIVATE&&!m->wp)||(m->message==WM_SIZE&&m->wp==1)))continue;
                     q->messages[kept]=*m;q->kinds[kept]=q->kinds[i];q->touch_tickets[kept++]=q->touch_tickets[i];
                 }
-                q->count=kept;event_locked(restore,WM_SIZE,0,point_parameter(restore->width,restore->height),milliseconds());
+                q->count=kept;synthetic_locked(restore,WM_SIZE,0,point_parameter(restore->width,restore->height),milliseconds());
             }
         }}
-        else if(q->quit || host_stopping){msg=(guest_msg){.message=WM_QUIT,.wp=q->exit_code,.time=milliseconds(),.x=mouse_x,.y=mouse_y};found=1;if(remove)q->quit=0;}
+        else if(q->quit || (host_stopping && !limited)){msg=(guest_msg){.message=WM_QUIT,.wp=q->exit_code,.time=milliseconds(),.x=mouse_x,.y=mouse_y};found=1;if(remove)q->quit=0;}
+        if(limited)drain_rearm_locked(q,0);
+        if(!blocking && found && remove)drain_record(&q->drain,msg.message);
+        if(blocking || !found)q->drain.total=q->drain.types=0;
         if(found){pthread_mutex_unlock(&mutex);memcpy(win64_pointer(output,sizeof(msg),1),&msg,sizeof(msg));return blocking && msg.message==WM_QUIT?0:1;}
         if(!blocking){pthread_mutex_unlock(&mutex);return 0;}
         const FrostpunkAndroidHost *host=platform;
@@ -1291,10 +1436,21 @@ static uint64_t set_cursor_position(CPU *cpu) {
         if(w->width<=0||w->height<=0){pthread_mutex_unlock(&mutex);errno=saved_errno;return failure(50,0);}
         x=x<0?0:x>=w->width?w->width-1:x;y=y<0?0:y>=w->height?w->height-1:y;
     }
-    if(w->queue->count==MESSAGE_LIMIT){pthread_mutex_unlock(&mutex);window_stop("SetCursorPos input message queue overflow");}
-    mouse_x=x;mouse_y=y;pointer_outside=0;uint32_t buttons=mouse_buttons|((async_keys[0x10]&0x80)?4:0)|((async_keys[0x11]&0x80)?8:0);
-    enqueue_locked(w->queue,(uintptr_t)w,WM_MOUSEMOVE,buttons,point_parameter(x,y),time);pthread_mutex_unlock(&mutex);
-    notify();errno=saved_errno;win64_set_error(saved_error);return 1;
+    int moved=mouse_x!=x || mouse_y!=y;
+    pointer_outside=0;
+    if(moved){
+        mouse_x=x;mouse_y=y;
+        uint32_t buttons=mouse_buttons|((async_keys[0x10]&0x80)?4:0)|((async_keys[0x11]&0x80)?8:0);
+        /* Collapse adjacent warps only. Keep real motion, touch hover,
+         * contact metadata and every button edge in their original order. */
+        message_queue *q=w->queue;
+        if(q->count && q->kinds[q->count-1]==(NATIVE_EVENT|SYNTHETIC) &&
+           q->messages[q->count-1].message==WM_MOUSEMOVE && q->messages[q->count-1].hwnd==(uintptr_t)w)
+            --q->count;
+        synthetic_locked(w,WM_MOUSEMOVE,buttons,point_parameter(x,y),time);
+    }
+    pthread_mutex_unlock(&mutex);
+    if(moved)notify();errno=saved_errno;win64_set_error(saved_error);return 1;
 }
 static uint64_t track_mouse(CPU *cpu) {
     int saved_errno=errno;uint32_t saved_error=win64_get_error(),error=0,size;
@@ -1529,8 +1685,8 @@ static int window_call(CPU *cpu,const char *name) {
         uint64_t previous=0;
         for(unsigned i=0;i<window_count;++i)if(windows[i].active&&windows[i].focused){previous=(uintptr_t)&windows[i];break;}
         if(!w->focused&&w->visible&&!w->iconic&&w->native&&host_focus){
-            if(previous&&previous!=(uintptr_t)w){guest_window *old=window_locked(previous);if(old){old->focused=0;event_locked(old,WM_KILLFOCUS,(uintptr_t)w,0,milliseconds());}}
-            w->focused=1;event_locked(w,WM_SETFOCUS,previous,0,milliseconds());
+            if(previous&&previous!=(uintptr_t)w){guest_window *old=window_locked(previous);if(old){old->focused=0;synthetic_locked(old,WM_KILLFOCUS,(uintptr_t)w,0,milliseconds());}}
+            w->focused=1;synthetic_locked(w,WM_SETFOCUS,previous,0,milliseconds());
         }
         int focused=w->focused;pthread_mutex_unlock(&mutex);if(focused)notify();
         static int logged;if(logged<4){fprintf(stderr,"SET_FOCUS hwnd=0x%llx previous=0x%llx focused=%d\n",(unsigned long long)hwnd,(unsigned long long)previous,focused);++logged;}
@@ -1670,13 +1826,27 @@ static int window_call(CPU *cpu,const char *name) {
         if(w->message_only){pthread_mutex_unlock(&mutex);cpu->rax=failure(50,0);return 1;}
         if(w->queue->tid!=thread_id()){pthread_mutex_unlock(&mutex);cpu->rax=failure(50,0);return 1;}
         int before=w->visible,old_iconic=w->iconic;w->visible=command!=0;
-        if(command)w->iconic=command==2 || command==6 || command==7 || command==11;
+        if(command){
+            w->iconic=command==2 || command==6 || command==7 || command==11;
+            if(w->iconic && old_iconic<=0 && activating_hwnd==(uintptr_t)w && !activating &&
+               (!host_focus || !w->native))w->iconic=-1;
+        }
         w->style=w->visible?w->style|0x10000000u:w->style&~0x10000000u;
         w->style=w->iconic?w->style|0x20000000u:w->style&~0x20000000u;
         mouse_leave_locked(w,milliseconds());
         if(before!=w->visible)event_locked(w,WM_SHOWWINDOW,w->visible,0,milliseconds());
-        if(old_iconic!=w->iconic)event_locked(w,WM_SIZE,w->iconic?1:0,w->iconic?0:point_parameter(w->width,w->height),milliseconds());
-        int focused=host_focus && w->visible && !w->iconic && w->native;if(w->focused!=focused){w->focused=focused;event_locked(w,WM_ACTIVATE,focused,0,milliseconds());event_locked(w,focused?WM_SETFOCUS:WM_KILLFOCUS,0,0,milliseconds());}
+        if(!!old_iconic!=!!w->iconic)synthetic_locked(w,WM_SIZE,w->iconic?1:0,w->iconic?0:point_parameter(w->width,w->height),milliseconds());
+        int focused=host_focus && w->visible && !w->iconic && w->native;
+        if(w->focused!=focused){
+            w->focused=focused;
+            /* Both fullscreen handlers (base 180F51DAB, Whiplash 180F751AB)
+             * minimize on WA_INACTIVE and restore on gain. When both are
+             * pending, echoing the current activation recreates the pair. */
+            if(activating_hwnd!=(uintptr_t)w || activating!=focused){
+                synthetic_locked(w,WM_ACTIVATE,focused,0,milliseconds());
+                synthetic_locked(w,focused?WM_SETFOCUS:WM_KILLFOCUS,0,0,milliseconds());
+            }
+        }
         if(!focused)release_scans_locked(milliseconds());
         pthread_mutex_unlock(&mutex);notify();cpu->rax=before;return 1;
     }
@@ -1712,7 +1882,7 @@ static int window_call(CPU *cpu,const char *name) {
     if(!strcmp(name,"IsWindow") || !strcmp(name,"IsWindowVisible") || !strcmp(name,"IsIconic")) {
         uint64_t hwnd=win64_argument(cpu,0);
         if(hwnd==DESKTOP_HWND){cpu->rax=strcmp(name,"IsIconic")?1:0;return 1;}
-        pthread_mutex_lock(&mutex);guest_window *w=window_locked(hwnd);cpu->rax=w?(!strcmp(name,"IsWindow")?1:!strcmp(name,"IsWindowVisible")?w->visible:w->iconic):0;pthread_mutex_unlock(&mutex);return 1;
+        pthread_mutex_lock(&mutex);guest_window *w=window_locked(hwnd);cpu->rax=w?(!strcmp(name,"IsWindow")?1:!strcmp(name,"IsWindowVisible")?w->visible:!!w->iconic):0;pthread_mutex_unlock(&mutex);return 1;
     }
     if(!strcmp(name,"GetKeyboardState") || !strcmp(name,"GetKeyState") || !strcmp(name,"GetAsyncKeyState")) {
         pump_events(0);pthread_mutex_lock(&mutex);message_queue *q=queue_locked();unsigned key=(uint32_t)win64_argument(cpu,0);

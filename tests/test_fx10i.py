@@ -181,7 +181,7 @@ def test_mouse_sources_keep_other_buttons_and_release_once(tmp_path):
     # Execute the real button-combination code and touch edge emitter, plus
     # each relative/absolute consumer's exact source mapping.
     relative = window.split('        unsigned before=mouse_buttons;\n',1)[1].split('        if ((wanted & ~before)',1)[0]
-    absolute = block(window, 'if(mouse){after=source_buttons(')
+    absolute = block(window, 'if(mouse){\n                static unsigned bar_buttons;')
     code = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -212,7 +212,8 @@ static void relative(Event *event){
 ''' + relative + r'''
 mouse_buttons=wanted;
 }
-static void absolute(unsigned buttons,unsigned action){int mouse=1;Event e={0,buttons};Event *event=&e;unsigned after=mouse_buttons;
+static int inside=1;
+static void absolute(unsigned buttons,unsigned action){int mouse=1;Event e={0,buttons};Event *event=&e;unsigned before=mouse_buttons,after=before;
 ''' + absolute + r'''
 mouse_buttons=after;
 }
@@ -226,6 +227,10 @@ int main(void){
  physical.buttons=1;relative(&physical);touch_button_locked(&w,1,0,0,0,0);assert(mouse_buttons==1&&releases==0);
  touch_button_locked(&w,2,1,0,0,0);assert(mouse_buttons==3&&presses==2);
  physical.buttons=0;relative(&physical);assert(mouse_buttons==2);touch_button_locked(&w,2,0,0,0,0);assert(!mouse_buttons&&releases==1);
+ /* A button pressed on a black bar stays out of the game until released; one pressed in the picture is kept. */
+ inside=0;absolute(1,0);assert(!mouse_buttons);inside=1;absolute(1,2);assert(!mouse_buttons);
+ absolute(3,2);assert(mouse_buttons==2);absolute(0,1);absolute(1,0);assert(mouse_buttons==1);
+ inside=0;absolute(1,2);assert(mouse_buttons==1);absolute(0,1);assert(!mouse_buttons);
 }
 '''
     compile_run(tmp_path, code)
@@ -498,13 +503,14 @@ def test_rdvk_fault_chains_original_context_without_stdio_or_unwind(tmp_path):
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
-static std::atomic<bool> handling{false},locked{false};
+static std::atomic<bool> handling{false},marked{false},locked{false};
 static struct sigaction previous[NSIG];static int fault_fd,level=1;static uintptr_t fault_base=0x2000;
 static void write_crash_marker(){}
+namespace prebuild_guard{static void crashed(int thread){assert(thread==int(syscall(SYS_gettid)));}}
 static void *hold(void *){flockfile(stderr);locked.store(true);for(;;)pause();return nullptr;}
 static void *original;
 static void chained(int sig,siginfo_t *info,void *ctx){assert(sig==SIGBUS&&info->si_addr==(void *)0xbeef&&ctx==original);_Exit(42);}
-''' + block(stability, 'void on_fatal(') + r'''
+''' + block(stability, 'void crash_mark(') + '\n' + block(stability, 'void on_fatal(') + r'''
 int main(){
  fault_fd=open("rdvk.raw",O_RDWR|O_CREAT|O_TRUNC,0600);assert(fault_fd>=0);
  pid_t child=fork();assert(child>=0);
@@ -520,5 +526,5 @@ int main(){
 }
 '''
     linux_run(tmp_path, code, cpp=True)
-    handler = block(stability, 'void on_fatal(')
+    handler = block(stability, 'void crash_mark(') + block(stability, 'void on_fatal(')
     assert not any(name in handler for name in ('snprintf', 'fprintf', 'dladdr', '_Unwind', 'prctl'))

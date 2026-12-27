@@ -23,12 +23,8 @@ struct PipelineLayout {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     std::vector<LayoutEntry> entries;
     bool push = false;
-    /* debug.prey.rdvk_dyncb: the constant buffers (entries with space 0, in binding order) form set 1,
-     * dynamic uniform buffers when there are at most max_dynamic_ubo of them. */
-    VkDescriptorSetLayout cb_set_layout = VK_NULL_HANDLE;
-    std::vector<uint8_t> cb_index;
-    bool cb_dynamic = false;
     uint64_t key = 0;
+    uint32_t spaces = 0;   /* one bit per stage and D3D binding space of the entries (descriptor_bit in context.cpp) */
 };
 
 struct GraphicsKey {
@@ -49,12 +45,19 @@ const PipelineLayout* pipeline_layout(const Shader* const* shaders, uint32_t cou
  * *deferred is set when the draw should be skipped. Passes without depth, occlusion queries and
  * loading/menus call with defer false. */
 VkPipeline graphics_pipeline(const GraphicsKey& key, const PipelineLayout* layout, const InputLayout* input, const BlendState* blend, bool* created = nullptr, bool defer = false, bool* deferred = nullptr);
+VkResult tile_light_module(const Shader* cs, VkShaderModule* module);
 VkPipeline compute_pipeline(const Shader* cs, const PipelineLayout* layout);
 void pipeline_cache_init();
+/* Shaders from the APK's library for pipeline builds without the game's objects (shaders.cpp). */
+Shader* library_shader(uint64_t key);
+void library_shader_free(Shader* s);
 /* Pipeline warm list (files/rdvk-pipeline-warm.bin): every graphics pipeline a session needed is
  * recorded; in later sessions a background thread builds it as soon as its shaders exist (level
  * loading), so the render thread finds it ready instead of compiling it in play. */
 void pipeline_warm_shader_created(Shader* shader);
 void pipeline_warm_present(bool world);
-void pipeline_cache_save();
+bool pipeline_cache_save();
+bool pipeline_cache_save_later();   /* waits; for a thread of its own */
+/* The device was lost: the next start compiles anew instead of trusting this session's data. */
+void pipeline_cache_drop();
 }  // namespace rdvk

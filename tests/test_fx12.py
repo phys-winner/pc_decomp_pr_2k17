@@ -41,6 +41,7 @@ def _rects(width, height, density, scale, left_handed=False):
     text = (ROOT / "android/app/TouchLayout.java").read_text(encoding="utf-8")
     dx, dy, size = _floats(text, "DX"), _floats(text, "DY"), _floats(text, "SIZE")
     corner, hidden = _ints(text, "CORNER"), _bools(text)
+    hidden[19] = False  # the camera button is optional: its place once the player shows it
     names = {
         "FIRE": 0, "JUMP": 2, "ALT": 1, "DUCK": 3, "WEAPON": 5, "USE": 4, "SPECIAL": 18,
         "RELOAD": 6, "FIRE2": 13, "SPRINT": 7, "MORE": 8, "PAUSE": 9, "TAB": 10,

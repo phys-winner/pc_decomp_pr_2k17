@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "equal_images.h"
 #include "pipeline.h"
 #include "ui_scope.h"
 
@@ -68,6 +69,9 @@ public:
     void set_constant_buffer(Stage stage, uint32_t slot, Buffer* buffer);
     void set_srv(Stage stage, uint32_t slot, View* view);
     void set_sampler(Stage stage, uint32_t slot, Sampler* sampler);
+    void bind_constant_buffers(Stage stage, uint32_t start, uint32_t n, uint64_t list);   /* list: the caller's array of pointers, or 0 */
+    void bind_srvs(Stage stage, uint32_t start, uint32_t n, uint64_t list);
+    void bind_samplers(Stage stage, uint32_t start, uint32_t n, uint64_t list);
     void set_uav(uint32_t slot, View* view);
     /* Pixel-shader UAVs of OMSetRenderTargetsAndUnorderedAccessViews (Prey), apart from the compute ones. */
     void set_uav_gfx(uint32_t slot, View* view);
@@ -129,6 +133,7 @@ public:
     void reset_command_state();
     /* ---- uploads (any thread) */
     void upload_texture_initial(Texture* t, const d3d::SUBRESOURCE_DATA* data);
+    void upload_texture_blank(Texture* t);   /* an atlas before its first tile: black */
     void upload_buffer(Buffer* b, uint32_t offset, const void* data, uint32_t bytes, bool in_stream, bool staged_host_write = false);
     Slice stream_slice(VkDeviceSize bytes);
     /* An object is being destroyed: drop it from the bindings. */
@@ -160,6 +165,8 @@ public:
                              PE_UPDATE_BUFFER, PE_UPDATE_TEXTURE, PE_COPY, PE_COPY_REGION, PE_MIPS, PE_WAIT, PE_FLUSH, PE_FORGET,
                              PE_POLICY, PE_PRESENT, PE_COUNT };
     uint64_t pass_ends[PE_COUNT] = {};
+    uint64_t carried_clears = 0, geometry_barriers = 0;   /* RDVK_LEVER_STATS */
+    bool direct_lists() const;                    /* command lists are played without the COM frame (deferred.cpp) */
     /* Occlusion queries.  A D3D11 Begin/End may span render passes, a Vulkan query may not: one
      * Vulkan query per render pass of the interval, summed by GetData (as DXVK does).  The first
      * native device answered every occlusion query with 0 samples, so content the engine culls by
@@ -236,6 +243,54 @@ private:
     uint64_t hunt_pass_ = UINT64_MAX, hunt_syncs_ = 0, hunt_slow_ = 0;
     void begin_pass(bool clear_only = false);
     void maybe_split_submit();
+    void geometry_visible();
+    /* The screen rectangle of a decal box draw, set by draw_indexed for prepare_draw. */
+    bool decal_box(uint32_t count, uint32_t first, int32_t base, uint32_t instances);
+    bool decal_corners(uint32_t first, int32_t base);
+    bool decal_draw(uint32_t count, uint32_t first, int32_t base, uint32_t instances);   /* before prepare_draw; true: a decal box */
+    void decal_drawn();
+    bool draw_box_on_ = false;          /* draw_box_ holds every pixel of the current draw */
+    equal_images::Rect draw_box_;
+    /* The cube of the decals, read once from the engine's buffers: where it came from and its extent. */
+    struct DecalMesh {
+        struct Key {
+            const Buffer *vertices = nullptr, *indices = nullptr;
+            uint64_t vertex_generation = 0, index_generation = 0;
+            uint32_t vertex_offset = 0, stride = 0, position_offset = 0, position_format = 0, index_offset = 0, index_format = 0, first = 0;
+            int32_t base = 0;
+            bool operator==(const Key& o) const { return !memcmp(this, &o, sizeof o); }
+        } key;
+        static_assert(std::has_unique_object_representations_v<Key>);
+        uint64_t vertex_at = 0, index_at = 0;   /* the bytes read */
+        uint32_t vertex_bytes = 0, index_bytes = 0;
+        bool ok = false;
+        float lo[3] = {}, hi[3] = {};
+    } decal_mesh_;
+    void decal_mesh_written(const Buffer* b, uint64_t at, uint64_t size);
+    uint32_t decal_reads_ = 0;
+    uint64_t decal_read_frame_ = 0;
+    uint32_t decal_draws_ = 0;          /* in the open pass */
+    /* debug.prey.rdvk_decalmerge: the last whole copy of a colour target, and the views of its two images that the
+     * decal draws used.  A joined draw has its bindings replaced from decal_join to decal_leave. */
+    equal_images::Pair equal_;
+    View *equal_rtv_[2] = {}, *equal_srv_[2] = {};
+    View *joined_rtv_ = nullptr, *joined_srv_ = nullptr;
+    bool joined_ = false, decal_current_ = false;   /* decal_current_: between decal_draw and decal_drawn */
+    void equal_copied(Texture* dst, Texture* src);
+    void equal_lost(const Object* image) { if (__builtin_expect(equal_.active(), 0)) equal_.wrote(image); }
+    void equal_draw();
+    void decal_join();
+    void decal_leave();
+    struct MergeStats { uint64_t frames = 0, passes = 0, draws = 0, merged = 0, whole = 0, overlap = 0, unknown = 0, other = 0; } merge_stats_;
+    bool srv_ready(const View& view, VkImageLayout want) const;
+    bool reads_compute_buffers() const;
+    bool geometry_writes_buffers() const;
+    bool compute_hidden_ = false;   /* a dispatch wrote buffers its barrier did not show to the geometry stages */
+    bool compute_reads_ = false;    /* a dispatch read buffers that a geometry stage could overwrite: its barrier does not make those wait */
+    void sync_pass();
+    bool carry_clears();
+    bool pass_stale_ = false;       /* the bound targets are not those of the open pass */
+    uint32_t pass_rt_count_ = 0;
     void submit_commands();
     uint64_t batch_start_passes_ = 0, batch_start_draws_ = 0;
     uint32_t batch_dispatches_ = 0, frame_splits_ = 0, peak_splits_ = 0;
@@ -250,13 +305,11 @@ private:
     GraphicsKey draw_key_;
     VkPrimitiveTopology draw_topology_ = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
     bool retry_pipeline_ = false;
-    uint64_t prepared_draws_ = 0, keys_rebuilt_ = 0, descriptor_writes_skipped_ = 0;
+    uint64_t reads_uploads_ = 0;      /* uploaded_layout_epoch before that check */
+    uint64_t reads_checked_ = ~0ull;   /* the pass in which the last draw found every texture it samples ready (prepare_draw) */
+    uint64_t prepared_draws_ = 0, keys_rebuilt_ = 0, descriptor_writes_skipped_ = 0, skipped_binds_ = 0, skipped_checks_ = 0;
     void prepare_draw();
     void prepare_dispatch();
-    void bind_cb_set(VkPipelineBindPoint point, const PipelineLayout* layout);   /* debug.prey.rdvk_dyncb */
-public:
-    void log_dyncb();   /* RDVK_DYNCB counters per frame (present, every 600 frames) */
-private:
     void bind_descriptors(VkPipelineBindPoint point, const PipelineLayout* layout, const Shader* const* shaders, uint32_t count);
     void transition(Texture* t, const VkImageSubresourceRange& range, VkImageLayout layout, bool rebind = false);
     void transition_view(View* v, VkImageLayout layout);
@@ -348,6 +401,10 @@ private:
 
     /* dynamic state already set in the current command buffer */
     VkPipeline bound_pipeline_ = VK_NULL_HANDLE;
+    /* No dualSrcBlend: the pipeline of the second draw (dual_source.h), set together with bound_pipeline_. */
+    VkPipeline dual_second_ = VK_NULL_HANDLE;
+    uint64_t dual_draws_ = 0, tile_draws_ = 0;
+    template <class Draw> void dual_draw(Draw&& draw);
     uint64_t dirty_ = ~0ull;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
     VkSampler default_sampler_ = VK_NULL_HANDLE;

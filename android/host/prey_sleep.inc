@@ -182,50 +182,6 @@ static void prey_kick_idle_render(CPU *c) {
     fprintf(stderr,"PREY_QWAIT_KICK n=%d a=%u b=%u flag=%u tid=%d\n",
             kicks,idx_a,idx_b,flag,(int)syscall(SYS_gettid));
 }
-/* A thread that calls Sleep(0) in a tight loop is waiting for another one: CryEngine's render
- * thread waiting for the main thread spent 14.8% of its cycles in sched_yield and 14.4% in the
- * clock reads of that loop (c1-150 simpleperf), on a core the main thread needed.  After 32 yields
- * in a row (calls less than 2 ms apart) each further Sleep(0) sleeps 50 us; debug.prey.yieldsleep=0
- * keeps plain yields. */
-static int yield_sleep_on(void) {
-    static int on=-1;
-    /* Opt-in (debug.prey.yieldsleep=1): c1-151 crashed with it on and the cause is not known yet. */
-    if (on<0) { char value[PROP_VALUE_MAX]={0}; on=__system_property_get("debug.prey.yieldsleep",value)>0&&value[0]=='1'; }
-    return on;
-}
-static _Thread_local uint32_t yield_streak;
-static _Thread_local int64_t yield_last_ns;
-/* debug.prey.waitsleep=1: SyncMainWithRender polls m_nFlush with Sleep(0) at 0x180FEF6F3 while the
- * render thread finishes the previous frame.  c1-156/157: the main thread spent 22-42% of every
- * second there, ~280 000 polls per second on a big core, heat that the GPU (the bottleneck) shares.
- * After 16 polls in a row (less than 1 ms apart) each further poll sleeps 50 us: the flag is seen
- * at most 50 us later and the core idles.  Only the two handshake sites (main_wait_sleep) and
- * their one thread each; c1-151 slept every thread's Sleep(0) (debug.prey.yieldsleep) and then
- * crashed. */
-static int waitsleep_on(void) {
-    static int on=-1;
-    if(on<0){char v[PROP_VALUE_MAX]={0};on=__system_property_get("debug.prey.waitsleep",v)>0&&v[0]=='1';}
-    return on;
-}
-/* The render thread's own poll of the same handshake (0x180FE975E, waiting for main to hand it
- * the next frame) gets the same treatment: c1-161 at 50% render scale had the render thread spend
- * ~70% of its time there, sched_yield and the clock, on a big core next to the main thread. */
-static int main_wait_sleep(CPU *c) {
-    static uint32_t streak[2];
-    static uint64_t last_ns[2];
-    uint64_t ret=0;
-    if(c->rsp<0x10000ull||(c->rsp>>47)!=0)return 0;
-    memcpy(&ret,(const void *)(uintptr_t)c->rsp,8);
-    int site=ret==prey_edition()->addresses.main_wait_return?0:ret==prey_edition()->addresses.render_wait_return?1:-1;
-    if(site<0)return 0;
-    struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);
-    uint64_t ns=(uint64_t)now.tv_sec*1000000000ull+(uint64_t)now.tv_nsec;
-    if(ns-last_ns[site]>1000000ull)streak[site]=0;
-    last_ns[site]=ns;
-    if(++streak[site]<=16)return 0;
-    struct timespec t={0,50000};nanosleep(&t,NULL);
-    return 1;
-}
 /* debug.prey.yieldprof=1: count Sleep(0)/Sleep(n) calls per guest return address and thread;
  * every 4 s the busiest sites are logged as PREY_YIELD_SITES (where loads and frames wait). */
 static int yieldprof_on(void) {
@@ -299,13 +255,6 @@ static int occlwait_on(void) {
     if(on<0){char v[PROP_VALUE_MAX]={0};on=!(__system_property_get("debug.prey.occlwait",v)>0&&v[0]=='0');}
     return on;
 }
-/* debug.prey.occlwait=2: the same wait already for the first ten rounds, where the loop calls
- * Sleep(0) (a sched_yield spin that was ~12 % of the main thread in the uncapped Lobby fight). */
-static int occlwait_yield_on(void) {
-    static int on=-1;
-    if(on<0){char v[PROP_VALUE_MAX]={0};on=__system_property_get("debug.prey.occlwait",v)>0&&v[0]=='2';}
-    return on;
-}
 static int64_t mono_ns(void) {
     struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);
     return (int64_t)ts.tv_sec*1000000000LL+ts.tv_nsec;
@@ -357,16 +306,7 @@ static int fast_sleep(CPU *c) {
                 if (prey_main_flush_wait(c->rbx)) return 1;
             }
         }
-        if (waitsleep_on() && main_wait_sleep(c)) return 1;
-        if (occlwait_yield_on() && occlusion_wait(c)) return 1;
         if (loading_wait_sleep(c)) return 1;
-        if (yield_sleep_on()) {
-            struct timespec now; clock_gettime(CLOCK_MONOTONIC,&now);
-            int64_t ns=(int64_t)now.tv_sec*1000000000LL+now.tv_nsec;
-            if (ns-yield_last_ns>2000000) yield_streak=0;
-            yield_last_ns=ns;
-            if (++yield_streak>32) { struct timespec t={0,50000}; nanosleep(&t,NULL); return 1; }
-        }
         sched_yield();
         return 1;
     }

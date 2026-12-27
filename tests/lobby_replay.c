@@ -188,8 +188,17 @@ static void settings_replay(void) {
     prey_ui_cursor_count(-1);
     prey_port_pump(&cpu); // Previous level's frame is invalid after load start.
     assert(!dispatches);
+    // T35: without the post-load prompt, controls stay hidden for 59 world
+    // frames. Keep ExecuteString available here to catch premature dispatch.
+    for (unsigned i = 0; i < 59; ++i) {
+        prey_ui_frame_draws(1432);
+        assert(prey_ui_mode() == 0);
+        prey_port_pump(&cpu);
+        assert(!dispatches);
+    }
     console_vt[0x120/8] = 0;
-    prey_ui_frame_draws(1432);
+    prey_ui_frame_draws(1432); // The 60th world frame releases the load gate.
+    assert(prey_ui_mode() == 1);
     prey_port_pump(&cpu); // Missing ExecuteString.
     assert(!dispatches);
     console_vt[0x120/8] = 5;
@@ -306,6 +315,8 @@ int main(void) {
     int i = 0;
     while (scanf("%u", &selector) == 1) assert(key(selector, ++i % 2) == 1);
     assert(i > 0 && mask() == (9 | 10 | 4 | 32 | 64));
+    // Let T35's no-prompt load gate settle before sampling the world scene.
+    for (unsigned n = 0; n < 59; ++n) prey_ui_frame_draws(1433);
     frame(-1, 1433);
     uint64_t end = LOAD(last_event);
     fs("loadingScreenEnd", "true");
@@ -323,6 +334,8 @@ int main(void) {
     frame(0, 22);
     fs("portLoad", "");
     fs("loadingScreenEnd", "true");
+    prey_ui_cursor_count(-1);
+    for (unsigned n = 0; n < 59; ++n) prey_ui_frame_draws(1433);
     frame(-1, 1433);
     assert(forwards == 2);
     assert(!Java_com_prey_staticrecomp_GameActivity_nativeConfirmWheel(NULL,NULL));

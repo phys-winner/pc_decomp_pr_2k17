@@ -220,6 +220,14 @@ def validate(spec):
                         need(folded not in seen_folders, f"{did}/{pid}: userFolders repeats {path!r} ignoring case")
                         seen_folders.add(folded)
             need(p.get("required"), f"{did}/{pid}: required is empty")
+            pins = p.get("sha256", {})
+            need(isinstance(pins, dict), f"{did}/{pid}: sha256 must be an object")
+            if isinstance(pins, dict):
+                files = p.get("required", []) + [f for paths in (p.get("requiredByEdition") or {}).values() for f in paths]
+                for path, digest in pins.items():
+                    need(path in files and not path.endswith("/"), f"{did}/{pid}: sha256 {path!r} must be a required file")
+                    need(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest),
+                         f"{did}/{pid}: sha256 of {path!r} must be 64 lower-case hex digits")
             for path in p.get("required", []) + p.get("needed", []):
                 need(isinstance(path, str) and ".." not in path.split("/") and not path.startswith("/"),
                      f"{did}/{pid}: {path!r} must be a relative path")

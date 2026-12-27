@@ -131,6 +131,22 @@ static _Thread_local int native_testing;
 static unsigned hot_nav_little_mask;
 static int hot_nav_nice; static int hot_nav_nice_allowed(int n) { return n > 0; }
 static void hot_nav_job(CPU *c) { hot_raw(HOT_NAV_JOB_ENTRY)(c); }
+#define MESH_IDS HOT_VA(0x180642350ull, 0x18065D5C0ull)
+#define MESH_CLOSEST HOT_VA(0x1806414E0ull, 0x18065C750ull)
+static void mesh_entry(CPU *c, int closest) { abort(); }
+#define PATH_WALK HOT_VA(0x1805FA161ull, 0x1806146E1ull)
+#define PATH_INSERT HOT_VA(0x1805FC560ull, 0x180616AE0ull)
+static void path_walk_entry(CPU *c) { abort(); }
+static void path_insert_entry(CPU *c) { abort(); }
+#define PAK_CTR HOT_VA(0x181B6EFC0ull, 0x181C9E160ull)
+#define PAK_CRC HOT_VA(0x180E65E40ull, 0x180E83C00ull)
+#define PAK_RAW HOT_VA(0x180E77120ull, 0x180E95130ull)
+enum { PAK_KIND_CTR, PAK_KIND_CRC, PAK_KIND_RAW };
+static void pak_entry(CPU *c, unsigned kind) { abort(); }
+#define MAT_NAME HOT_VA(0x1810561C0ull, 0x181079920ull)
+#define MAT_FIND HOT_VA(0x181044440ull, 0x1810678D0ull)
+enum { MAT_KIND_NAME, MAT_KIND_FIND };
+static void mat_entry(CPU *c, unsigned kind) { abort(); }
 static void unrelated(CPU *c) { abort(); }
 #define native_181B68450 unrelated
 #define native_18036FA20 unrelated
@@ -220,7 +236,7 @@ def test_edition_wraps_keep_raw_fallbacks(tmp_path):
     runner=['wsl','--cd','/','--exec'] if os.name=='nt' else []
     rows=re.findall(r'PREY_HOT_ENTRY\((\d+), ([0-9A-F]+), ([0-9A-F]+)\)',
                     (ROOT/'android/editions/native_hot_addresses.inc').read_text())
-    assert len(rows)==5
+    assert [int(r[0]) for r in rows] == list(range(14))
     with tempfile.TemporaryDirectory(prefix='prey-hot1-wrap-') as name:
         out=Path(name)
         for p in (ROOT/'native/runtime64').glob('*.h'): shutil.copy2(p,out/p.name)
@@ -246,7 +262,7 @@ def test_edition_wraps_keep_raw_fallbacks(tmp_path):
             main+='if(enabled) { c->rax=200+kind; c->rsp+=8; } else { const uint64_t va[]={'+','.join('0x'+v+'ull' for _,v in selected)+'}; '
             main+='PreyGuestFn raw=prey_hot_original(va[kind]); assert(raw); raw(c); } }\n'
             main+='int main(void) { const uint64_t va[]={'+','.join('0x'+v+'ull' for _,v in selected)+'};\n'
-            main+='for(unsigned k=0;k<5;++k) { CPU c={0}; hits=0; enabled=1; lookup(k)(&c); '
+            main+='for(unsigned k=0;k<sizeof(va)/sizeof(*va);++k) { CPU c={0}; hits=0; enabled=1; lookup(k)(&c); '
             main+='assert(c.rsp==8); if(WRAPPED) { assert(hits==1 && c.rax==200+k); '
             main+='PreyGuestFn raw=prey_hot_original(va[k]); assert(raw); raw(&c); assert(c.rax==100+k && hits==1); '
             main+='enabled=0; lookup(k)(&c); assert(c.rax==100+k && hits==2); '

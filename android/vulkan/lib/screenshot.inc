@@ -1,6 +1,17 @@
 /* Present-thread recording, fence-delayed handoff, background conversion. Each capture owns
  * its allocations, so resize/surface destruction cannot recycle pixels still being exported. */
+/* Index the physical image from an upright screenshot pixel. This is the
+ * inverse of logicalCenter() in present_coord.glsl. */
+static size_t screenshot_index(unsigned x, unsigned y, VkExtent2D image, VkSurfaceTransformFlagBitsKHR transform) {
+    switch (transform) {
+    case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:  return size_t(x)*image.width + (image.width-1-y);
+    case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR: return size_t(image.height-1-y)*image.width + (image.width-1-x);
+    case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR: return size_t(image.height-1-x)*image.width + y;
+    default: return size_t(y)*image.width + x;
+    }
+}
 struct ScreenshotFrame {
+    VkExtent2D extent{}; /* physical storage, w and h are the logical export size */
     uint32_t id, w, h; uint64_t generation, serial=0; std::atomic<bool> cancelled{false}; VkFormat format;
     VkColorSpaceKHR color_space=VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     VkImage image=VK_NULL_HANDLE; VkImageView view=VK_NULL_HANDLE;
@@ -42,7 +53,7 @@ struct ScreenshotFrame {
            format!=VK_FORMAT_R16G16B16A16_SFLOAT)return false;
         bytes=size_t(w)*h*bpp;
         VkImageCreateInfo i{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};i.imageType=VK_IMAGE_TYPE_2D;i.format=format;
-        i.extent={w,h,1};i.mipLevels=i.arrayLayers=1;i.samples=VK_SAMPLE_COUNT_1_BIT;i.tiling=VK_IMAGE_TILING_OPTIMAL;
+        i.extent={extent.width,extent.height,1};i.mipLevels=i.arrayLayers=1;i.samples=VK_SAMPLE_COUNT_1_BIT;i.tiling=VK_IMAGE_TILING_OPTIMAL;
         i.usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         if(vk.vkCreateImage(gpu.device,&i,nullptr,&image)!=VK_SUCCESS)return false;
         VkMemoryRequirements req;vk.vkGetImageMemoryRequirements(gpu.device,image,&req);
@@ -63,18 +74,11 @@ struct ScreenshotFrame {
         if(presentation.load()!=1){fail();return;}
         if(!coherent){VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};r.memory=bmem;r.size=VK_WHOLE_SIZE;
             if(vk.vkInvalidateMappedMemoryRanges(gpu.device,1,&r)!=VK_SUCCESS){fail();return;}}
-        bool quarter=transform==VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR||transform==VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR||
-            transform==VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR||transform==VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR;
-        unsigned ow=quarter?h:w,oh=quarter?w:h;
         std::vector<uint8_t> pixels(size_t(w)*h*4);
         bool bgra=format==VK_FORMAT_B8G8R8A8_UNORM||format==VK_FORMAT_B8G8R8A8_SRGB;
         for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
-            size_t p=size_t(y)*w+x;unsigned dx=x,dy=y,t=unsigned(transform);
-            bool mirror=t>=VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_BIT_KHR&&t<=VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR;
-            unsigned xx=mirror?w-1-x:x;
-            if(t==2||t==32){dx=h-1-y;dy=xx;}else if(t==4||t==64){dx=w-1-xx;dy=h-1-y;}
-            else if(t==8||t==128){dx=y;dy=w-1-xx;}else{dx=xx;dy=y;}
-            auto *out=pixels.data()+(size_t(dy)*ow+dx)*4;
+            size_t p=screenshot_index(x,y,extent,transform);
+            auto *out=pixels.data()+(size_t(y)*w+x)*4;
             if(format==VK_FORMAT_A2B10G10R10_UNORM_PACK32||format==VK_FORMAT_A2R10G10B10_UNORM_PACK32){
                 uint32_t word;memcpy(&word,(uint8_t*)mapped+p*4,4);
                 out[0]=uint8_t(((word&1023)*255+511)/1023);out[1]=uint8_t((((word>>10)&1023)*255+511)/1023);
@@ -100,7 +104,7 @@ struct ScreenshotFrame {
         char meta[512];snprintf(meta,sizeof meta,"driver=%s; format=%u; colorspace=%u; renderer=RDVK",gpu.caps.name,unsigned(format),unsigned(color_space));
         /* Fence and presentation completed; free GPU storage before JNI allocates its copy. */
         release();
-        host->screenshot_pixels(id,pixels.data(),pixels.size(),ow,oh,4,meta);
+        host->screenshot_pixels(id,pixels.data(),pixels.size(),w,h,4,meta);
     }
     void fail(){host->screenshot_pixels(id,nullptr,0,0,0,0,"capture failed");}
 };
@@ -111,6 +115,7 @@ static std::atomic<bool> screenshot_preparing{false}, screenshot_prepared_ready{
 static void screenshot_prepare(uint32_t id,SwapChainObject *s) {
     if(screenshot_preparing.exchange(true)){host->screenshot_pixels(id,nullptr,0,0,0,0,"capture busy");return;}
     auto capture=std::make_shared<ScreenshotFrame>();capture->id=id;capture->w=s->out_width;capture->h=s->out_height;
+    capture->extent={s->image_width,s->image_height};
     capture->format=s->format;capture->transform=s->transform;capture->color_space=s->color_space;capture->generation=s->generation;
     try {std::thread([capture]{
         bool ok=false;try{ok=capture->create();}catch(...){}
@@ -128,19 +133,19 @@ static std::shared_ptr<ScreenshotFrame> screenshot_ready(SwapChainObject *s) {
     }
     return capture;
 }
-static void screenshot_record(VkCommandBuffer cmd, std::shared_ptr<ScreenshotFrame> capture, VkImage output, bool upscale) {
+static void screenshot_record(VkCommandBuffer cmd, std::shared_ptr<ScreenshotFrame> capture, VkImage output, bool draw) {
     capture->serial=gpu.serial();
     {std::lock_guard lock(screenshot_prepare_mutex);screenshot_recorded.erase(std::remove_if(screenshot_recorded.begin(),screenshot_recorded.end(),[](auto &w){return w.expired();}),screenshot_recorded.end());screenshot_recorded.push_back(capture);}
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
     b.image=capture->image;b.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-    b.oldLayout=upscale?VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    b.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;b.srcAccessMask=upscale?VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT:VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.oldLayout=draw?VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;b.srcAccessMask=draw?VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT:VK_ACCESS_TRANSFER_WRITE_BIT;
     b.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
-    vk.vkCmdPipelineBarrier(cmd,upscale?VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT:VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&b);
+    vk.vkCmdPipelineBarrier(cmd,draw?VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT:VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&b);
     b.image=output;b.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;b.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;b.srcAccessMask=0;b.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
     vk.vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&b);
-    VkImageCopy copy{};copy.srcSubresource=copy.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.extent={capture->w,capture->h,1};
+    VkImageCopy copy{};copy.srcSubresource=copy.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.extent={capture->extent.width,capture->extent.height,1};
     vk.vkCmdCopyImage(cmd,capture->image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,output,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
     VkBufferImageCopy region{};region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};region.imageExtent=copy.extent;
     vk.vkCmdCopyImageToBuffer(cmd,capture->image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,capture->buffer,1,&region);

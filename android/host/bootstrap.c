@@ -99,6 +99,33 @@ static int (*hle_fast[4096])(CPU *);
 static uint64_t hle_calls[4096];
 static int import_stats_on;
 
+/* prey_platform.c; 0 until the first presented frame. */
+extern int64_t prey_last_present_ns;
+/* app.c: the reason for the launcher, which opens in the game's place.  Ends the process. */
+void prey_android_start_failed(const char *reason) __attribute__((weak));
+int prey_android_closing(void) __attribute__((weak));
+extern void frostpunk_android_exiting(uint32_t code) __attribute__((weak));
+
+/* The process is about to end by itself.  Before the first frame the player has seen only a black screen that
+ * closes, so the launcher opens and says why.  One thread reports; another that stops meanwhile gives it time
+ * instead of ending the process under it.  Not for signal handlers.  Also called by rdvk's stop(), through dlsym. */
+__attribute__((visibility("default"))) void prey_start_stopped(const char *reason) {
+    static int reported;
+    if (!prey_android_start_failed || __atomic_load_n(&prey_last_present_ns, __ATOMIC_RELAXED)) return;
+    if (__atomic_exchange_n(&reported, 1, __ATOMIC_ACQ_REL)) { sleep(3); return; }
+    if (prey_android_closing && prey_android_closing()) {
+        /* The player closed the game while it started: whatever stopped then is a normal end. */
+        fprintf(stderr, "PREY_START_CLOSED %s\n", reason);
+        fflush(stderr);
+        if (frostpunk_android_exiting) frostpunk_android_exiting(0);
+        _Exit(0);
+    }
+    char text[256];
+    snprintf(text, sizeof text, "%s", reason);
+    for (char *at = text; *at; ++at) if (*at < ' ' || *at > '~') *at = '?';
+    prey_android_start_failed(text);
+}
+
 static _Noreturn void fail(int code, const char *format, ...) {
     va_list ap;
     fputs("STOP ", stderr);
@@ -107,6 +134,11 @@ static _Noreturn void fail(int code, const char *format, ...) {
     va_end(ap);
     fputc('\n', stderr);
     fflush(stderr);
+    char reason[256];
+    va_start(ap, format);
+    vsnprintf(reason, sizeof reason, format, ap);
+    va_end(ap);
+    prey_start_stopped(reason);
     _Exit(code);
 }
 #define stop(...) fail(73, __VA_ARGS__)
@@ -697,7 +729,7 @@ static int add_rcx_thunk(uint64_t target, int32_t *addend, uint64_t *dest) {
     return 1;
 }
 
-/* pdata gap: `dec qword ptr [rcx+disp32]; ret`. The caller already pushed
+/* pdata gap: `dec dword ptr [rcx+disp32]; ret`. The caller already pushed
  * the return address, so the ret is rsp += 8 and a return to that caller. */
 static int dec_rcx_ret_thunk(uint64_t target, int32_t *disp) {
     const unsigned char *code;
@@ -719,7 +751,7 @@ static int apply_dec_rcx_ret(CPU *c, uint64_t target, int log) {
         _Exit(73);
     }
     slot = c->rcx + (int64_t)disp;
-    wr64(slot, flags_decs(c, rd64(slot), 8));
+    wr32(slot, (uint32_t)flags_decs(c, rd32(slot), 4));
     if (log && logged < 4) {
         fprintf(stderr, "PREY_DEC_RET from=0x%" PRIx64 " disp=0x%x\n", target, (unsigned)disp);
         ++logged;
@@ -818,12 +850,12 @@ static void prey_dec_ret_self_test(void) {
         fflush(stderr);
         _Exit(73);
     }
-    object[0xD7F0 / 8] = 1;
+    object[0xD7F0 / 8] = UINT64_C(0x700000001); /* the four bytes behind the counter stay */
     c.rcx = (uint64_t)(uintptr_t)object;
     c.rsp = (uint64_t)(uintptr_t)&stack[1];
     c.cf = 0;
     wr64(c.rsp, UINT64_C(0x180A930CC));
-    if (!apply_dec_rcx_ret(&c, UINT64_C(0x180B047B0), 0) || object[0xD7F0 / 8] != 0 || c.cf != 0 || !c.zf ||
+    if (!apply_dec_rcx_ret(&c, UINT64_C(0x180B047B0), 0) || object[0xD7F0 / 8] != UINT64_C(0x700000000) || c.cf != 0 || !c.zf ||
         c.rsp != (uint64_t)(uintptr_t)&stack[2]) {
         fprintf(stderr, "STOP dec ret zero value=0x%" PRIx64 " cf=%" PRIu64 " zf=%" PRIu64 "\n",
                 object[0xD7F0 / 8], c.cf, c.zf);
@@ -2250,6 +2282,11 @@ static int prey_library_dir(char *dir, size_t size) {
     return 1;
 }
 
+#include "prey_kgsl.inc"
+
+/* Adreno number of the loaded Turnip driver ("Turnip Adreno (TM) 650"), 0 = not known. */
+static int prey_turnip_model;
+
 /* Which device the loaded custom driver drives: the same loader's instance and physical device
  * (launcher/native/replacements/vulkan_driver.h, as the launcher's probe checks it). */
 static int prey_custom_driver_identity(PFN_vkGetInstanceProcAddr get, int panvk, const char *path) {
@@ -2280,6 +2317,8 @@ static int prey_custom_driver_identity(PFN_vkGetInstanceProcAddr get, int panvk,
             const VkPhysicalDeviceProperties p = props.properties;
             fprintf(stderr, "PREY_%s_DEVICE name=%s api=0x%x driver=0x%x vendor=0x%x driver_id=%u\n",
                     tag, p.deviceName, p.apiVersion, p.driverVersion, p.vendorID, (unsigned)driver.driverID);
+            const char *model = strstr(p.deviceName, "(TM) ");
+            if (!panvk && model) prey_turnip_model = atoi(model + 5);
             if (panvk ? p.vendorID == 0x13b5 && driver.driverID == VK_DRIVER_ID_MESA_PANVK
                       : port_vulkan_is_turnip(&p, driver.driverID)) ok = 1;
         }
@@ -2315,6 +2354,7 @@ static PFN_vkGetInstanceProcAddr prey_open_turnip(void) {
         return NULL;
     }
     if (!prey_custom_driver_identity(get, 0, own ? custom : bundled)) return NULL;
+    prey_kgsl_install(own ? custom : bundled, prey_turnip_model);
     fprintf(stderr, "PREY_TURNIP active dir=%s\n", dir);
     return get;
 }

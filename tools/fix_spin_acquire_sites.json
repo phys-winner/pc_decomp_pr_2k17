@@ -241,6 +241,18 @@
         "kind": "tight_flag",
         "role": "loop"
       },
+      "0001801F9306": {
+        "asm": "mov qword ptr [rbx + rsi*8 + 8], rax",
+        "helper": "wr64",
+        "kind": "publication",
+        "role": "release"
+      },
+      "000180207253": {
+        "asm": "mov qword ptr [r14], rbx",
+        "helper": "wr64",
+        "kind": "publication",
+        "role": "release"
+      },
       "0001802202EF": {
         "asm": "movzx eax, byte ptr [rdi + 0x30]",
         "helper": "rd8",
@@ -2347,6 +2359,12 @@
         "kind": "unlock_release",
         "role": "release"
       },
+      "000180DBD448": {
+        "asm": "mov eax, dword ptr [rcx + 0x3a4]",
+        "helper": "rd32",
+        "kind": "grown_list",
+        "role": "entry"
+      },
       "000180DBD687": {
         "asm": "mov dword ptr [rbx + 4], 0",
         "helper": "wr32",
@@ -2563,6 +2581,24 @@
         "kind": "yield_flag",
         "role": "loop"
       },
+      "000180ED7FA1": {
+        "asm": "mov qword ptr [rbx + 0x240], rsi",
+        "helper": "wr64",
+        "kind": "publication",
+        "role": "release"
+      },
+      "000180EE31A0": {
+        "asm": "mov eax, dword ptr [rcx + 0x1114]",
+        "helper": "rd32",
+        "kind": "grown_list",
+        "role": "entry"
+      },
+      "000180EE36D2": {
+        "asm": "mov eax, dword ptr [rsi + 0x106c]",
+        "helper": "rd32",
+        "kind": "grown_list",
+        "role": "entry"
+      },
       "000180EE47B2": {
         "asm": "movzx eax, byte ptr [rbx + 0x26a]",
         "helper": "rd8",
@@ -2586,6 +2622,18 @@
         "helper": "rd8",
         "kind": "read_lock",
         "role": "loop"
+      },
+      "000180EE4EE3": {
+        "asm": "mov qword ptr [r14], rsi",
+        "helper": "wr64",
+        "kind": "publication",
+        "role": "release"
+      },
+      "000180EE91AC": {
+        "asm": "mov eax, dword ptr [rcx + 4]",
+        "helper": "rd32",
+        "kind": "grown_list",
+        "role": "entry"
       },
       "000180EF6966": {
         "asm": "mov eax, dword ptr [rcx + 0x9898]",
@@ -3383,6 +3431,12 @@
         "asm": "mov dword ptr [rbx + 0x50], edi",
         "helper": "wr32",
         "kind": "flag_publication",
+        "role": "release"
+      },
+      "000180FEF883": {
+        "asm": "mov dword ptr [rbx + 0x50], 1",
+        "helper": "wr32",
+        "kind": "render_ready",
         "role": "release"
       },
       "0001810034DE": {
@@ -4429,6 +4483,12 @@
         "kind": "flag_publication",
         "role": "release"
       },
+      "000181A16D20": {
+        "asm": "cmp dword ptr [rcx + 0x8c], 0",
+        "helper": "rd32",
+        "kind": "wwise_completed_frame",
+        "role": "entry"
+      },
       "000181A18701": {
         "asm": "cmp dword ptr [rbx + 0xac], edi",
         "helper": "rd32",
@@ -4584,18 +4644,6 @@
         "helper": "wr32",
         "kind": "flag_publication",
         "role": "release"
-      },
-      "000180FEF883": {
-        "asm": "mov dword ptr [rbx + 0x50], 1",
-        "helper": "wr32",
-        "kind": "render_ready",
-        "role": "release"
-      },
-      "000181A16D20": {
-        "asm": "cmp dword ptr [rcx + 0x8c], 0",
-        "helper": "rd32",
-        "kind": "wwise_completed_frame",
-        "role": "entry"
       }
     },
     "loop_occurrences": 330,
@@ -7125,6 +7173,18 @@
         "kind": "tight_flag",
         "role": "loop"
       },
+      "000180212706": {
+        "asm": "mov qword ptr [rbx + rsi*8 + 8], rax",
+        "helper": "wr64",
+        "kind": "publication",
+        "role": "release"
+      },
+      "0001802206A3": {
+        "asm": "mov qword ptr [r14], rbx",
+        "helper": "wr64",
+        "kind": "publication",
+        "role": "release"
+      },
       "00018023985F": {
         "asm": "movzx eax, byte ptr [rdi + 0x30]",
         "helper": "rd8",
@@ -9213,6 +9273,12 @@
         "kind": "unlock_release",
         "role": "release"
       },
+      "000180DDC168": {
+        "asm": "mov eax, dword ptr [rcx + 0x3a4]",
+        "helper": "rd32",
+        "kind": "grown_list",
+        "role": "entry"
+      },
       "000180DDC3A7": {
         "asm": "mov dword ptr [rbx + 4], 0",
         "helper": "wr32",
@@ -9429,6 +9495,24 @@
         "kind": "yield_flag",
         "role": "loop"
       },
+      "000180EFB721": {
+        "asm": "mov qword ptr [rbx + 0x240], rsi",
+        "helper": "wr64",
+        "kind": "publication",
+        "role": "release"
+      },
+      "000180F06C50": {
+        "asm": "mov eax, dword ptr [rcx + 0x1114]",
+        "helper": "rd32",
+        "kind": "grown_list",
+        "role": "entry"
+      },
+      "000180F07182": {
+        "asm": "mov eax, dword ptr [rsi + 0x106c]",
+        "helper": "rd32",
+        "kind": "grown_list",
+        "role": "entry"
+      },
       "000180F08262": {
         "asm": "movzx eax, byte ptr [rbx + 0x26a]",
         "helper": "rd8",
@@ -9452,6 +9536,18 @@
         "helper": "rd8",
         "kind": "read_lock",
         "role": "loop"
+      },
+      "000180F08993": {
+        "asm": "mov qword ptr [r14], rsi",
+        "helper": "wr64",
+        "kind": "publication",
+        "role": "release"
+      },
+      "000180F0CB6C": {
+        "asm": "mov eax, dword ptr [rcx + 4]",
+        "helper": "rd32",
+        "kind": "grown_list",
+        "role": "entry"
       },
       "000180F19F96": {
         "asm": "mov eax, dword ptr [rcx + 0x9898]",
@@ -10249,6 +10345,12 @@
         "asm": "mov dword ptr [rbx + 0x50], edi",
         "helper": "wr32",
         "kind": "flag_publication",
+        "role": "release"
+      },
+      "000181012D93": {
+        "asm": "mov dword ptr [rbx + 0x50], 1",
+        "helper": "wr32",
+        "kind": "render_ready",
         "role": "release"
       },
       "00018102691E": {
@@ -11289,6 +11391,12 @@
         "kind": "flag_publication",
         "role": "release"
       },
+      "000181B45F90": {
+        "asm": "cmp dword ptr [rcx + 0x8c], 0",
+        "helper": "rd32",
+        "kind": "wwise_completed_frame",
+        "role": "entry"
+      },
       "000181B47971": {
         "asm": "cmp dword ptr [rbx + 0xac], edi",
         "helper": "rd32",
@@ -11444,18 +11552,6 @@
         "helper": "wr32",
         "kind": "flag_publication",
         "role": "release"
-      },
-      "000181012D93": {
-        "asm": "mov dword ptr [rbx + 0x50], 1",
-        "helper": "wr32",
-        "kind": "render_ready",
-        "role": "release"
-      },
-      "000181B45F90": {
-        "asm": "cmp dword ptr [rcx + 0x8c], 0",
-        "helper": "rd32",
-        "kind": "wwise_completed_frame",
-        "role": "entry"
       }
     },
     "loop_occurrences": 334,

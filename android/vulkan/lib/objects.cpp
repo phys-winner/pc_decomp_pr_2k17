@@ -1,6 +1,7 @@
 /* Native objects: guest vtables, lifetime, creation of Vulkan resources with D3D11 semantics. */
 #include "objects.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <array>
 #include <cmath>
@@ -11,7 +12,9 @@
 #include <tuple>
 #include <unordered_set>
 #include "context.h"
+#include "dual_source.h"
 #include "geometry.h"
+#include "lever.h"
 #include "rdvk.h"
 #include "texcache.h"
 #include "stability.h"
@@ -25,6 +28,25 @@ bool track_memory() {
         return mode == "arm" || mode == "1";
     }();
     return enabled;
+}
+/* The staging copies of the scene depth, which the game reads as a whole every frame for its occlusion
+ * test.  The Mali drivers have no memory that is cached and coherent, and from uncached memory that read
+ * took 7 % of the render thread.  There such a copy goes to cached memory, and Map throws the old cache
+ * lines away.  Only copies that nothing but the GPU writes, and not the tiny ones, for which an
+ * invalidation costs more than the read.
+ * debug.prey.rdvk_cachedread: 0 = off, 2 = count what the CPU sees of the time before the copy, for tests. */
+uint8_t cached_read_wanted(const Texture* t, const VkMemoryRequirements& req, bool initial_data) {
+    static const int mode = lever::number(property("debug.prey.rdvk_cachedread"), 1);
+    if (mode <= 0 || initial_data || t->cpu != d3d::CPU_ACCESS_READ || req.size < 16384) return 0;
+    constexpr VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    bool found = false;
+    for (uint32_t i = 0; i < gpu.memory_properties.memoryTypeCount; ++i) {
+        const VkMemoryPropertyFlags f = gpu.memory_properties.memoryTypes[i].propertyFlags;
+        if (!(req.memoryTypeBits & (1u << i)) || (f & cached) != cached) continue;
+        if (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) return 0;         /* the usual path finds this one */
+        found = true;
+    }
+    return found ? (mode == 2 ? 2 : 1) : 0;
 }
 // PanVK's optimal layout can consume a 64 KiB tile for each small mip/layer.
 // Compare the actual driver requirements before allocating any memory. Only
@@ -190,9 +212,6 @@ void release_home(Buffer* b) {
     if (!b->home) return;
     VkBuffer buffer = b->home; Allocation memory = b->home_memory;
     gpu.defer([buffer, memory] { vk.vkDestroyBuffer(gpu.device, buffer, nullptr); gpu.memory.release(memory); });
-    /* Only a constant buffer's home can be named by a cached constant buffer set; the big dynamic
-     * vertex/index buffers move to a new home at nearly every frame (Context::discard_home). */
-    if (b->desc.BindFlags & 0x4u) cb_forget(buffer);   /* D3D11_BIND_CONSTANT_BUFFER */
     b->home = VK_NULL_HANDLE;
     b->home_memory = Allocation{};
 }
@@ -212,7 +231,6 @@ void destroy_object(Object* o) {
         if (!b->dynamic && b->buffer) {
             VkBuffer buffer = b->buffer; Allocation memory = b->memory;
             gpu.defer([buffer, memory] { vk.vkDestroyBuffer(gpu.device, buffer, nullptr); gpu.memory.release(memory); });
-            if (b->desc.BindFlags & 0x4u) cb_forget(buffer);   /* D3D11_BIND_CONSTANT_BUFFER */
         }
         delete b;
         break;
@@ -265,7 +283,6 @@ void destroy_object(Object* o) {
         }
         pipelines_forget_shader(s);
         VkShaderModule module = s->module; VkBuffer uniform = s->uniform; Allocation um = s->uniform_memory;
-        if (uniform) cb_forget(uniform);
         gpu.defer([=] {
             vk.vkDestroyShaderModule(gpu.device, module, nullptr);
             if (uniform) vk.vkDestroyBuffer(gpu.device, uniform, nullptr);
@@ -382,6 +399,12 @@ uint32_t create_texture(uint32_t dimension, const void* raw, const d3d::SUBRESOU
         if (!gpu.caps.bc || (dimension == 2 && t->usage != d3d::USAGE_DYNAMIC)) {
             t->vk_format = route.image;
             t->xlat = route.xlat;
+            if (dimension == 2 && atlas_shape(t->dxgi, t->width, t->height, t->mips, t->layers, t->usage == d3d::USAGE_DEFAULT, t->bind, data != nullptr) &&
+                atlas_reserve(t->dxgi, t->width, t->height)) {
+                t->atlas = true;
+                t->vk_format = bc_route(t->dxgi, true).image;
+                t->xlat = XLAT_DECODE;
+            }
         }
     }
     if (t->vk_format == VK_FORMAT_UNDEFINED) {
@@ -431,8 +454,16 @@ uint32_t create_texture(uint32_t dimension, const void* raw, const d3d::SUBRESOU
         vk_check(vk.vkCreateBuffer(gpu.device, &info, nullptr, &t->linear), "vkCreateBuffer(staging texture)");
         VkMemoryRequirements req;
         vk.vkGetBufferMemoryRequirements(gpu.device, t->linear, &req);
-        t->linear_memory = gpu.memory.allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                               VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        t->cached_read = cached_read_wanted(t, req, data != nullptr);
+        if (t->cached_read) {   /* an allocation of its own: no neighbour shares a cache line with it */
+            t->linear_memory = gpu.memory.allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0, true);
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                log("RDVK_CACHED_READ %ux%u dxgi=%u bytes=%llu type=%u mode=%d", t->width, t->height, t->dxgi,
+                    (unsigned long long)req.size, t->linear_memory.type, int(t->cached_read));
+        } else
+            t->linear_memory = gpu.memory.allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                                   VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         vk_check(vk.vkBindBufferMemory(gpu.device, t->linear, t->linear_memory.memory, t->linear_memory.offset), "bind staging texture");
         if (data) {
             for (uint32_t i = 0; i < t->mips * t->layers; ++i) {
@@ -468,7 +499,7 @@ uint32_t create_texture(uint32_t dimension, const void* raw, const d3d::SUBRESOU
     uint32_t view_format_count = 0;
     if (t->decoded_bc()) {
         /* typeless and sRGB colour textures are viewed as UNORM or sRGB of the cache format */
-        const BcRoute& route = bc_route(t->dxgi);
+        const BcRoute& route = bc_route(t->dxgi, t->atlas);
         if (route.srgb != route.image && t->dxgi != 71 && t->dxgi != 74 && t->dxgi != 77 && t->dxgi != 98) {
             view_formats[0] = t->vk_format;
             view_formats[1] = route.srgb;
@@ -506,6 +537,7 @@ uint32_t create_texture(uint32_t dimension, const void* raw, const d3d::SUBRESOU
         samples[t->image] = {info.format, info.usage, t->width, t->height, t->layers, t->mips, req.size, info.tiling};
     }
     if (data) g_ctx.upload_texture_initial(t, data);
+    else if (t->atlas) g_ctx.upload_texture_blank(t);
     *out = t;
     return d3d::HR_S_OK;
 }
@@ -550,7 +582,7 @@ VkFormat texture_view_format(const Texture* t, uint32_t dxgi, VkImageAspectFlags
     if (!dxgi) dxgi = t->dxgi;
     if (t->decoded_bc()) {
         if (aspect) *aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-        const BcRoute& route = bc_route(t->dxgi);
+        const BcRoute& route = bc_route(t->dxgi, t->atlas);
         return dxgi == 72 || dxgi == 75 || dxgi == 78 || dxgi == 99 ? route.srgb : route.unorm;
     }
     VkFormat f = view_format(dxgi, aspect);
@@ -587,7 +619,10 @@ VkImageView make_image_view(const Texture* t, VkImageViewType type, VkFormat f, 
         info.components = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO};
     VkImageView view = VK_NULL_HANDLE;
     VkResult r = vk.vkCreateImageView(gpu.device, &info, nullptr, &view);
-    if (r != VK_SUCCESS) stop("vkCreateImageView %s format=%d type=%d", vk_result(r), int(f), int(type));
+    if (r != VK_SUCCESS) {
+        if (!any_present()) renderer_failure(r == VK_ERROR_DEVICE_LOST, "vkCreateImageView %s format=%d type=%d", vk_result(r), int(f), int(type));
+        stop("vkCreateImageView %s format=%d type=%d", vk_result(r), int(f), int(type));
+    }
     return view;
 }
 bool is_texture(const Resource* r) { return r && (r->kind == Kind::Texture1D || r->kind == Kind::Texture2D || r->kind == Kind::Texture3D); }
@@ -896,7 +931,7 @@ VkBlendOp blend_op(uint32_t o) {
 }
 }  // namespace
 
-uint64_t blend_attachment_key(VkPipelineColorBlendAttachmentState (&attachments)[8], uint32_t alpha_to_coverage) {
+uint64_t blend_attachment_key(VkPipelineColorBlendAttachmentState (&attachments)[8], uint32_t alpha_to_coverage, bool has_split) {
     uint64_t key = 1469598103934665603ull;
     for (auto& a : attachments) {
         if (!gpu.caps.dual_src_blend) {
@@ -910,7 +945,12 @@ uint64_t blend_attachment_key(VkPipelineColorBlendAttachmentState (&attachments)
                 changed |= single != *f;
                 *f = single;
             }
-            if (changed) diag(Diag::Src1, "dualSrcBlend unsupported: SRC1 blend factors use the first output");
+            if (changed && !has_split && a.colorWriteMask) {
+                diag(Diag::Src1, "dualSrcBlend unsupported: a state without a two-draw form uses the first output");
+                if (first_time("dual_source_form"))
+                    log("RDVK_FALLBACK no dualSrcBlend and no two-draw form: color ops %d alpha op %d mask %x drawn from the first output",
+                        int(a.colorBlendOp), int(a.alphaBlendOp), a.colorWriteMask);
+            }
         }
         const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&a);
         for (size_t j = 0; j < sizeof(a); ++j) { key ^= bytes[j]; key *= 1099511628211ull; }
@@ -939,7 +979,30 @@ uint32_t create_blend(const d3d::BLEND_DESC& desc, BlendState** out) {
             a.colorBlendOp = a.alphaBlendOp = VK_BLEND_OP_ADD;
         }
     }
-    b->key = blend_attachment_key(b->attachments, desc.AlphaToCoverageEnable);
+    VkPipelineColorBlendAttachmentState passes[2][8];
+    static const bool both = property("debug.prey.rdvk_live") == "1";   /* debug.prey.rdvk_nodual during play */
+    if (gpu.caps.tile_color && !desc.AlphaToCoverageEnable && tile_dual_source(b->attachments[0], passes[0])) {
+        b->tile = std::make_unique<BlendState>();
+        memcpy(b->tile->attachments, passes[0], sizeof passes[0]);
+        b->tile->key = blend_attachment_key(b->tile->attachments, 0);
+    }
+    if ((!gpu.caps.dual_src_blend || both) && split_dual_source(b->attachments[0], passes)) {
+        for (int p = 0; p < 2; ++p) {
+            b->split[p] = std::make_unique<BlendState>();
+            b->split[p]->desc = desc;
+            memcpy(b->split[p]->attachments, passes[p], sizeof passes[p]);
+            b->split[p]->key = blend_attachment_key(b->split[p]->attachments, desc.AlphaToCoverageEnable);
+        }
+        static std::atomic<unsigned> noted{0};
+        if (noted.fetch_add(1, std::memory_order_relaxed) < 8) {
+            const auto& a = b->attachments[0];
+            log("RDVK_DUAL_SOURCE color %d,%d op %d alpha %d,%d op %d mask %x -> passes %u,%u tile=%u", int(a.srcColorBlendFactor),
+                int(a.dstColorBlendFactor), int(a.colorBlendOp), int(a.srcAlphaBlendFactor), int(a.dstAlphaBlendFactor), int(a.alphaBlendOp),
+                a.colorWriteMask, unsigned(dual_pass_of(passes[0])), unsigned(dual_pass_of(passes[1])),
+                b->tile ? unsigned(dual_pass_of(b->tile->attachments)) : 0u);
+        }
+    }
+    b->key = blend_attachment_key(b->attachments, desc.AlphaToCoverageEnable, b->split[0] != nullptr);
     *out = b;
     return d3d::HR_S_OK;
 }

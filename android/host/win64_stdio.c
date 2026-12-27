@@ -4,6 +4,7 @@
 #include "win64.h"
 #if !defined(_MSC_VER)
 #include "win64_kernel.h"
+#include "prey_playtest.h"
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -19,6 +20,9 @@
 #include <string.h>
 #if defined(_MSC_VER)
 #include <windows.h>
+#define prey_pt_fread_on() 0
+#define prey_pt_now() 0
+#define prey_pt_fread(pack,bytes,ns) ((void)0)
 #else
 #include <pthread.h>
 #include <stdatomic.h>
@@ -52,6 +56,8 @@ typedef struct {
 } file_state;
 static guest_file dynamic_files[509];
 static file_state file_states[512];
+/* Base name of an open *.pak, else empty: its freads are counted for PREY_HITCH. */
+static char pack_names[512][48];
 #if defined(_MSC_VER)
 static SRWLOCK registry_mutex=SRWLOCK_INIT;
 static CONDITION_VARIABLE registry_changed=CONDITION_VARIABLE_INIT;
@@ -127,6 +133,19 @@ static void unbuffered_check(guest_file *stream) {
     if (stream->base || stream->ptr || stream->count>0) stdio_stop("guest buffering is not implemented");
     stream->count=0;
 }
+static void note_pack(const file_state *s,uint64_t path,int wide) {
+    char *out=pack_names[s-file_states],tail[4]={0};size_t n=0;
+    for(size_t i=0;i<4096;++i){
+        uint16_t ch=0;
+        if(wide)memcpy(&ch,win64_pointer(path+i*2,2,0),2);else ch=*(const unsigned char *)win64_pointer(path+i,1,0);
+        if(!ch)break;
+        char a=ch<128?(char)ch:'?';
+        if(a=='/'||a=='\\'){n=0;continue;}
+        if(n<sizeof *pack_names-1)out[n++]=a;
+        memmove(tail,tail+1,3);tail[3]=a>='A'&&a<='Z'?(char)(a-'A'+'a'):a;
+    }
+    out[memcmp(tail,".pak",4)?0:n]=0;
+}
 static int stream_open(CPU *c){
     uint64_t output=win64_argument(c,0),path=win64_argument(c,1),mode=win64_argument(c,2),zero=0;
     if(!output){win64_stdio_set_errno(22);stdio_stop("NULL FILE output invalid-parameter callback unsupported");}
@@ -156,6 +175,7 @@ static int stream_open(CPU *c){
     if(result){s->state=0;registry_unlock();win64_stdio_set_errno(result);c->rax=(uint32_t)result;return 1;}
     if(!s->registered){win64_region_add((uintptr_t)s->guest,sizeof(*s->guest),0);win64_region_add((uintptr_t)&s->guest->base,24,1);s->registered=1;}
     *s->guest=(guest_file){UINT64_C(0x4650535444494f31),(uint32_t)(s-file_states),0,0,0,0,0};
+    note_pack(s,path,1);
     s->native=native;s->token=token;s->readable=kind=='r';s->state=1;uint64_t guest=(uintptr_t)s->guest;
     registry_unlock();memcpy(win64_pointer(output,8,1),&guest,8);c->rax=0;return 1;
 }
@@ -275,6 +295,7 @@ static int stream_fopen(CPU *c,int wide) {
         s->state=0;registry_unlock();win64_stdio_set_errno(result);c->rax=0;return 1;}
     if(!s->registered){win64_region_add((uintptr_t)s->guest,sizeof(*s->guest),0);win64_region_add((uintptr_t)&s->guest->base,24,1);s->registered=1;}
     *s->guest=(guest_file){UINT64_C(0x4650535444494f31),(uint32_t)(s-file_states),0,0,0,0,0};
+    note_pack(s,path,wide);
     s->native=native;s->token=token;s->readable=append>1||writing!=1;s->state=1;c->rax=(uintptr_t)s->guest;registry_unlock();
     if(wide)note_wide_bank(path,0);
     else note_narrow_bank(path,0);
@@ -418,8 +439,10 @@ static int stream_call(CPU *c,const char *name) {
         file_state *s=stream_acquire(handle);FILE *stream=s->native;
         void *buffer=win64_pointer(data,bytes,reading);
         stream_lock(stream);unbuffered_check(s->guest);
+        const char *pack=pack_names[s-file_states];uint64_t from=reading&&*pack&&prey_pt_fread_on()?prey_pt_now():0;
         size_t result=reading?fread(buffer,(size_t)size,(size_t)count,stream):fwrite(buffer,(size_t)size,(size_t)count,stream);
         if (result<count && ferror(stream)&&(!reading||s->readable)) win64_stdio_set_errno(errno);
+        if (from) prey_pt_fread(pack,(uint64_t)result*size,prey_pt_now()-from);
         stream_unlock(stream);stream_release(s);c->rax=result;return 1;
     }
     if (!strcmp(name,"ungetc") || !strcmp(name,"fputc") || !strcmp(name,"putc") || !strcmp(name,"fputs")) {
@@ -643,6 +666,9 @@ static output render(const char *format,uint64_t va,uint64_t options,uint32_t mx
             else if(s.length==L_H)bits=(s.type=='d'||s.type=='i')?(uint64_t)(int64_t)(int16_t)bits:(uint16_t)bits;
             else if(!wide)bits=(s.type=='d'||s.type=='i')?(uint64_t)(int64_t)(int32_t)bits:(uint32_t)bits;
             native_spec(native,s,1,1);
+            char small[48];     /* nearly every number fits: formatted once, no allocation */
+            if(s.type=='d'||s.type=='i')n=snprintf(small,sizeof(small),native,(long long)(int64_t)bits);else n=snprintf(small,sizeof(small),native,(unsigned long long)bits);
+            if(n>=0&&n<(int)sizeof(small)){append(&o,small,(size_t)n);continue;}
             if(s.type=='d'||s.type=='i')n=snprintf(NULL,0,native,(long long)(int64_t)bits);else n=snprintf(NULL,0,native,(unsigned long long)bits);
             if(n<0||n>(int)OUTPUT_LIMIT)stdio_stop("native integer format failed");text=(char*)malloc((size_t)n+1);if(!text)stdio_stop("integer allocation failed");
             if(s.type=='d'||s.type=='i')snprintf(text,(size_t)n+1,native,(long long)(int64_t)bits);else snprintf(text,(size_t)n+1,native,(unsigned long long)bits);
@@ -666,6 +692,11 @@ static output render(const char *format,uint64_t va,uint64_t options,uint32_t mx
                 snprintf(text,(size_t)n+1,native,utf);free(owned);
                 static int logged;if(!wide_log_mute&&logged<8){fprintf(stderr,"STDIO_WIDE text=%.96s\n",text);++logged;}
             }else{
+            if(s.type=='s'&&s.precision<0&&!s.width&&!s.left&&!s.plus&&!s.space&&!s.alternate&&!s.zero&&bits) {  /* a plain %s is a copy */
+                const char *str=win64_string_a(bits);size_t length=strlen(str);
+                if(length>OUTPUT_LIMIT)stdio_stop("native string format failed");
+                append(&o,str,length);continue;
+            }
             native_spec(native,s,0,1);
             if(s.type=='s') { if(secure&&!bits)stdio_stop("secure printf null string invalid-parameter callback unsupported");const char *str=guest_string(bits,s.precision);n=snprintf(NULL,0,native,str); }
             else n=snprintf(NULL,0,native,(int)(uint8_t)bits);
@@ -711,6 +742,23 @@ static int format_buffer(CPU *c,uint64_t options,uint64_t buffer,uint64_t capaci
         if(!(options&2)&&(out.truncated||n>=capacity))result=-2;
     }
     free(out.bytes);return result;
+}
+/* The formatted prints of the UCRT (chain step 24) without the walk through the stream and format names.  The
+ * first call of each went through win64_stdio_call, so files_init() has run. */
+static int common_print(CPU *c,int secure,int counted) {
+    uint64_t options=win64_argument(c,0),buffer=win64_argument(c,1),capacity=win64_argument(c,2),max_count=UINT64_MAX;
+    unsigned f=counted?4:3;if(counted)max_count=win64_argument(c,3);
+    uint64_t format=win64_argument(c,f),locale=win64_argument(c,f+1),va=win64_argument(c,f+2);
+    c->rax=(uint32_t)format_buffer(c,options,buffer,capacity,max_count,format,locale,va,secure,counted);return 1;
+}
+static int fast_vsprintf(CPU *c) {return common_print(c,0,0);}
+static int fast_vsprintf_s(CPU *c) {return common_print(c,1,0);}
+static int fast_vsnprintf_s(CPU *c) {return common_print(c,1,1);}
+int (*win64_stdio_fast_import(const char *name))(CPU *) {
+    if(!strcmp(name,"__stdio_common_vsprintf"))return fast_vsprintf;
+    if(!strcmp(name,"__stdio_common_vsprintf_s"))return fast_vsprintf_s;
+    if(!strcmp(name,"__stdio_common_vsnprintf_s"))return fast_vsnprintf_s;
+    return NULL;
 }
 int win64_stdio_call(CPU *c,const char *name) {
     files_init();

@@ -380,24 +380,17 @@ bool context_call_inner(CPU* c, unsigned slot) {
     case 4: c->rax = HR_DXGI_NOT_FOUND; return true;
     case 5: case 6: c->rax = HR_S_OK; return true;
     case 7: case 16: case 22: case 62: case 66: case 71: {  /* *SetConstantBuffers(start, count, buffers) */
-        Stage st = context_stage_of(slot);
-        uint32_t start = uint32_t(arg(c, 1)), n = uint32_t(arg(c, 2));
-        uint64_t list = arg(c, 3);
-        for (uint32_t i = 0; i < n; ++i) g_ctx.set_constant_buffer(st, start + i, list ? as<Buffer>(rd64(list + 8 * i)) : nullptr);
+        g_ctx.bind_constant_buffers(context_stage_of(slot), uint32_t(arg(c, 1)), uint32_t(arg(c, 2)), arg(c, 3));
         return true;
     }
     case 8: case 25: case 31: case 59: case 63: case 67: {  /* *SetShaderResources */
         Stage st = slot == 8 ? PS : slot == 25 ? VS : slot == 31 ? GS : slot == 59 ? HS : slot == 63 ? DS : CS;
-        uint32_t start = uint32_t(arg(c, 1)), n = uint32_t(arg(c, 2));
-        uint64_t list = arg(c, 3);
-        for (uint32_t i = 0; i < n; ++i) g_ctx.set_srv(st, start + i, list ? as<View>(rd64(list + 8 * i)) : nullptr);
+        g_ctx.bind_srvs(st, uint32_t(arg(c, 1)), uint32_t(arg(c, 2)), arg(c, 3));
         return true;
     }
     case 10: case 26: case 32: case 61: case 65: case 70: {  /* *SetSamplers */
         Stage st = slot == 10 ? PS : slot == 26 ? VS : slot == 32 ? GS : slot == 61 ? HS : slot == 65 ? DS : CS;
-        uint32_t start = uint32_t(arg(c, 1)), n = uint32_t(arg(c, 2));
-        uint64_t list = arg(c, 3);
-        for (uint32_t i = 0; i < n; ++i) g_ctx.set_sampler(st, start + i, list ? as<Sampler>(rd64(list + 8 * i)) : nullptr);
+        g_ctx.bind_samplers(st, uint32_t(arg(c, 1)), uint32_t(arg(c, 2)), arg(c, 3));
         return true;
     }
     case 9: case 11: case 23: case 60: case 64: case 69: {  /* *SetShader(shader, instances, count) */

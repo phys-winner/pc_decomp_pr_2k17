@@ -69,6 +69,10 @@ final class StoredArchive {
     /** prefix ("" or "Folder/") goes before every indexed path: a standalone edition archive is
      *  indexed as the edition's subfolder of the game root (needed still applies below root). */
     static Plan plan(Zip zip, String root, List<Glob> needed, String prefix) throws IOException {
+        return plan(zip, root, needed, prefix, null);
+    }
+
+    static Plan plan(Zip zip, String root, List<Glob> needed, String prefix, Spec.Part part) throws IOException {
         List<Item> items = new ArrayList<>();
         for (Zip.Entry e : zip.entries) {
             if (e.directory() || !e.name.regionMatches(true, 0, root, 0, root.length())) continue;
@@ -78,7 +82,9 @@ final class StoredArchive {
             if (e.encrypted()) throw new Failure(Failure.ENCRYPTED, e.name);
             if (!Zip.supported(e.method)) throw new Failure(Failure.METHOD, Zip.methodName(e.method));
             boolean stored = e.method == Zip.STORED && e.packedSize == e.size;
-            items.add(new Item(prefix + path, e, stored ? zip.dataOffset(e) : -1));
+            String name = prefix + path;
+            if (!stored && part != null) name = Pinned.sidecarPath(part, name);
+            items.add(new Item(name, e, stored ? zip.dataOffset(e) : -1));
         }
         if (items.isEmpty()) throw new Failure(Failure.NOT_FOUND, root);
         Collections.sort(items, (a, b) -> key(a.path).compareTo(key(b.path)));
@@ -113,6 +119,43 @@ final class StoredArchive {
             if (Long.reverseBytes(in.readLong()) != zip.length()) return false;
             byte[] fingerprint = new byte[32]; in.readFully(fingerprint);
             return java.util.Arrays.equals(fingerprint, fingerprint(zip));
+        }
+    }
+
+    /** One indexed file: where its bytes lie in the archive, or that it was unpacked beside it. */
+    static final class Located {
+        final String fingerprint;
+        final long offset, size, crc;
+        final boolean sidecar;
+
+        Located(String fingerprint, long offset, long size, long crc, boolean sidecar) {
+            this.fingerprint = fingerprint;
+            this.offset = offset;
+            this.size = size;
+            this.crc = crc;
+            this.sidecar = sidecar;
+        }
+    }
+
+    /** The index's record of a path (ignoring case); null when it has none. */
+    static Located locate(File index, String path) throws IOException {
+        try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(new java.io.FileInputStream(index)))) {
+            if (in.readInt() != 0x5a4d4931) throw new IOException("not an archive index: " + index);
+            long count = Integer.toUnsignedLong(Integer.reverseBytes(in.readInt()));
+            in.readLong();
+            byte[] fingerprint = new byte[32];
+            in.readFully(fingerprint);
+            for (long i = 0; i < count; ++i) {
+                long offset = Long.reverseBytes(in.readLong()), size = Long.reverseBytes(in.readLong());
+                long crc = Integer.toUnsignedLong(Integer.reverseBytes(in.readInt()));
+                int flags = Integer.reverseBytes(in.readInt());
+                in.readLong();
+                byte[] name = new byte[in.readUnsignedByte() | (in.readUnsignedByte() << 8)];
+                in.readFully(name);
+                if (key(new String(name, StandardCharsets.UTF_8)).equals(key(path)))
+                    return new Located(Pinned.hex(fingerprint), offset, size, crc, (flags & SIDECAR) != 0);
+            }
+            return null;
         }
     }
 

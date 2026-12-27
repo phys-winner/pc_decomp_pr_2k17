@@ -31,8 +31,10 @@ def test_exit_ack_follows_successful_flushes(tmp_path):
 #include <assert.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <string.h>
 #include <setjmp.h>
-static jmp_buf done;static int order,fail,exit_code;
+static jmp_buf done;static int order,fail,exit_code,reported;
 struct stat {int st_mode;};
 #define STDERR_FILENO 2
 #define S_ISREG(x) ((x)==1)
@@ -40,12 +42,13 @@ static int frostpunk_android_prepare_exit(void){assert(order++==0);return fail==
 static int flush(void *p){assert(order++==1);return fail==2?-1:0;}
 static int fstat(int fd,struct stat *s){assert(order++==2);s->st_mode=1;return 0;}
 static int fsync(int fd){assert(order++==3);return fail==3?-1:0;}
+static void prey_start_stopped(const char *reason){assert(order==4);assert(strstr(reason,fail?"code 74":"code 0"));++reported;}
 static void frostpunk_android_exiting(uint32_t code){assert(order++==4);assert(code==(fail?74:0));}
 static _Noreturn void end(int code){exit_code=code;longjmp(done,1);}
 #define fflush flush
 #define _exit end
 '''+body+r'''
-int main(void){for(fail=0;fail<=3;++fail){order=0;if(!setjmp(done))prey_process_exit(0);assert(order==5&&exit_code==(fail?74:0));}}
+int main(void){for(fail=0;fail<=3;++fail){order=0;if(!setjmp(done))prey_process_exit(0);assert(order==5&&exit_code==(fail?74:0));}assert(reported==4);}
 ''')
     imports=(ROOT/'android/host/win64.c').read_text()
     assert imports.count('if(prey_process_exit)prey_process_exit(code);')==2

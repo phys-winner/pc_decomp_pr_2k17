@@ -11,7 +11,8 @@
    the manifest markers expand.
 4. test_renderer_failure: the renderer failure policy (native/replacements/renderer_failure.h on the PC and
    for aarch64/armv7, the record round trip, the window rule, the next renderer, the launcher's offer);
-   test_texture_selection: the green "all supported" line and selective texture conversion.
+   test_texture_selection: the green "all supported" line and selective texture conversion;
+   test_pinned_version: another version of the game is named before Play (port.json "sha256").
 """
 import json
 import io
@@ -45,6 +46,7 @@ import test_driver_download
 import test_hyperos
 import test_renderer_failure
 import test_texture_selection
+import test_pinned_version
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -412,6 +414,7 @@ def main():
         ok &= test_gog_nomedia.check(ROOT, folder)
         ok &= test_renderer_failure.check(ROOT, folder)
         ok &= test_texture_selection.check(ROOT, folder)
+        ok &= test_pinned_version.check(ROOT, folder)
         ok &= native_checks(folder)
         ok &= tool_checks(folder)
         asset_checks(folder)

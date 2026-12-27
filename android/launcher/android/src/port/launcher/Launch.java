@@ -202,7 +202,36 @@ public final class Launch {
         return "1".equals(State.get(activity, State.CHOICES, "intro." + distribution.id, distribution.introDefault ? "1" : "0"));
     }
 
-    private boolean archiveUnavailable;
+    /** A native host that calls prepareArchives on its worker before the first game file access. */
+    public interface ArchiveWorker { }
+    private volatile boolean archiveUnavailable;
+    private boolean archivesPrepared;
+
+    public boolean prepareArchives() {
+        if (archiveUnavailable || archivesPrepared) return !archiveUnavailable;
+        archivesPrepared = true;
+        Properties session = GameAccess.snapshot(activity);
+        for (Spec.Part p : distribution.parts) {
+            String mount = session.getProperty("part." + p.id + ".source", "");
+            if (mount.isEmpty()) continue;
+            File index = new File(session.getProperty("part." + p.id + ".index"));
+            File root = new File(session.getProperty("part." + p.id + ".root"));
+            try (android.os.ParcelFileDescriptor fd = Install.openArchive(activity, mount)) {
+                if (!index.isFile() || !Storage.seekable(fd) || !Install.archiveMatches(fd, index)
+                        || !Install.mountedPresent(Install.editionPart(p, session.getProperty("edition"), false), root, index)) {
+                    archiveUnavailable = true;
+                    return false;
+                }
+                // Native zipmount owns this exact validated descriptor until process exit.
+                set("PORT_MOUNT_FD_" + p.id.toUpperCase(Locale.ROOT), Integer.toString(fd.detachFd()));
+            } catch (java.io.IOException | RuntimeException e) {
+                archiveUnavailable = true;
+                android.util.Log.w("Launcher", "archive " + mount + ": " + e);
+                return false;
+            }
+        }
+        return true;
+    }
 
     /** PORT_* variables for the game's native code (native/port_env.h): no JNI names involved. */
     private void environment() {
@@ -223,25 +252,12 @@ public final class Launch {
             set("PORT_PART_" + p.id.toUpperCase(Locale.ROOT), folder.getAbsolutePath());
             String mount = session.getProperty("part."+p.id+".source", "");
             String id = p.id.toUpperCase(Locale.ROOT);
-            set("PORT_MOUNT_" + id, "");
+            String index = session.getProperty("part." + p.id + ".index", "");
+            if (!mount.isEmpty() && index.isEmpty()) archiveUnavailable = true;
+            set("PORT_MOUNT_" + id, mount.isEmpty() ? "" : index);
             set("PORT_MOUNT_FD_" + id, "");
-            if (!mount.isEmpty()) {
-                /* The archive's descriptor, opened here and left open for the process: the game's file
-                   layer (native/zipmount.c) reads it in place, whatever provider the archive came from. */
-                File index = new File(session.getProperty("part."+p.id+".index"));
-                try (android.os.ParcelFileDescriptor fd = Install.openArchive(activity, mount)) {
-                    if (!index.isFile() || !Storage.seekable(fd) || !Install.archiveMatches(fd,index)) {
-                        archiveUnavailable = true;
-                        continue;
-                    }
-                    set("PORT_MOUNT_" + id, index.getAbsolutePath());
-                    set("PORT_MOUNT_FD_" + id, Integer.toString(fd.detachFd()));
-                } catch (java.io.IOException | RuntimeException e) {
-                    archiveUnavailable = true;
-                    android.util.Log.w("Launcher", "archive " + mount + ": " + e);
-                }
-            }
         }
+        if (!(activity instanceof ArchiveWorker)) prepareArchives();
         for (Spec.Option o : spec.options(distribution.id))
             set("PORT_OPTION_" + o.key.toUpperCase(Locale.ROOT), option(o.key));
         if (spec.separateTextureCache) {
@@ -316,6 +332,73 @@ public final class Launch {
      *  The renderer is not blamed for it. */
     public void failed(String reason) { recordFailure(State.folder(activity), distribution.id, reason); }
 
+    /** The game's native code cannot start with what it found, before its first picture: the reason on the
+     *  distribution's card as failed() puts it, in the launcher, which opens in the game's place; the game's
+     *  process ends. Any thread; it does not return. */
+    public void refused(String reason) {
+        boolean saved = recordFailure(State.folder(activity), distribution.id, reason);
+        leave(activity, distribution, saved ? null : reason);
+    }
+
+    /** refused, for a start without attach (a tool's am start, or records that were unavailable). The record there
+     *  is an earlier start's, which may have shown its picture, so this start gets its own. */
+    public static void refused(Activity activity, String reason) {
+        Spec.Distribution d = distributionOf(activity, Spec.get(activity));
+        File dir = State.folder(activity);
+        boolean saved = false;
+        try {
+            recordStart(dir, d.id, build(activity), null);
+            State.put(activity, State.launch(d.id), "edition", Install.selectedEdition(activity));
+            saved = recordFailure(dir, d.id, reason);
+        } catch (IllegalStateException e) {
+            Work.warn("cannot preserve the previous launch: " + e, e);
+        }
+        leave(activity, d, saved ? null : reason);
+    }
+
+    /** After attach failed. A start that the launcher reserved for a process which has ended: Android brings the
+     *  game back from the recent apps with its old intent (it was killed for memory, say). Without the
+     *  reservation the game has neither its files nor its options, so the launcher opens in its place and the
+     *  process ends. Returns for a tool's start, which has no reservation. */
+    public static void reopen(Activity activity) {
+        Intent intent = activity.getIntent();
+        if (intent == null || intent.getStringExtra(GameAccess.EXTRA) == null) return;
+        android.util.Log.w("Launcher", "the game's earlier process has ended: the launcher opens");
+        leave(activity, distributionOf(activity, Spec.get(activity)));
+    }
+
+    private static void leave(Activity activity, Spec.Distribution d) {
+        openLauncher(activity, d.id);
+        activity.finish();
+        android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
+    /* The launch record can be on a full or read-only volume. Carry just this refusal to the
+     * returning launcher, scoped to this start, without needing another file on that volume. */
+    private static final String EXTRA_FAILURE = "launcher.failure";
+
+    private static void leave(Activity activity, Spec.Distribution d, String unsaved) {
+        if (unsaved == null) { leave(activity, d); return; }
+        Properties launch = diagnosticRecord(activity, d);
+        activity.startActivity(new Intent(activity, LauncherActivity.class)
+            .putExtra(EXTRA_FAILURE + ".session", State.read(State.privateFolder(activity), GameAccess.SESSION).getProperty("token", ""))
+            .putExtra(LauncherActivity.EXTRA_SHOW, true).putExtra(EXTRA_DISTRIBUTION, d.id)
+            .putExtra(EXTRA_FAILURE, unsaved.substring(0, Math.min(unsaved.length(), 512)))
+            .putExtra(EXTRA_FAILURE + ".edition", Install.selectedEdition(activity))
+            .putExtra(EXTRA_FAILURE + ".time", launch.getProperty("time", ""))
+            .putExtra(EXTRA_FAILURE + ".build", build(activity))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK));
+        activity.finish();
+        android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
+    /** The launcher's words for a game file of another version (port.json "sha256"), for a game whose own
+     *  check found one that the launcher could not read or took for the right one: its next scan reads it anew. */
+    public static String wrongVersion(Context context, String file) {
+        Pinned.forget(State.privateFolder(context));
+        return Texts.fmt(context, Texts.WRONG_VERSION, file);
+    }
+
     public void storageFailed(String reason) { recordFailure(State.folder(activity), distribution.id, reason, true); }
 
     /** The selected renderer failed (owner's decision of 24 November 2026; RendererFailure): it did not start
@@ -343,9 +426,7 @@ public final class Launch {
         } catch (java.io.IOException e) {
             android.util.Log.w("Launcher", "renderer failure record: " + e);
         }
-        openLauncher(activity, d.id);
-        activity.finish();
-        android.os.Process.killProcess(android.os.Process.myPid());
+        leave(activity, d);
     }
 
     /** rendererFailed for this activity. */
@@ -361,13 +442,13 @@ public final class Launch {
         });
     }
 
-    static void recordFailure(File dir, String distribution, String reason) {
-        recordFailure(dir, distribution, reason, false);
+    static boolean recordFailure(File dir, String distribution, String reason) {
+        return recordFailure(dir, distribution, reason, false);
     }
 
-    private static void recordFailure(File dir, String distribution, String reason, boolean storage) {
+    private static boolean recordFailure(File dir, String distribution, String reason, boolean storage) {
         String text = reason == null || reason.trim().isEmpty() ? "?" : reason.trim().replace('\n', ' ');
-        State.update(dir, State.launch(distribution), values -> {
+        return State.update(dir, State.launch(distribution), values -> {
             values.setProperty("failed", text);
             values.setProperty("failedTime", Long.toString(System.currentTimeMillis()));
             if (storage) values.setProperty("storageFailure", "1");
@@ -379,9 +460,7 @@ public final class Launch {
     public void exited(int code) {
         State.put(activity, State.launch(distribution.id), "exit", Integer.toString(code));
         if (code != 0) return;
-        openLauncher(activity, distribution.id);
-        activity.finish();
-        android.os.Process.killProcess(android.os.Process.myPid());
+        leave(activity, distribution);
     }
 
     /** For a game whose native code ends its process itself right after telling Java (a JNI exit
@@ -556,7 +635,21 @@ public final class Launch {
 
     /** Why the game refused the last start of this build, in its own words; null if it did not. */
     static String refusal(Context context, Spec.Distribution d) {
-        return refusal(diagnosticRecord(context, d), build(context));
+        Properties launch = diagnosticRecord(context, d);
+        String current = build(context);
+        if (context instanceof Activity) {
+            Intent intent = ((Activity) context).getIntent();
+            if (intent != null && d.id.equals(intent.getStringExtra(EXTRA_DISTRIBUTION))
+                    && current.equals(intent.getStringExtra(EXTRA_FAILURE + ".build"))
+                    && State.read(State.privateFolder(context), GameAccess.SESSION).getProperty("token", "")
+                        .equals(intent.getStringExtra(EXTRA_FAILURE + ".session"))
+                    && Install.selectedEdition(context).equals(intent.getStringExtra(EXTRA_FAILURE + ".edition"))
+                    && launch.getProperty("time", "").equals(intent.getStringExtra(EXTRA_FAILURE + ".time"))) {
+                String reason = intent.getStringExtra(EXTRA_FAILURE);
+                if (reason != null && !reason.isEmpty() && reason.length() <= 512) return reason;
+            }
+        }
+        return refusal(launch, current);
     }
 
     static String refusal(Properties launch, String build) {
@@ -611,7 +704,6 @@ public final class Launch {
             String edition=Install.selectedEdition(launcher); Properties snapshot=new Properties();
             snapshot.setProperty("edition",edition);
             for(Spec.Part p:d.parts) {
-                if(!Install.editionAvailable(launcher,Spec.get(launcher),d,p,edition))throw new IllegalStateException("Game files changed before launch");
                 Install.Resolution resolved=Install.snapshotResolution(launcher,Spec.get(launcher),d,p,edition);
                 snapshot.setProperty("part."+p.id+".root",resolved.root.getAbsolutePath());
                 snapshot.setProperty("part."+p.id+".source",resolved.source);
@@ -693,6 +785,33 @@ public final class Launch {
         }
     }
 
+    /** Whether the player closed this start's process: swiped from the recent apps or stopped in the settings (Android 11+). */
+    static boolean closedByPlayer(Context context, Spec.Distribution d, Properties launch) {
+        ApplicationExitInfo exit = recentExit(context, d, launch);
+        return exit != null && CrashEvidence.userRemovedTask(exit);
+    }
+
+    static boolean lowMemory(Context context, Spec.Distribution d, Properties launch) {
+        ApplicationExitInfo exit = recentExit(context, d, launch);
+        return exit != null && exit.getReason() == ApplicationExitInfo.REASON_LOW_MEMORY;
+    }
+
+    private static ApplicationExitInfo recentExit(Context context, Spec.Distribution d, Properties launch) {
+        long started = State.getLong(launch, "time", 0), pid = State.getLong(launch, "pid", 0);
+        String gameProcess = launch.getProperty("process", process(context, d));
+        if (Build.VERSION.SDK_INT < 30 || started <= 0 || pid <= 0 || gameProcess == null) return null;
+        ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+        try {
+            for (ApplicationExitInfo exit : manager.getHistoricalProcessExitReasons(context.getPackageName(), (int) pid, 16)) {
+                if (exit.getTimestamp() < started) break;
+                if (gameProcess.equals(exit.getProcessName())) return exit;
+            }
+        } catch (RuntimeException e) {
+            android.util.Log.w("Launcher", "exit reasons: " + e);
+        }
+        return null;
+    }
+
     /** How Android saw the game's last process end (Android 11+), for the launcher's note. */
     static String lastExit(Context context, Spec.Distribution d) {
         Properties launch = diagnosticRecord(context, d);
@@ -701,7 +820,7 @@ public final class Launch {
         /* The game stopped because its renderer failed (Launch.rendererFailed, renderer_failure.h): that cause,
            told apart from crashes, whether or not it is inside the rules of the launcher's offer. */
         RendererFailure failure = RendererFailure.last(State.folder(context), diagnostic, launch, build(context), false, 0);
-        if (failure != null) return failure.summary();
+        if (failure != null && !lowMemory(context, d, launch)) return failure.summary();
         String code = launch.getProperty("exit");
         if (code != null) return "0".equals(code) ? null : "exit " + code;
         String javaCrash = launch.getProperty("javaCrash");

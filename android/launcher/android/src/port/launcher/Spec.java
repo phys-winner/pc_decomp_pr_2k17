@@ -29,6 +29,8 @@ final class Spec {
         boolean fixed, mount;
         List<String> required = new ArrayList<>();
         Map<String, List<String>> requiredByEdition = new LinkedHashMap<>();
+        /* Required files the port works with in one version only, by their SHA-256 (Pinned). */
+        final Map<String, String> sha256 = new LinkedHashMap<>();
         String importSubfolder = "", importEdition = "";
         List<Glob> needed = new ArrayList<>();
         Map<String, Object> userFolders = new LinkedHashMap<>();
@@ -289,6 +291,11 @@ final class Spec {
                     part.requiredByEdition.put(edition, paths);
                 }
                 if (part.required.isEmpty()) throw new JSONException(dist.id + "/" + part.id + ": required is empty");
+                JSONObject pins = p.optJSONObject("sha256");
+                if (pins != null) for (Iterator<String> it = pins.keys(); it.hasNext();) {
+                    String path = it.next();
+                    part.sha256.put(path, pins.getString(path));
+                }
                 part.marker = p.optString("marker", part.required.get(0));
                 List<String> needed = new ArrayList<>();
                 strings(p.optJSONArray("needed"), needed);

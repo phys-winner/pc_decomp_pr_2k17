@@ -193,6 +193,7 @@ View* Context::ui_depth_view(SwapChainObject* s, View* source) {
         if (!view) { release(image); return nullptr; }
         add_ref(source->texture);
         source->texture->ui_depth_owner = s;
+        changed_spaces |= all_stage_cb << 2;   /* prepare_draw: from now on ui_read looks at it for every draw */
         s->ui_depths.push_back({source->texture,image,view,initialized,ui_blit_supported(source->texture,image),synced}); entry = &s->ui_depths.back();
     }
     bool can_copy = entry->can_blit;

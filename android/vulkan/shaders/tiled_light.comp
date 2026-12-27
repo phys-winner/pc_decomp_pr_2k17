@@ -1,0 +1,468 @@
+/* Deferred light accumulation of one screen: every 8x8 tile has a bit mask of the lights that can reach it, every pixel
+ * adds up reflection probes, ambient lights and direct lights and writes the lit colour.
+ *
+ * Replaces the game's compute shaders 5217923f7ce510e0 and, with SKIN, 2288b5fdd3cc0304,
+ * or with SCENE_SELECTION, 8c98b131ae35f9f5 (lib/tile_light.h). Bindings,
+ * inputs and formulas are the same and so is the picture, bit by bit; the order of the work is not:
+ *  - each pixel walks the bits of its tile's mask, so there is no shared list to build and no barrier to wait at;
+ *  - a light is left at the first test that makes its share zero (volume, range, cube face, facing, mask, shadow);
+ *  - values needed only at the end or on a rare path do not stay in registers across the light loops.
+ * tools/build_rdvk.py builds it without the optimiser: folding constants changes the last bits.
+ *
+ *  SKIN       adds screen-space reflections (t6) and the diffuse light of skin as a second output (u1)
+ *  SCENE_SELECTION  scene-mask selection of 8c98b131ae35f9f5 (t13, light vector 12.x)
+ *  T23_TEXEL  t23 is a texel buffer, not a storage buffer (GPUs whose storage offsets need 16 bytes or more)
+ */
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 813, std140) uniform CB13 { vec4 v[28]; } cb13;
+layout(set = 0, binding = 811, std140) uniform CB11 { vec4 v[4096]; } cb11;
+layout(set = 0, binding = 800, std140) uniform CB0 { vec4 v[4]; } cb0;
+layout(set = 0, binding = 816) uniform sampler s0;
+layout(set = 0, binding = 831) uniform sampler s15;
+layout(set = 0, binding = 832) uniform texture2D t0;          // linear depth
+layout(set = 0, binding = 833) uniform texture2D t1;          // normal, material type in w
+layout(set = 0, binding = 834) uniform texture2D t2;          // gloss, specular Y, chroma
+layout(set = 0, binding = 835) uniform texture2D t3;          // albedo
+layout(set = 0, binding = 836) uniform texture2DArray t4;     // shadow mask
+layout(set = 0, binding = 837) uniform texture2D t5;          // bent normal, occlusion
+#ifdef SKIN
+layout(set = 0, binding = 838) uniform texture2D t6;          // screen-space reflection, weight in w
+layout(set = 0, binding = 1089) uniform writeonly image2D u1;
+#endif
+layout(set = 0, binding = 839) uniform texture2D t7;          // environment BRDF
+layout(set = 0, binding = 840) uniform texture2D t8;          // clip volume index, blend
+layout(set = 0, binding = 841) uniform texture2D t9;          // AO colour bleed
+layout(set = 0, binding = 844) uniform texture2D t12;         // caustics
+#ifdef SCENE_SELECTION
+layout(set = 0, binding = 845) uniform texture2D t13;         // scene mask depth
+float scene_delta;
+#define LIGHT_PARAM uint i,   // visibility() needs the light itself; without it the other forms keep their bytes
+#define LIGHT_ARG i,
+#else
+#define LIGHT_PARAM
+#define LIGHT_ARG
+#endif
+layout(set = 0, binding = 849) uniform textureCubeArray t17;  // specular probes
+layout(set = 0, binding = 850) uniform textureCubeArray t18;  // diffuse probes
+layout(set = 0, binding = 851) uniform texture2DArray t19;    // spot masks
+layout(set = 0, binding = 854) uniform utextureBuffer t22;    // tile light mask, 8 words per tile
+#ifdef T23_TEXEL
+layout(set = 0, binding = 855) uniform utextureBuffer t23;
+#else
+layout(set = 0, binding = 855, std430) readonly buffer T23 { uint v[]; } t23;
+#endif
+layout(set = 0, binding = 862) uniform texture2DArray t30;    // coloured spot masks
+layout(set = 0, binding = 1088) uniform writeonly image2D u0;
+
+float sat(float x) { return clamp(x, 0.0, 1.0); }
+float dp3(vec3 a, vec3 b) { precise float r = fma(a.z, b.z, fma(a.y, b.y, a.x * b.x)); return r; }
+float dp4(vec4 a, vec4 b) { precise float r = fma(a.w, b.w, fma(a.z, b.z, fma(a.y, b.y, a.x * b.x))); return r; }
+float dp2(vec2 a, vec2 b) { precise float r = fma(a.y, b.y, a.x * b.x); return r; }
+#define U(x) floatBitsToUint(x)
+#define F(x) uintBitsToFloat(x)
+/* Light i, vector k: 0 type, shadow layer, texture slice, volume ids; 1 position, radius; 2 bulb and source size, has shadow;
+ * 3 colour, highlight factor; 4..7 projector rows or box axes and half size; 8, 9 corners of a probe's box. */
+#define L(i, k) cb11.v[(i) * 13u + (k)]
+#define EPS F(0x358637bdu)                            // 1e-6
+#define YCC vec3(1.0, F(0xbeb02de0u), F(0xbf36cf42u))
+#define LUM vec3(F(0x3e59b3d0u), F(0x3f371759u), F(0x3d93dd98u))
+
+uint mask_base;
+uvec2 mask_low;                                       // the first 64 lights, read together with the G-buffer
+uint mask_word(uint w) {
+    if (w < 2u) return w == 0u ? mask_low.x : mask_low.y;
+    return texelFetch(t22, int(mask_base + w)).x;
+}
+/* The lights [first, last) of this tile in ascending order. All pixels of a tile take the same path here. */
+#define FOR_LIGHTS(first, last, more)                                                   \
+    for (uint w_ = (first) >> 5; w_ < ((last) + 31u) >> 5; ++w_) {                      \
+        uint bits_ = mask_word(w_);                                                     \
+        if (w_ == (first) >> 5) bits_ &= 0xffffffffu << ((first) & 31u);                \
+        if (w_ == (last) >> 5) bits_ &= (1u << ((last) & 31u)) - 1u;                    \
+        while (bits_ != 0u && (more)) {                                                 \
+            const uint i = (w_ << 5) + uint(findLSB(bits_));                            \
+            bits_ &= bits_ - 1u;
+#define END_LIGHTS }}
+
+/* Clip volumes: weight of a light with the volume ids of `ids` for a pixel in volume `cv`. */
+float visibility(LIGHT_PARAM uint ids, uint cv, uint info, float blend) {
+#ifdef SCENE_SELECTION
+    // Scene 1 ignores clip volumes; scene 0 does so only behind the scene-mask depth.
+    const float selection = L(i, 12u).x;
+    if (selection == 1.0 || (scene_delta > 0.0 && selection == 0.0)) return 1.0;
+#endif
+    const uint id = ids & 255u;
+    if (id == 255u) return 1.0;
+    if ((info & 8u) != 0u) {
+        if ((info >> 24) == id) return blend;
+        if (bitfieldExtract(info, 16, 8) == id) return 1.0 - blend;
+    }
+    return (cv == id || cv == (ids >> 16)) ? 1.0 : 0.0;
+}
+/* YCbCr of the square root of a colour */
+vec3 decode(float y, vec2 c) { return vec3(c.y * 1.402 + y, dp3(YCC, vec3(y, c)), c.x * 1.772 + y); }
+vec2 unpack_chroma(vec2 c) { return c * F(0x40008102u) + -1.0; }
+/* Nearest point of the rectangle (axes ay, az, half size e) to the shaded point, seen from it; toL = its centre. */
+vec3 nearest(vec3 toL, vec3 ax, vec3 ay, vec3 az, vec2 e) {
+    const vec3 q = dp3(ax, toL) * ax - toL;
+    const vec2 p = min(max(vec2(dp3(q, ay), dp3(q, az)), -e), e);
+    return toL + (ay * p.x + p.y * az);
+}
+
+void main() {
+    const uvec2 tile = gl_WorkGroupID.xy;
+    const ivec2 pix = ivec2(tile * 8u + gl_LocalInvocationID.xy);
+    /* The first pixel of the tile is inside exactly when any pixel is. */
+    const vec2 uv0 = (vec2(tile * 8u) + 0.5) * cb0.v[0].xy;
+    if (!(0.0 < uv0.x && uv0.x < 1.0 && 0.0 < uv0.y && uv0.y < 1.0)) return;
+    // CB11 declares 255 records. Clamp before adding so even corrupt counts cannot wrap.
+    const uint probes = min(U(cb0.v[2].w), 255u);
+    const uint ambients = probes + min(U(cb0.v[3].x), 255u - probes);
+    const uint all = ambients + min(U(cb0.v[3].y), 255u - ambients);
+    mask_base = (tile.y * U(cb0.v[0].z) + tile.x) << 3;
+    mask_low.x = texelFetch(t22, int(mask_base)).x;
+    mask_low.y = texelFetch(t22, int(mask_base + 1u)).x;
+
+    const float depth = texelFetch(t0, pix, 0).x;
+#ifdef SCENE_SELECTION
+    scene_delta = depth - texelFetch(t13, pix, 0).x;
+#endif
+    const vec4 g1 = texelFetch(t1, pix, 0);
+    const vec4 g2 = texelFetch(t2, pix, 0);
+    const vec4 g8 = texelFetch(t8, pix, 0);
+    const float gloss = g2.x;
+    const float mt = g1.w * 3.99609375;
+    const int material = int(floor(mt));                   // 1 translucent, 3 the player's weapon and hands
+    const bool translucent = material == 1;
+    const bool viewmodel = material == 3;
+    vec3 N = g1.xyz * 2.0 + -1.0;
+    N *= inversesqrt(dp3(N, N));
+    const vec3 view = vec3(depth * vec2(pix), depth);
+    const vec3 P = vec3(dp3(cb13.v[25].xyz, view), dp3(cb13.v[26].xyz, view), dp3(cb13.v[27].xyz, view));
+    const float invDist = inversesqrt(dp3(-P, -P));
+    const vec3 V = invDist * -P;
+    const float NV = dp3(V, N);
+    const vec3 cam = vec3(cb13.v[25].w, cb13.v[26].w, cb13.v[27].w);
+    const uint cv = uint(g8.x * 255.0);
+    const float blend = g8.y;
+#ifdef T23_TEXEL
+    const uint info = texelFetch(t23, int(cv & 63u)).x;
+#else
+    const uint info = t23.v[cv & 63u];
+#endif
+
+    // ---- reflection probes ----
+    vec3 diffuse = vec3(0.0), specular = vec3(0.0);
+    {
+        vec3 R;
+        {
+            float two = dp3(P, N);
+            two += two;
+            R = N * -two + P;
+            R *= inversesqrt(dp3(R, R));
+        }
+        const float mip = -gloss * 6.0 + 6.0;
+        if (viewmodel) {
+            diffuse = textureLod(samplerCubeArray(t18, s15), vec4(N, 64.0), 0.0).xyz;
+            specular = textureLod(samplerCubeArray(t17, s15), vec4(R, 64.0), mip).xyz;
+        } else {
+            float covered = 0.0;
+            FOR_LIGHTS(0u, probes, covered < 1.0)
+                const uvec4 head = U(L(i, 0u));
+#ifdef SCENE_SELECTION
+                if (!(scene_delta * L(i, 12u).x >= 0.0)) continue;
+#endif
+                const float vis = visibility(LIGHT_ARG head.w, cv, info, blend);
+                if (!(vis > 0.0)) continue;
+                const vec3 centre = L(i, 1u).xyz - cam;
+                const vec3 d = centre - P;
+                const vec3 b = vec3(dp3(L(i, 4u).xyz, d), dp3(L(i, 5u).xyz, d), dp3(L(i, 6u).xyz, d));
+                if (!(max(abs(b.z), max(abs(b.y), abs(b.x))) < 1.0)) continue;
+                const vec4 fade = L(i, 2u);
+                vec3 q = b.zxy * b.zxy;
+#ifdef SCENE_SELECTION
+                // This permutation subtracts both half-squares before adding one (DXBC order).
+                vec3 s = q * 0.5;
+                s = -q * 0.5 - s.zxy;
+                s += 1.0;
+#else
+                vec3 s = -q.zxy * 0.5 + 1.0;
+                s = -q * 0.5 + s;
+#endif
+                q = q.zxy * q;
+                q = sqrt(q * F(0x3eaa7efau) + s) * b;
+                float w = sat(dp3(q, -q) + 1.0);
+                w = sat(w / fade.y);
+                const float w2 = w * w;
+                w = (w * -2.0 + 3.0) * w2;
+                w *= fade.x;
+                w *= 1.0 - covered;
+                const float weight = vis * w;
+                const float slice = float(head.z & 0xffffu);
+                const vec4 colour = L(i, 3u);
+                const vec3 corner = mix(L(i, 8u).xyz, L(i, 9u).xyz, lessThan(vec3(0.0), R));
+                const vec3 t3v = (centre + corner - P) / R;
+                const float t = min(t3v.z, min(t3v.y, t3v.x));
+                const vec3 dir = (R * t + P) - centre;
+                vec3 c = textureLod(samplerCubeArray(t18, s15), vec4(N, slice), 0.0).xyz;
+                if (translucent) {
+                    const vec3 r = decode(fract(mt), unpack_chroma(g2.zw));
+                    c = textureLod(samplerCubeArray(t18, s15), vec4(-N, slice), 0.0).xyz * (r * r) + c;
+                }
+                c *= colour.xyz;
+                diffuse = c * weight + diffuse;
+                c = textureLod(samplerCubeArray(t17, s15), vec4(dir, slice), mip).xyz;
+                c *= colour.xyz;
+                c *= colour.w;
+                specular = c * weight + specular;
+                covered = w * vis + covered;
+            END_LIGHTS
+        }
+    }
+
+    // ---- ambient occlusion ----
+    const vec2 uv = (vec2(uvec2(pix)) + 0.5) * cb0.v[0].xy;
+    const vec4 g5 = texelFetch(t5, pix, 0);
+    const vec3 bent = g5.xyz * 2.0 + -1.0;
+    {
+        vec2 ao = clamp(-g5.w * cb0.v[2].yz + 1.0, 0.0, 1.0);
+        vec3 bleed = textureLod(sampler2D(t9, s0), uv, 0.0).xyz;
+        ao *= ao;
+        bleed = bleed * (bleed * bleed);
+        bleed = 1.0 - min(bleed * 3.0, vec3(F(0x3f333333u)));
+        diffuse *= exp2(log2(ao.x) * bleed);
+        const float o = max(ao.y, F(0x3e99999au));
+        const float x = exp2(log2(o + NV) * gloss) + -1.0;
+        specular = sat(o + x) * specular;
+    }
+
+    // ---- ambient lights: tint what the probes gave ----
+    // Keep the original multiply even for zero attenuation (nonfinite ambient colours).
+    FOR_LIGHTS(probes, ambients, true)
+        const uvec4 head = U(L(i, 0u));
+#ifdef SCENE_SELECTION
+        if (!(scene_delta * L(i, 12u).x >= 0.0)) continue;
+#endif
+        const float vis = visibility(LIGHT_ARG head.w, cv, info, blend);
+        if (!(vis > 0.0)) continue;
+        const vec4 posRad = L(i, 1u);
+        const vec3 toL = posRad.xyz - cam - P;
+        const float invRad = 1.0 / posRad.w;
+        float mask = 1.0, atten, nl, facing = 1.0;
+        vec3 dir;
+        if (head.x == 4u) {                                // a glowing rectangle; 3 projector, else a point
+            const vec3 ax = L(i, 4u).xyz;
+            const vec4 size = L(i, 7u);
+            const vec3 near = nearest(toL, ax, L(i, 5u).xyz, L(i, 6u).xyz, size.xy);
+            const vec3 n = invRad * near;
+            const float a = sat(dp3(n, -n) + 1.0);
+            dir = inversesqrt(dp3(near, near)) * near;
+            facing = dp3(-dir, ax);
+            float f = sat(size.w / (facing + EPS));
+            f = -exp2(log2(f) * posRad.w) + 1.0;
+            atten = a * f;
+            atten *= atten;
+            facing = sat(facing);
+            nl = sat(dp3(N, dir)) * facing;
+        } else {
+            const float bulb = L(i, 2u).x;
+            const float d2 = dp3(toL, toL);
+            if (0.0 < bulb) {
+                const float dist = sqrt(d2);
+                float a = sat(invRad * 5.0 * (-dist + posRad.w));
+                float b = max(dist - bulb, 0.0) / bulb + 1.0;
+                a *= a;
+                b *= b;
+                atten = a / b;
+            } else {
+                const vec3 n = invRad * toL;
+                atten = sat(dp3(n, -n) + 1.0);
+            }
+            if (head.x == 3u) {
+                const vec4 world = vec4(P + cam, 1.0);
+                vec2 p = vec2(dp4(L(i, 4u), world), dp4(L(i, 5u), world));
+                const float w = dp4(L(i, 7u), world);
+                p /= w;
+                const vec2 c = abs(p * 2.0 + -1.0);
+                mask = 0.0 < atten && 0.0 < w && max(c.y, c.x) < 1.0
+                     ? textureLod(sampler2DArray(t19, s0), vec3(p, float(head.z & 0xffffu)), 0.0).x : 0.0;
+            } else {
+                atten *= atten;
+            }
+            dir = inversesqrt(d2) * toL;
+            nl = sat(dp3(N, dir));
+        }
+        float o = -sat(dp3(dir, bent) * cb0.v[2].x) + 1.0;
+        nl *= o * F(0x3f333333u) + F(0x3e99999au);
+        const vec3 colour = L(i, 3u).xyz;
+        vec3 f = mix(vec3(facing), vec3(nl), lessThan(vec3(1.0), colour));
+        f *= mask * (vis * atten);
+        f = f * (-1.0 + colour) + 1.0;
+        diffuse *= f;
+        specular *= f;
+    END_LIGHTS
+
+    // ---- constants of the direct loop ----
+    const vec3 specRoot = decode(g2.y, material != 0 ? vec2(0.0) : unpack_chroma(g2.zw));
+    const vec3 specCol = specRoot * specRoot;
+    {
+#ifdef SKIN
+        const vec4 ssr = textureLod(sampler2D(t6, s0), uv, 0.0);
+        specular = ssr.w * (-specular + ssr.xyz) + specular;
+#endif
+        const vec2 e = textureLod(sampler2D(t7, s0), vec2(NV, gloss), 0.0).xy;
+        specular = (specCol * (-e.x + e.y) + e.x) * specular;
+    }
+    diffuse = textureLod(sampler2D(t12, s0), uv, 0.0).xyz + diffuse;
+    float rough = -gloss + 1.0;
+    rough *= rough;
+    const float r3 = rough * (rough * rough);
+    const float diffA = 1.0 / (r3 * F(0x3e9358d6u) + 1.0);
+    const float diffB = diffA * r3;
+    const float alpha = max(rough, F(0x3a83126fu));
+    float k0 = alpha * 0.5 + F(0x3f4ccccdu);
+    k0 = k0 * k0 * 0.5;
+    const float visV = (abs(NV) + F(0x3727c5acu)) * (1.0 - k0) + k0;
+    const float peak = min(dp3(specCol, vec3(F(0x3eaaaa3bu))) * 50.0, 1.0);
+
+    // ---- direct lights ----
+    FOR_LIGHTS(ambients, all, true)
+        const uvec4 head = U(L(i, 0u));
+#ifdef SCENE_SELECTION
+        if (!(scene_delta * L(i, 12u).x >= 0.0)) continue;
+#endif
+        const uint type = head.x;
+        vec3 dir, toL;
+        float atten, front, NL;
+        if (type == 10u) {                                 // sun; 9 rectangle, 6 and 7 projector, 8 below, else a point
+            if (viewmodel || (info & 4u) == 0u) continue;
+            dir = cb0.v[1].xyz;
+            toL = cb0.v[1].w * dir;
+            atten = 1.0;
+            NL = dp3(N, dir);
+            front = sat(NL);
+        } else {
+            const float vis = visibility(LIGHT_ARG head.w, cv, info, blend);
+            if (vis == 0.0) continue;
+            const vec4 posRad = L(i, 1u);
+            toL = posRad.xyz - cam - P;
+            vec3 near = toL;
+            if (type == 9u) near = nearest(toL, L(i, 4u).xyz, L(i, 5u).xyz, L(i, 6u).xyz, L(i, 7u).xy);
+            const float d2 = dp3(near, near);
+            /* 5 * (radius - dist) / radius is 0 from the radius on; the factor keeps the test conservative. */
+            if (d2 > posRad.w * posRad.w * 1.00001) continue;
+            const float invLen = inversesqrt(d2);
+            dir = invLen * near;
+            if (type == 8u) {                              // one face of a shadowed point light
+                const vec3 a = abs(dir);
+                const uint face = a.y < a.x ? (a.z < a.x ? (dir.x < 0.0 ? 0u : 1u) : (dir.z < 0.0 ? 4u : 5u))
+                                            : (a.z < a.y ? (dir.y < 0.0 ? 2u : 3u) : (dir.z < 0.0 ? 4u : 5u));
+                if (face != (head.z & 0xffffu)) continue;
+            }
+            const float bulb = L(i, 2u).x;
+            NL = dp3(N, dir);
+            const float dist = sqrt(d2);
+            float a = sat((1.0 / posRad.w) * 5.0 * (-dist + posRad.w));
+            float b = max(dist - bulb, 0.0) / bulb + 1.0;
+            a *= a;
+            b *= b;
+            atten = vis * (a / b);
+            front = sat(NL);
+            if (type == 9u) {
+                const float facing = dp3(-dir, L(i, 4u).xyz);
+                if (!(facing >= 0.0)) continue;
+                float f = sat(L(i, 7u).w / (facing + EPS));
+                f = -exp2(log2(f) * posRad.w) + 1.0;
+                atten *= f;
+                front = sat(facing) * front;
+            }
+        }
+        if (!(0.0 < atten && (translucent || 0.0 < front))) continue;
+        vec3 amount = vec3(1.0);
+        if (type == 6u || type == 7u) {
+            const vec4 world = vec4(P + cam, 1.0);
+            vec2 p = vec2(dp4(L(i, 4u), world), dp4(L(i, 5u), world));
+            const float w = dp4(L(i, 7u), world);
+            p /= w;
+            const vec2 c = abs(p * 2.0 + -1.0);
+            if (1.0 < max(c.y, c.x) || w < 0.0) continue;
+            const float slice = float(head.z & 0xffffu);
+            if (type == 7u) amount = textureLod(sampler2DArray(t30, s0), vec3(p, slice), 0.0).xyz;
+            else amount = textureLod(sampler2DArray(t19, s0), vec3(p, slice), 0.0).xxx;
+        }
+        const vec4 param = L(i, 2u);
+        float shadow = 1.0;
+        if (0.0 < param.z) shadow = -texelFetch(t4, ivec3(pix, head.y), 0).x + 1.0;
+        if (!(0.0 < shadow)) continue;
+        float o = -sat(dp3(dir, bent) * cb0.v[2].x) + 1.0;
+        o *= o;
+        amount = (o * (shadow * atten)) * amount;
+        const vec4 colour = L(i, 3u);
+        if (translucent) {                                 // read again: rare, and 3 registers less in every other pixel
+            vec3 trans = decode(fract(texelFetch(t1, pix, 0).w * 3.99609375), unpack_chroma(texelFetch(t2, pix, 0).zw));
+            trans *= trans;
+            const float lum = dp3(trans, LUM) * 0.5;
+            float wrap = lum + 1.0;
+            wrap = 1.0 / (wrap * wrap);
+            diffuse = (amount * colour.xyz) * (trans * sat(wrap * (lum + -NL)) + sat(wrap * (lum + NL))) + diffuse;
+            if (front == 0.0) continue;                    // light from behind: no highlight
+        } else {
+            float s = -NL * NV + dp3(dir, V);
+            s /= 0.0 >= s ? 1.0 : max(max(NV, NL), EPS);
+            diffuse = (amount * colour.xyz) * vec3(max(diffB * s + diffA, 0.0) * front) + diffuse;
+        }
+        const vec3 mirror = N * -(NV + NV) + V;
+        vec3 q;
+        float size;
+        if (type == 9u) {
+            const vec3 ax = L(i, 4u).xyz, ay = L(i, 5u).xyz, az = L(i, 6u).xyz;
+            const vec2 e = L(i, 7u).xy;
+            const float h = dp3(ax, toL) / (dp3(ax, mirror) + EPS);
+            const vec3 x = mirror * -abs(h) - toL;
+            const vec2 c = min(max(vec2(dp3(x, ay), dp3(x, az)), -e), e);
+            q = az * c.y + (ay * c.x + toL);
+            size = sqrt(dp2(e.yx, e.yx));
+        } else {
+            size = param.y;
+            const vec3 x = mirror * -dp3(toL, mirror) + toL;
+            q = -x * sat(size / (sqrt(dp3(x, x)) + EPS)) + toL;
+        }
+        const float alpha2 = alpha * alpha;
+        const float k1 = 1.0 - k0;
+        const float len = max(sqrt(dp3(q, q)), EPS);
+        q /= len;
+        float norm = alpha / min(sat(size / len) * 0.5 + alpha, 1.0);
+        norm *= norm;
+        // Normalizing the sum avoids cancellation in 2 + 2 * dot(V, q) at grazing angles.
+        vec3 H = -P * invDist + q;
+        H *= inversesqrt(dp3(H, H));
+        const float NH = sat(dp3(N, H));
+        float D = (NH * alpha2 - NH) * NH + 1.0;
+        D = alpha2 / (D * D);
+        const float G = max(visV * (sat(dp3(N, q)) * k1 + k0), EPS);
+        const float dg = norm * D / G;
+        const float u = -sat(dp3(q, H)) + 1.0;
+        float u5 = u * u;
+        u5 = u * (u5 * u5);
+        vec3 f = dg * (u5 * (-specRoot * specRoot + peak) + specCol) * 0.25;
+        f *= amount * colour.w;
+        f *= front;
+        specular = f * colour.xyz + specular;
+    END_LIGHTS
+
+    const float left = max(-dp3(specCol, LUM) + 1.0, 0.0);
+    const vec4 g3 = texelFetch(t3, pix, 0);                // albedo: only needed here
+    const vec3 albedo = left * (g3.xyz * g3.xyz);
+#ifdef SKIN
+    if (0.0 < g3.w) {                                      // skin is blurred later: here it gets the root of its albedo or none
+        const vec3 own = floor(g3.w * 3.99609375) != 1.0 ? sqrt(albedo) : vec3(1.0);
+        imageStore(u1, pix, vec4(own * diffuse, 0.0));
+        imageStore(u0, pix, vec4(specular, 0.0));
+        return;
+    }
+    imageStore(u1, pix, vec4(0.0));
+#endif
+    imageStore(u0, pix, vec4(diffuse * albedo + specular, 0.0));
+}

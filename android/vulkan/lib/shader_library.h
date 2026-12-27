@@ -15,4 +15,8 @@ struct Compiled {
     std::vector<uint32_t> spirv;
 };
 std::shared_ptr<const Compiled> lookup_shader(uint64_t key, uint64_t second, size_t size);
+/* By its key alone, for builds that have no bytecode at hand. */
+std::shared_ptr<const Compiled> lookup_shader(uint64_t key);
+/* Changes with any shader of the library; 0 without one. */
+uint64_t shader_library_id();
 }

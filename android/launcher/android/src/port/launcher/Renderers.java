@@ -250,7 +250,7 @@ final class Renderers {
 
     /** The renderer the launcher offers after `failed` failed (RendererFailure; owner's decision of 24 November
      *  2026): the next row after it in the list's order (the renderer card's), wrapping around, skipping rows that
-     *  are unavailable here (disabled with a reason) and the failed one itself; null when none is left. An
+     *  are unavailable or unverified here and the failed one itself; null when none is left. An
      *  earlier id of the failed mode (its aliases) names its current row; an id of no row starts at the first. */
     static Status next(List<Status> statuses, String failed) {
         int at = -1;
@@ -261,7 +261,7 @@ final class Renderers {
         String id = at >= 0 ? statuses.get(at).mode.id : failed;
         for (int step = 1; step <= statuses.size(); ++step) {
             Status s = statuses.get((at + step) % statuses.size());
-            if (s.available && !s.mode.id.equals(id)) return s;
+            if (s.available && s.verified && !s.mode.id.equals(id)) return s;
         }
         return null;
     }
@@ -314,16 +314,24 @@ final class Renderers {
         return chosen;
     }
 
-    /** The renderer of the last start that never showed the game's first frame; null if none, or
-     *  if the game itself refused the start (Launch.failed: files, access), which is no renderer's fault. */
+    /** The renderer of the last start that never showed the game's first frame; null if none, or if it is no
+     *  renderer's fault: the game itself refused the start (Launch.failed: files, access) or the player closed it. */
     static String failed(Context context, Spec.Distribution d) {
         Properties launch = Launch.diagnosticRecord(context, d);
-        return Launch.reachedFrame(context, d, launch) ? null : failed(launch, Launch.build(context));
+        if (Launch.reachedFrame(context, d, launch)) return null;
+        String renderer = failed(launch, Launch.build(context));
+        if (renderer == null || Launch.closedByPlayer(context, d, launch)) return null;
+        /* Empty selects the neutral message with the actual exit reason. Only recommend a
+         * verified default and only when Android did not already identify a memory kill. */
+        Spec spec = Spec.get(context);
+        if (renderer.isEmpty() || renderer.equals(spec.defaultMode)) return "";
+        if (!(context instanceof LauncherActivity) || !((LauncherActivity) context).canRecommendDefault(d)) return "";
+        return Launch.lowMemory(context, d, launch) ? "" : renderer;
     }
 
     static String failed(Properties launch, String build) {
         if (!"1".equals(launch.getProperty("started")) || "1".equals(launch.getProperty("reached"))) return null;
-        if (!launch.getProperty("failed", "").isEmpty()) return null;
+        if (!launch.getProperty("failed", "").isEmpty() || "0".equals(launch.getProperty("exit"))) return null;
         if (!build.equals(launch.getProperty("build"))) return null;
         return launch.getProperty("renderer", "");
     }

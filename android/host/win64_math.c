@@ -637,8 +637,7 @@ static uint32_t finite_trig(uint32_t bits,int cosine,unsigned rounding,unsigned 
     }
     return bits;
 }
-static int trig_call(CPU *c,const char *name){
-    int cosine;if(!strcmp(name,"sinf"))cosine=0;else if(!strcmp(name,"cosf"))cosine=1;else if(!strcmp(name,"tanf"))cosine=2;else return 0;
+static int trig_kind(CPU *c,int cosine){
     uint32_t bits=c->xmm[0].u32[0],magnitude=bits&UINT32_C(0x7fffffff);
     unsigned flags=0,rounding=(c->mxcsr>>13)&3u;
     if(magnitude>UINT32_C(0x7f800000))bits|=UINT32_C(0x00400000);
@@ -668,6 +667,10 @@ static int trig_call(CPU *c,const char *name){
     }else bits=finite_trig(bits,cosine,rounding,&flags);
     if(flags&~((c->mxcsr>>7)&63u))stop("unmasked guest floating-point exception is unsupported");
     c->mxcsr|=flags;c->xmm[0].u32[0]=bits;return 1;
+}
+static int trig_call(CPU *c,const char *name){
+    int cosine;if(!strcmp(name,"sinf"))cosine=0;else if(!strcmp(name,"cosf"))cosine=1;else if(!strcmp(name,"tanf"))cosine=2;else return 0;
+    return trig_kind(c,cosine);
 }
 static void angles_stop(CPU *c,const char *name,const char *why){
     fprintf(stderr,"MATH_INPUT name=%s y=0x%08x x=0x%08x mxcsr=0x%08x guest_rip=0x%llx rsp=0x%llx\n",
@@ -1017,6 +1020,32 @@ static unsigned math_memo_slot(const char *name){
     return (unsigned)(((uintptr_t)name*UINT64_C(0x9E3779B97F4A7C15))>>57)&(MATH_MEMO_SLOTS-1u);
 }
 int win64_math_fast_powf(CPU *c){return powf_call(c,"powf");}
+/* The functions the game calls thousands of times per frame, with the name bound: the handler that math_chain
+ * finds for the name (tests/test_fast_imports.py), without the dispatch by name in front of it. */
+#define MATH_FAST(name,handler) static int fast_##name(CPU *c){return handler(c,#name);}
+static int fast_sinf(CPU *c){return trig_kind(c,0);}
+static int fast_cosf(CPU *c){return trig_kind(c,1);}
+static int fast_tanf(CPU *c){return trig_kind(c,2);}
+MATH_FAST(expf,expf_call)
+MATH_FAST(fmodf,fmodf_call)
+MATH_FAST(logf,logf_call)
+MATH_FAST(atan2f,angles_call)
+MATH_FAST(asinf,angles_call)
+MATH_FAST(acosf,acosf_candidate_call)
+MATH_FAST(atanf,atanf_call)
+MATH_FAST(sin,codec_math_call)
+MATH_FAST(cos,codec_math_call)
+MATH_FAST(floorf,family_call)
+MATH_FAST(ceilf,family_call)
+static const struct {const char *name;math_handler handler;int (*fast)(CPU *);} math_fast[]={
+    {"sinf",trig_call,fast_sinf},{"cosf",trig_call,fast_cosf},{"tanf",trig_call,fast_tanf},{"expf",expf_call,fast_expf},
+    {"fmodf",fmodf_call,fast_fmodf},{"logf",logf_call,fast_logf},{"atan2f",angles_call,fast_atan2f},{"asinf",angles_call,fast_asinf},
+    {"acosf",acosf_candidate_call,fast_acosf},{"atanf",atanf_call,fast_atanf},{"sin",codec_math_call,fast_sin},{"cos",codec_math_call,fast_cos},
+    {"floorf",family_call,fast_floorf},{"ceilf",family_call,fast_ceilf}};
+int (*win64_math_fast_import(const char *name))(CPU *){
+    for(size_t i=0;i<sizeof(math_fast)/sizeof(*math_fast);++i)if(!strcmp(name,math_fast[i].name))return math_fast[i].fast;
+    return NULL;
+}
 int win64_math_call(CPU*c,const char*name){
     {
         unsigned slot=math_memo_slot(name);

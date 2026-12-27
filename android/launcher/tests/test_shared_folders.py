@@ -28,7 +28,7 @@ def check(root, folder):
             "static String rawMount(", "static String editionSubfolder(", "static boolean editionAvailable(", "static File archiveIndex(",
             "static boolean mountedPresent(", "static File existingChild(", "static File standaloneTarget(",
             "static File standaloneParent(", "static File defaultImportTarget(", "static java.util.Set<String> editionSubfolders(", "private static boolean managedUserdata(", "static File target(", "static File editionRoot(", "static File textureCacheRoot(", "static File legacyArchiveIndex(", "static File registrationIndex(", "static void freezeLegacyMount(", "static void registerMount(",
-            "static String mountPrefix(", "static boolean ready(", "static Resolution snapshotResolution("))
+            "private static boolean keepOther(", "static String mountPrefix(", "static boolean ready(", "static Resolution snapshotResolution("))
         activity = (root / "android/src/port/launcher/LauncherActivity.java").read_text(encoding="utf-8")
         initialize = method(activity, "private void initialize(")
         worker = initialize[initialize.index("background(() -> {"):initialize.index("}, interrupted -> {")]
@@ -47,7 +47,7 @@ class Work {static int warnings;static void warn(String text,Throwable error){wa
 class Storage {static boolean access=true;static boolean own(Context c,File path){return false;}static boolean allFiles(Context c){return access;}}
 class Spec {
     static Spec latest;Spec(){latest=this;} static Spec get(Context c){return latest;}
-    static class Part {boolean mount;String marker,importSubfolder="",importEdition="";List<Glob> needed=new ArrayList<>();Map<String,List<String>> requiredByEdition=new LinkedHashMap<>();String id="game",folder,folderGroup="",fallbackFolder="";Object title="game";boolean fixed;List<String> required=new ArrayList<>();Map<String,Object> userFolders=new LinkedHashMap<>();}
+    static class Part {boolean mount;String marker,importSubfolder="",importEdition="";List<Glob> needed=new ArrayList<>();Map<String,List<String>> requiredByEdition=new LinkedHashMap<>();String id="game",folder,folderGroup="",fallbackFolder="";Object title="game";boolean fixed;List<String> required=new ArrayList<>();Map<String,String> sha256=new LinkedHashMap<>();Map<String,Object> userFolders=new LinkedHashMap<>();}
     static class Distribution {String id;List<Part> parts=new ArrayList<>();}
     List<Distribution> distributions=new ArrayList<>();boolean separateTextureCache=true;String downloadArchivePrefix="";File resolve(Context c,String path){return new File(path);}
 }
@@ -58,6 +58,7 @@ class Install {
     private static final java.util.Map<String, Resolution> resolutions = new java.util.concurrent.ConcurrentHashMap<>();
     static Set<String> gone=new HashSet<>();
     static boolean archiveAvailable(Context c,String source,File index){return archiveOk&&!gone.contains(source);}
+    static String wrongVersion(Object c,Spec s,Spec.Distribution d,Spec.Part p,String edition){return null;}
     static boolean archiveOk;static boolean archiveAvailable(Context c,Spec.Distribution d,Spec.Part p,String source){return archiveOk;}
     static List<File> downloadArchives(File folder,String prefix){return Collections.emptyList();}
     private static final String NO_MEDIA=".nomedia";
@@ -131,6 +132,14 @@ public class SharedFoldersCheck {
         assert State.get(c,State.CHOICES,Install.editionKey(d,p,"whiplash"),"").equals(dlcOnly.getAbsolutePath()) : "base selection keeps valid explicit DLC";
         State.put(c,State.CHOICES,"option.edition","whiplash");Install.choose(c,d,p,root);
         assert State.get(c,State.CHOICES,Install.editionKey(d,p,"whiplash"),"").equals(root.getAbsolutePath()) : "selected DLC can be deliberately replaced";
+        State.put(c,State.CHOICES,Install.editionKey(d,p,"whiplash"),null);
+        State.put(c,State.CHOICES,"option.edition","base");
+        File other=new File(work,"other-combined");put(other,"base.dat");put(other,"Whiplash/game.dll");
+        Install.choose(c,d,p,other);
+        assert Install.folder(c,spec,d,p).equals(other):"explicit base moved";
+        assert Install.editionAvailable(c,spec,d,p,"whiplash");
+        State.put(c,State.CHOICES,"option.edition","whiplash");
+        assert Install.folder(c,spec,d,p).equals(root):"implicit DLC kept its shared root";
         System.out.println("PASS shared Steam selection registers both editions without copying");
     }
     static void editionFlows(Context c,File work)throws Exception {
@@ -205,6 +214,20 @@ public class SharedFoldersCheck {
         assert Install.folder(c,spec,d,p).equals(dlc)&&Install.registrationIndex(c,d,p,"extra").equals(di);
         State.put(c,State.CHOICES,"option.edition","base");
         assert Install.folder(c,spec,d,p).equals(base)&&Install.registrationIndex(c,d,p,"base").equals(bi);
+        Spec.Part subset=Install.editionPart(p,"extra",false);subset.importEdition="extra";
+        File combined=new File(work,"combined");put(combined,"Addon/dlc.dat");
+        Install.choose(c,d,subset,combined);
+        assert Install.registrationIndex(c,d,p,"extra").equals(di):"mixed folder kept mounted DLC";
+        Install.registerMount(c,d,subset,old,legacy,"combined.zip");
+        assert Install.registrationIndex(c,d,p,"extra").equals(di):"mixed archive kept mounted DLC";
+        State.put(c,State.CHOICES,"option.edition","extra");
+        Install.choose(c,d,subset,combined);
+        assert Install.folder(c,spec,d,p).equals(combined)&&Install.mount(c,d,p).isEmpty():"explicit pick replaces DLC";
+        State.put(c,State.CHOICES,"option.edition","base");
+        Install.registerMount(c,d,subset,old,legacy,"combined.zip");
+        State.put(c,State.CHOICES,"option.edition","extra");
+        assert Install.folder(c,spec,d,p).equals(combined)&&Install.mount(c,d,p).isEmpty():"mixed archive kept folder";
+        State.put(c,State.CHOICES,"option.edition","base");
         assert legacy.isFile():"migration never overwrites old index";
         Install.archiveOk=false;try{Install.registerMount(c,d,p,old,legacy,"changed.zip");throw new AssertionError("stale archive accepted");}catch(IOException expected){}
         assert Install.mount(c,d,p).equals("base.zip");Install.archiveOk=true;

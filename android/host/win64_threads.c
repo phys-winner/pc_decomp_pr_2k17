@@ -229,7 +229,7 @@ static void stall_dump_tasks(const char *tag) {
 }
 static void *stall_watch(void *unused) {
     (void)unused;
-    int64_t series = 0, foreground = 0;
+    int64_t series = 0, foreground = 0, started = 0;
     int dumps = 0;
     for (;;) {
         sleep(1);
@@ -237,16 +237,20 @@ static void *stall_watch(void *unused) {
         const int64_t resumed = __atomic_load_n(&prey_android_resumed_at_ns, __ATOMIC_ACQUIRE);
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
-        const int64_t idle = stall_idle_ns((int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec, last, resumed);
+        const int64_t now = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+        if (!started) started = now;
+        /* No frame yet: from this thread's start (first frames came within 9 s of it), at 30, 60 and 120 s. */
+        const int64_t idle = stall_idle_ns(now, last ? last : started, resumed);
+        const int64_t limit = last ? 4000000000LL : 30000000000LL;
         if (last != series || resumed != foreground || idle < 0) {
             series = last; foreground = resumed; dumps = 0;
         }
         if (idle < 0) continue;
-        if (dumps >= 3 || idle < (4000000000LL << dumps)) continue;
+        if (dumps >= 3 || idle < (limit << dumps)) continue;
         ++dumps;
         char tag[16];
         snprintf(tag, sizeof tag, "stall%d", dumps);
-        fprintf(stderr, "PREY_STALL %s idle_ms=%lld\n", tag, (long long)(idle / 1000000));
+        fprintf(stderr, "PREY_STALL %s idle_ms=%lld%s\n", tag, (long long)(idle / 1000000), last ? "" : " no_frame_yet=1");
         win64_threads_dump_guest(tag);
         win64_kernel_dump_waiters(tag);
         stall_dump_tasks(tag);
@@ -531,6 +535,22 @@ static void critical_leave(uint64_t address) {
     critical_fields(cs);
     int status=pthread_mutex_unlock(&cs->mutex);if(status)stop_thread("critical mutex unlock",status);
 }
+/* EnterCriticalSection that gives up (prey_meshlist.c): how often this thread holds it now, 0 = not free in time. */
+uint32_t win64_critical_try_for(uint64_t address,uint32_t microseconds) {
+    critical_state *cs=critical_lookup(address);
+    if(!cs)stop_thread("uninitialized critical section",0);
+    atomic_fetch_add_explicit(&cs->active,1,memory_order_relaxed);
+    int result=pthread_mutex_trylock(&cs->mutex);
+    if(result==EBUSY&&microseconds) {
+        struct timespec until;clock_gettime(CLOCK_MONOTONIC,&until);
+        uint64_t ns=(uint64_t)until.tv_nsec+(uint64_t)microseconds*1000;
+        until.tv_sec+=(time_t)(ns/1000000000);until.tv_nsec=(long)(ns%1000000000);
+        result=pthread_mutex_clocklock(&cs->mutex,CLOCK_MONOTONIC,&until);
+    }
+    if(result){atomic_fetch_sub_explicit(&cs->active,1,memory_order_relaxed);if(result==EBUSY||result==ETIMEDOUT)return 0;stop_thread("critical mutex lock",result);}
+    atomic_store_explicit(&cs->owner,gettid(),memory_order_relaxed);++cs->recursion;critical_fields(cs);return cs->recursion;
+}
+void win64_critical_unlock(uint64_t address) {critical_leave(address);}
 int win64_critical_release_depth(uint64_t address) {
     int depth=0;
     for(;;) {

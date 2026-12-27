@@ -18,12 +18,14 @@ struct VkClearValue{unsigned color=0;VkClearDepthStencilValue depthStencil;};
 struct VkClearAttachment{unsigned aspectMask,colorAttachment;VkClearValue clearValue;};
 struct VkClearRect{struct{struct{int x,y;}offset;struct{unsigned width,height;}extent;}rect;unsigned baseArrayLayer,layerCount;};
 struct Texture{
-    struct HeldClear{bool color=false,depth=false,stencil=false;VkClearValue value;VkImageSubresourceRange range;unsigned width=8,height=8;}held;
-    Texture*image=this;unsigned aspect=6,layout=2,dxgi=45;float depth=0.625f;unsigned stencil=0;bool ui_attachment=false;
+    struct HeldClear{bool color=false,depth=false,stencil=false;VkClearValue value;VkImageSubresourceRange range;unsigned width=8,height=8,format=0;}held;
+    unsigned vk_format=0;Texture*image=this;unsigned aspect=6,layout=2,dxgi=45;float depth=0.625f;unsigned stencil=0;bool ui_attachment=false;
     bool holds_clear()const{return held.color||held.depth||held.stencil;}
 };
 struct View{Texture*texture;VkImageSubresourceRange range;bool read_only_depth=false,read_only_stencil=false;unsigned width=8,height=8;};
 static unsigned clears=0,rebinds=0,ui_calls=0,alias_calls=0;
+using VkClearColorValue=unsigned;
+static unsigned image_clear_value(unsigned value,unsigned,unsigned){return value;}   // its own test: test_tile_barriers.py
 static struct{unsigned cmd(){return 1;}}gpu;
 static struct{void flush(unsigned){}}barriers;
 static bool tracing=false;
@@ -45,6 +47,7 @@ struct Context{
     struct PendingClear{bool depth=false,stencil=false;VkClearValue value;}clear_[9];
     View*dsv_=nullptr;bool in_pass_=false,pass_area_limited_=false,fold=true;unsigned dirty_=0,cmd_=0,held_settled_=0,hold_calls=0;
     std::vector<Texture*>held_;
+    bool pass_stale_=false;void sync_pass(){pass_stale_=false;}   // debug.prey.rdvk_decalmerge: off
     void ui_clear_depth_alias(View*,uint32_t,float,uint8_t){++alias_calls;}
     template<class F>void with_ui(const char*,View**,F f,const uint32_t*){++ui_calls;f();}
     void end_pass(unsigned){assert(!clear_[8].stencil);in_pass_=false;}
@@ -108,6 +111,7 @@ static Buffer*draw(unsigned,unsigned,int,bool){return nullptr;}
 }
 static bool tracing=false;
 static unsigned emitted_calls=0;
+static struct{unsigned index=0;}bound_buffers;   // what the command buffer has bound
 static struct{
     void vkCmdDraw(unsigned,unsigned,unsigned,unsigned,unsigned){++emitted_calls;}
     void vkCmdDrawIndexed(unsigned,unsigned,unsigned,unsigned,int,unsigned){++emitted_calls;}
@@ -120,6 +124,9 @@ struct Context{
     Buffer index;Buffer*ib_=&index;bool pass_big_=false,fp_lowres_=false,next_pipeline=false,last_emitted=false;
     bool skip_draw(){return false;}bool fp_skip_draw(){return false;}
     template<class F>void with_ui_draw(const char*,F command){last_emitted=false;command([&]{last_emitted=true;});}
+    bool compute_hidden_=false;void geometry_visible(){compute_hidden_=false;}   // debug.prey.rdvk_fragbarrier: off
+    template<class F>void dual_draw(F&&){}   // the driver has dualSrcBlend
+    bool decal_draw(unsigned,unsigned,int,unsigned){return false;}void decal_drawn(){}   // debug.prey.rdvk_decalmerge: off
     void prepare_draw(){bound_pipeline_=next_pipeline;}
     void trace_draw(const char*,unsigned,unsigned,bool){}
     void note_big_draw(const char*,unsigned,unsigned,unsigned){}
